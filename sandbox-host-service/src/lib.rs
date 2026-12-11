@@ -14,7 +14,7 @@ use sandproof_protocol::internal::NodeIdentity;
 use sandproof_protocol::lifecycle::AcceptedLifecycleIntent;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 
 mod branching;
 #[cfg(unix)]
@@ -66,6 +66,7 @@ pub struct HostLifecycle<H: ControllerHost> {
     cleanup: Arc<Semaphore>,
     max_work: usize,
     scan_cursor: Arc<AtomicUsize>,
+    wakeup: Arc<Notify>,
 }
 impl<H: ControllerHost> Clone for HostLifecycle<H> {
     fn clone(&self) -> Self {
@@ -79,6 +80,7 @@ impl<H: ControllerHost> Clone for HostLifecycle<H> {
             cleanup: Arc::clone(&self.cleanup),
             max_work: self.max_work,
             scan_cursor: Arc::clone(&self.scan_cursor),
+            wakeup: Arc::clone(&self.wakeup),
         }
     }
 }
@@ -177,7 +179,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
                 ReceiveError::Capacity
             })?;
         let app = Arc::clone(&self.application);
-        tokio::task::spawn_blocking(move || {
+        let observation = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let view = match &selected {
                 Some(route) => app.observe_checkpoint_lifecycle_create(&intent, &context, route),
@@ -200,7 +202,14 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             Ok(observation::project(view))
         })
         .await
-        .map_err(|_| ReceiveError::Unavailable)?
+        .map_err(|_| ReceiveError::Unavailable)??;
+        if matches!(
+            observation.readiness,
+            sandproof_protocol::lifecycle::CurrentCreateReadiness::Pending
+        ) {
+            self.wake_driver();
+        }
+        Ok(observation)
     }
 
     /// Trusted assembly supplies the original fully configured application.
@@ -216,8 +225,14 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             cleanup: Arc::new(Semaphore::new(1)),
             max_work: 4,
             scan_cursor: Arc::new(AtomicUsize::new(0)),
+            wakeup: Arc::new(Notify::new()),
         }
     }
+
+    pub fn wake_driver(&self) {
+        self.wakeup.notify_one();
+    }
+
     #[must_use]
     pub fn active_work(&self) -> usize {
         self.max_work - self.work.available_permits() + 1 - self.cleanup.available_permits()
@@ -234,16 +249,19 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         compute: ComputeLimits,
     ) -> Result<sandproof_controller_service::LifecycleWorkState, ApplicationError> {
         let permit = self.work_permit(false)?;
-        self.execute_blocking(permit, move |app| {
-            app.advance_recorded_lifecycle_create_with_verification(
-                &request,
-                &request.request.binding.node,
-                template,
-                compute,
-                None,
-            )
-        })
-        .await
+        let result = self
+            .execute_blocking(permit, move |app| {
+                app.advance_recorded_lifecycle_create_with_verification(
+                    &request,
+                    &request.request.binding.node,
+                    template,
+                    compute,
+                    None,
+                )
+            })
+            .await?;
+        self.wake_driver();
+        Ok(result)
     }
 
     /// One bounded snapshot of original pending identities for the trusted
@@ -380,7 +398,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .await
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
-        tokio::task::spawn_blocking(move || {
+        let observation = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             app.observe_lifecycle_unloaded(&intent, &context)
                 .map_err(|error| match error {
@@ -390,7 +408,14 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                 })
         })
         .await
-        .map_err(|_| ReceiveError::Unavailable)?
+        .map_err(|_| ReceiveError::Unavailable)??;
+        if matches!(
+            observation.outcome,
+            sandproof_protocol::lifecycle::UnloadOutcome::Pending
+        ) {
+            self.wake_driver();
+        }
+        Ok(observation)
     }
 
     async fn confirm_renewal(
@@ -402,7 +427,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .try_acquire_owned()
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
-        tokio::task::spawn_blocking(move || {
+        let confirmed = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             app.confirm_lifecycle_renewal(&result, &context)
                 .map_err(|error| match error {
@@ -412,7 +437,9 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                 })
         })
         .await
-        .map_err(|_| ReceiveError::Unavailable)?
+        .map_err(|_| ReceiveError::Unavailable)??;
+        self.wake_driver();
+        Ok(confirmed)
     }
 
     async fn confirm_terminal(
@@ -424,7 +451,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .try_acquire_owned()
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
-        tokio::task::spawn_blocking(move || {
+        let confirmed = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             app.confirm_lifecycle_terminal(&result, &context)
                 .map_err(|error| match error {
@@ -434,7 +461,9 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                 })
         })
         .await
-        .map_err(|_| ReceiveError::Unavailable)?
+        .map_err(|_| ReceiveError::Unavailable)??;
+        self.wake_driver();
+        Ok(confirmed)
     }
 
     async fn close_window(
@@ -446,7 +475,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .try_acquire_owned()
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
-        tokio::task::spawn_blocking(move || {
+        let closed = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             app.close_lifecycle_window(&request, &context)
                 .map_err(|error| match error {
@@ -456,7 +485,9 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                 })
         })
         .await
-        .map_err(|_| ReceiveError::Unavailable)?
+        .map_err(|_| ReceiveError::Unavailable)??;
+        self.wake_driver();
+        Ok(closed)
     }
 
     async fn observe_terminal(
@@ -468,7 +499,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .await
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
-        tokio::task::spawn_blocking(move || {
+        let observation = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let cleaned = app
                 .lifecycle_destroy_cleaned(&intent, &context)
@@ -489,7 +520,11 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             )
         })
         .await
-        .map_err(|_| ReceiveError::Unavailable)?
+        .map_err(|_| ReceiveError::Unavailable)??;
+        if observation.status == sandproof_protocol::lifecycle::TerminalStatus::Pending {
+            self.wake_driver();
+        }
+        Ok(observation)
     }
 
     async fn observe_create(
@@ -517,7 +552,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .await
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
-        tokio::task::spawn_blocking(move || {
+        let observation = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             app.observe_lifecycle_resume(&intent, &context)
                 .map_err(|error| match error {
@@ -527,7 +562,14 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
                 })
         })
         .await
-        .map_err(|_| ReceiveError::Unavailable)?
+        .map_err(|_| ReceiveError::Unavailable)??;
+        if matches!(
+            observation.readiness,
+            sandproof_protocol::lifecycle::CurrentResumeReadiness::Pending
+        ) {
+            self.wake_driver();
+        }
+        Ok(observation)
     }
     async fn record_lifecycle(
         &self,
@@ -538,7 +580,7 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             .try_acquire_owned()
             .map_err(|_| ReceiveError::Capacity)?;
         let app = Arc::clone(&self.application);
-        tokio::task::spawn_blocking(move || {
+        let recorded = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let state =
                 app.record_lifecycle_intent(&intent, &context)
@@ -571,7 +613,9 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostLifecycle<H> 
             })
         })
         .await
-        .map_err(|_| ReceiveError::Unavailable)?
+        .map_err(|_| ReceiveError::Unavailable)??;
+        self.wake_driver();
+        Ok(recorded)
     }
 }
 

@@ -860,6 +860,12 @@ impl Runtime {
         self.cleanup_for_owner_with_gate(id, 0, Some(gate))
     }
 
+    /// Whether this runtime configuration manages a private network namespace.
+    #[must_use]
+    pub const fn has_private_netns(&self) -> bool {
+        self.config.private_netns.is_some()
+    }
+
     fn cleanup_for_owner(&self, id: &str, owner: u32) -> Result<(), RuntimeError> {
         self.cleanup_for_owner_with_gate(id, owner, None)
     }
@@ -1021,6 +1027,38 @@ impl Runtime {
         {
             return Err(RuntimeError::IdentityMismatch("network namespace handle"));
         }
+        self.require_netns_empty(id, &metadata, gate)?;
+        if let Some(held) = gate {
+            helper_gate::helper_output(
+                Some(held),
+                self.config.host_slot.as_ref(),
+                "delete namespace",
+                "/usr/bin/ip",
+                &["netns", "delete", id],
+                None,
+            )?;
+        } else {
+            self.run_ip("delete namespace", &["netns", "delete", id])?;
+        }
+        self.cleanup_uplink_after_namespace_with_gate(id, gate)
+    }
+
+    fn require_netns_empty(
+        &self,
+        id: &str,
+        namespace_metadata: &fs::Metadata,
+        gate: Option<&RuntimeHelperGuard>,
+    ) -> Result<(), RuntimeError> {
+        if let Some(has_processes) =
+            netns_has_processes_via_proc(namespace_metadata.dev(), namespace_metadata.ino())
+        {
+            if has_processes {
+                return Err(RuntimeError::InvalidConfiguration(
+                    "namespace still contains a process or cannot be checked",
+                ));
+            }
+            return Ok(());
+        }
         let pids = if let Some(held) = gate {
             helper_gate::helper_output(
                 Some(held),
@@ -1042,19 +1080,7 @@ impl Runtime {
                 "namespace still contains a process or cannot be checked",
             ));
         }
-        if let Some(held) = gate {
-            helper_gate::helper_output(
-                Some(held),
-                self.config.host_slot.as_ref(),
-                "delete namespace",
-                "/usr/bin/ip",
-                &["netns", "delete", id],
-                None,
-            )?;
-        } else {
-            self.run_ip("delete namespace", &["netns", "delete", id])?;
-        }
-        self.cleanup_uplink_after_namespace_with_gate(id, gate)
+        Ok(())
     }
 
     /// Read-only check of the exact namespace handle and its guest-facing
@@ -1254,16 +1280,7 @@ impl Runtime {
                 },
             )?;
         }
-        let pids = self.read_host_helper(
-            "list namespace processes",
-            "/usr/bin/ip",
-            &["netns", "pids", id],
-        )?;
-        if !pids.is_empty() {
-            return Err(RuntimeError::InvalidConfiguration(
-                "namespace still contains a process or cannot be checked",
-            ));
-        }
+        self.require_netns_empty(id, &metadata, None)?;
         self.run_ip("delete aborted namespace", &["netns", "delete", id])?;
         self.cleanup_uplink_after_namespace(id)
     }
@@ -1436,7 +1453,6 @@ impl Runtime {
                 RuntimeError::Io(error)
             }
         })?;
-        File::open(self.config.chroot_base.join(".claims").join(id))?.sync_all()?;
         let record: ProcessRecord = serde_json::from_reader(file)?;
         if record.resource_id != id || record.pid == 0 || record.start_time_ticks == 0 {
             return Err(RuntimeError::IdentityMismatch("record fields"));
@@ -1820,7 +1836,27 @@ fn copy_private_kernel(
         .create_new(true)
         .mode(0o600)
         .open(destination)?;
-    if io::copy(&mut input, &mut output)? != original.len() {
+    let cloned = if original.len() > 0 {
+        match rustix::fs::ioctl_ficlone(&output, &input) {
+            Ok(()) => true,
+            Err(
+                rustix::io::Errno::XDEV
+                | rustix::io::Errno::OPNOTSUPP
+                | rustix::io::Errno::INVAL
+                | rustix::io::Errno::NOSYS,
+            ) => false,
+            Err(error) => return Err(errno_to_io(error).into()),
+        }
+    } else {
+        false
+    };
+    if cloned {
+        if output.metadata()?.len() != original.len()
+            || FileStamp::from_metadata(&original) != FileStamp::from_metadata(&input.metadata()?)
+        {
+            return Err(RuntimeError::IdentityMismatch("kernel length changed"));
+        }
+    } else if io::copy(&mut input, &mut output)? != original.len() {
         return Err(RuntimeError::IdentityMismatch("kernel length changed"));
     }
     // Jailer has already dropped Firecracker's credentials. Do not inherit the
@@ -1935,6 +1971,36 @@ pub(crate) fn write_new_record<T: Serialize>(path: &Path, value: &T) -> Result<(
     Ok(())
 }
 
+fn netns_has_processes_via_proc(expected_dev: u64, expected_ino: u64) -> Option<bool> {
+    let proc_dir = fs::read_dir("/proc").ok()?;
+    let is_root = rustix::process::geteuid().as_raw() == 0;
+    for entry in proc_dir {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        match fs::metadata(entry.path().join("ns/net")) {
+            Ok(meta) => {
+                if meta.dev() == expected_dev && meta.ino() == expected_ino {
+                    return Some(true);
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error)
+                if rustix::io::Errno::from_io_error(&error) == Some(rustix::io::Errno::SRCH) => {}
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_root => {}
+            Err(_) => return None,
+        }
+    }
+    Some(false)
+}
+
 fn path_present(path: &Path) -> Result<bool, RuntimeError> {
     match fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -1949,9 +2015,9 @@ pub(crate) fn read_trusted_record<T: DeserializeOwned>(path: &Path) -> Result<T,
     if !metadata.is_file() || metadata.mode() & 0o077 != 0 {
         return Err(RuntimeError::IdentityMismatch("record type or permissions"));
     }
-    // Recovery may see a published target whose writer died before syncing
-    // the rename. Stabilize its directory before treating it as authority.
-    File::open(path.parent().ok_or(RuntimeError::InvalidId)?)?.sync_all()?;
+    if path.parent().is_none() {
+        return Err(RuntimeError::InvalidId);
+    }
     Ok(serde_json::from_reader(File::open(path)?)?)
 }
 
@@ -2044,6 +2110,34 @@ fn parse_proc_stat(stat: &str) -> Result<ProcStatus, RuntimeError> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObservedProcessDisposition {
+    SignalTarget,
+    AlreadyExitedOrReused,
+    CmdlineMismatch,
+}
+
+/// Pure anti-PID-reuse & zombie/cmdline guard used by `verified_process`:
+/// never signals a reused PID (`observed_start != record_start`), zombie/dead task
+/// (`'Z'`/`'X'`), or a task whose command line does not carry `--id`.
+pub(crate) fn classify_verified_process(
+    record_start: u64,
+    observed_start: u64,
+    proc_state: u8,
+    cmdline_matches_id: bool,
+) -> ObservedProcessDisposition {
+    if observed_start != record_start {
+        return ObservedProcessDisposition::AlreadyExitedOrReused;
+    }
+    if proc_state == b'Z' || proc_state == b'X' {
+        return ObservedProcessDisposition::AlreadyExitedOrReused;
+    }
+    if !cmdline_matches_id {
+        return ObservedProcessDisposition::CmdlineMismatch;
+    }
+    ObservedProcessDisposition::SignalTarget
+}
+
 fn verified_process(record: &ProcessRecord) -> Result<Option<std::os::fd::OwnedFd>, RuntimeError> {
     if !record.source_identity()?.is_alive()? {
         return Ok(None);
@@ -2060,12 +2154,15 @@ fn verified_process(record: &ProcessRecord) -> Result<Option<std::os::fd::OwnedF
     let Some(status) = read_proc(record.pid)? else {
         return Ok(None);
     };
-    // A reused PID proves the recorded process exited. Keep the pidfd bound
-    // to the original task and never signal the replacement.
-    if status.start_time_ticks != record.start_time_ticks {
-        return Ok(None);
-    }
-    if status.state == 'Z' || status.state == 'X' {
+    let state_byte = u8::try_from(u32::from(status.state)).unwrap_or(0);
+    // Short-circuit before reading /proc/<pid>/cmdline when PID was reused or exited.
+    if classify_verified_process(
+        record.start_time_ticks,
+        status.start_time_ticks,
+        state_byte,
+        true,
+    ) == ObservedProcessDisposition::AlreadyExitedOrReused
+    {
         return Ok(None);
     }
     let cmdline = fs::read(format!("/proc/{}/cmdline", record.pid))?;
@@ -2077,10 +2174,19 @@ fn verified_process(record: &ProcessRecord) -> Result<Option<std::os::fd::OwnedF
     let id_pair = args
         .windows(2)
         .any(|part| part[0] == b"--id" && part[1] == record.resource_id.as_bytes());
-    if !args.contains(&exact_id.as_bytes()) && !id_pair {
-        return Err(RuntimeError::IdentityMismatch("process command line"));
+    let cmdline_matches_id = args.contains(&exact_id.as_bytes()) || id_pair;
+    match classify_verified_process(
+        record.start_time_ticks,
+        status.start_time_ticks,
+        state_byte,
+        cmdline_matches_id,
+    ) {
+        ObservedProcessDisposition::SignalTarget => Ok(Some(pidfd)),
+        ObservedProcessDisposition::AlreadyExitedOrReused => Ok(None),
+        ObservedProcessDisposition::CmdlineMismatch => {
+            Err(RuntimeError::IdentityMismatch("process command line"))
+        }
     }
-    Ok(Some(pidfd))
 }
 
 fn errno_to_io(error: rustix::io::Errno) -> io::Error {
@@ -2685,6 +2791,60 @@ mod console_policy_tests {
         );
         assert!(serde_json::from_str::<ConsolePolicy>("\"file\"").is_err());
         assert!(serde_json::from_str::<ConsolePolicy>("\"bounded_tail\"").is_err());
+    }
+}
+
+#[cfg(test)]
+mod p3_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn has_private_netns_and_read_record_without_claim_dir_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = "vm-p3-read";
+        let claim = dir.path().join(".claims").join(id);
+        fs::create_dir_all(&claim).unwrap();
+        let record = ProcessRecord {
+            resource_id: id.into(),
+            pid: 12345,
+            start_time_ticks: 67890,
+            boot_id: "11111111-2222-4333-8444-555555555555".into(),
+            launch_cpu_domain: vec![0],
+        };
+        write_new_record(&claim.join("record.json"), &record).unwrap();
+
+        let base_cfg = RuntimeConfig {
+            workcheckpoint_legacy_mmio: false,
+            workcheckpoint_kernel: None,
+            guest_instance_id: "guest".into(),
+            console_policy: Some(ConsolePolicy::Discard),
+            host_slot: None,
+            jailer: PathBuf::from("/usr/bin/true"),
+            firecracker: PathBuf::from("/usr/bin/firecracker"),
+            chroot_base: dir.path().to_path_buf(),
+            kernel: PathBuf::new(),
+            rootfs: PathBuf::new(),
+            vm_uid: 10001,
+            vm_gid: 10001,
+            vcpu_count: 1,
+            memory_mib: 128,
+            host_resources: None,
+            private_netns: None,
+            access_token_hash: None,
+        };
+        let rt_no_net = Runtime {
+            config: base_cfg.clone(),
+        };
+        assert!(!rt_no_net.has_private_netns());
+        assert_eq!(rt_no_net.read_record(id).unwrap(), record);
+
+        let rt_net = Runtime {
+            config: RuntimeConfig {
+                private_netns: Some(PathBuf::from(format!("/run/netns/{id}"))),
+                ..base_cfg
+            },
+        };
+        assert!(rt_net.has_private_netns());
     }
 }
 

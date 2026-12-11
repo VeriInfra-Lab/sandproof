@@ -28,7 +28,12 @@ impl RestoredDataPins {
     }
 
     pub(super) fn drained(&self) -> bool {
-        *self.revoked.borrow() && self.revoked.receiver_count() == 0 && self.drain.drained()
+        crate::application::data_drain::pin_drained(
+            *self.revoked.borrow(),
+            self.revoked.receiver_count(),
+            self.drain.strong_count(),
+            self.drain.is_unknown(),
+        )
     }
 
     fn new(route: RestoreRouteIdentity) -> Self {
@@ -137,7 +142,7 @@ fn resolve<H: ControllerHost>(
     let carrier = journal
         .current_branch_parent(identity, context, now)
         .map_err(route_error)?;
-    let branch = match &route.execution.target {
+    let (branch, installed) = match &route.execution.target {
         TargetId::Original { .. } => {
             let world = journal.world().map_err(map_journal)?;
             let record = world
@@ -156,7 +161,7 @@ fn resolve<H: ControllerHost>(
             journal
                 .check(core::ControllerInput::Access(access))
                 .map_err(route_error)?;
-            None
+            (None, None)
         }
         TargetId::Branch { branch } => {
             let selector = journal
@@ -176,15 +181,22 @@ fn resolve<H: ControllerHost>(
             if original.parent() != &carrier {
                 return Err(ApplicationError::NotFound);
             }
-            Some(selector)
+            let installed = journal
+                .checkpoint_migrated_sdk_assignment(root, route, &original)
+                .map_err(route_error)?;
+            (Some(selector), installed)
         }
     };
     let process = journal
         .source_for_capture::<H::Evidence>(carrier.sandbox())
         .map_err(route_error)?;
-    let assignment = journal
-        .checkpoint_restored_sdk_route(root, route, &carrier, &process, branch.as_ref())
-        .map_err(route_error)?;
+    let assignment = if let Some(installed) = installed {
+        installed
+    } else {
+        journal
+            .checkpoint_restored_sdk_route(root, route, &carrier, &process, branch.as_ref())
+            .map_err(route_error)?
+    };
     Ok((carrier, process, assignment))
 }
 
@@ -233,7 +245,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let pin = pins
             .entry(route.port.get())
             .or_insert_with(|| RestoredDataPins::new(route.clone()));
-        if pin.route != *route {
+        if pin.route != *route && !pin.drained() {
             return Err(ApplicationError::Conflict);
         }
         if *pin.revoked.borrow() {

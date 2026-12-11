@@ -68,5 +68,5 @@ Session/Profile 查询并分离顺序校验循环后，仍在 `valid_lifecycle_s
 不把它们转为可信条件，也不因此阻止未启用的小功能批先接受审查。
 
 接口 `AcceptedLifecycleIntent`/Context 的实际测试和信任条件见
-[逐接口依赖登记](../../../docs/formal/dependencies.md#v3-中心身份的薄连接)。
+[逐接口依赖登记](../../../docs/formal/dependencies.md#第一阶段新增依赖合同)。
 原 #642 局部定理不背书这里的新中心状态或 checker。

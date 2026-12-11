@@ -3,7 +3,7 @@ use sandproof_center_core::{CenterState, DecisionError};
 use sandproof_controller_service::application::branching::BranchRelayPort;
 use sandproof_protocol::{
     checkpoint::{
-        TargetExecution,
+        TargetExecution, TargetId,
         restore::{RestoreActivationPermit, RestoreActivationReceipt, RestoreRouteIdentity},
     },
     internal::NodeIdentity,
@@ -23,6 +23,8 @@ pub(super) struct Activation {
     receipt: Option<RestoreActivationReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     carrier_exit: Option<TerminalLifecycleObservation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resumed_port_transfer: Option<ContentDigest>,
 }
 
 impl Record {
@@ -53,6 +55,10 @@ impl Record {
             && self.activation_permit().is_some_and(|permit| {
                 &permit.dispatch.candidate.session == parent && permit.port == port
             })
+            && self
+                .restore_activation
+                .as_ref()
+                .is_some_and(|claim| claim.resumed_port_transfer.is_none())
     }
 
     pub(crate) fn claim_restore_activation(
@@ -75,6 +81,7 @@ impl Record {
             permit: permit.clone(),
             receipt: None,
             carrier_exit: None,
+            resumed_port_transfer: None,
         });
         Ok(())
     }
@@ -115,6 +122,11 @@ impl Record {
             let dispatch = &permit.dispatch;
             let plan = &self.plan;
             permit.valid() && BranchRelayPort::new(permit.port.get()).is_some()
+                && claim.resumed_port_transfer.is_none_or(|digest| {
+                    *digest.as_bytes() != [0; 32] && claim.receipt.is_some()
+                        && matches!(permit.dispatch.candidate.target, TargetId::Branch { .. })
+                        && !self.source_retirement_pending() && !self.reader_held()
+                })
                 && dispatch.operation == plan.operation && dispatch.request == plan.request
                 && dispatch.carrier.node == plan.host
                 && Some(dispatch.carrier.accepted_version) == plan.lifecycle_version
@@ -260,11 +272,92 @@ impl CheckpointLedger {
         matching.next().is_none().then_some(original)
     }
 
+    /// Resolve the actual published member, including settlement of both
+    /// its prior execution and its material reader, before whole-VM capture.
+    pub(crate) fn frozen_branch_route(
+        &self,
+        selector: &sandproof_controller_service::application::branching::BranchAccessSelector,
+        host: &NodeIdentity,
+        resumed: Option<&RestoreRouteIdentity>,
+    ) -> Result<Option<RestoreRouteIdentity>, DecisionError> {
+        let mut source = TargetExecution {
+            session: selector.batch.parent.clone(),
+            incarnation: selector.batch.incarnation,
+            target: TargetId::Branch {
+                branch: selector.branch.clone(),
+            },
+            generation: std::num::NonZeroU64::MIN,
+        };
+        source.generation = self
+            .execution_generation(&selector.operation.owner, &source)
+            .try_into()
+            .map_err(|_| DecisionError::Conflict)?;
+        if let Some(resumed) = resumed {
+            if source.generation < resumed.execution.generation {
+                return Ok(Some(resumed.clone()));
+            }
+            if source.generation == resumed.execution.generation {
+                return Err(DecisionError::Conflict);
+            }
+        }
+        if source.generation == std::num::NonZeroU64::MIN {
+            return Ok(None);
+        }
+        let route = self
+            .released_branch_source_route(&selector.operation, &source, host)
+            .ok_or(DecisionError::Conflict)?;
+        let record = self.find(&route.operation).ok_or(DecisionError::Conflict)?;
+        if record.reader_held() {
+            return Err(DecisionError::Conflict);
+        }
+        Ok(Some(route))
+    }
+
+    /// Transfer the old permit's port hold to the confirmed batch publication.
+    /// The activation receipt and public result still identify the original Restore.
+    pub(crate) fn transfer_resumed_branch_port(
+        &mut self,
+        route: &RestoreRouteIdentity,
+        publication: ContentDigest,
+    ) -> Result<(), DecisionError> {
+        let row = self
+            .find_mut(&route.operation)
+            .ok_or(DecisionError::Conflict)?;
+        if row.source_retirement_pending() || row.reader_held() {
+            return Err(DecisionError::Conflict);
+        }
+        let claim = row
+            .restore_activation
+            .as_mut()
+            .ok_or(DecisionError::Conflict)?;
+        let receipt = claim.receipt.as_ref().ok_or(DecisionError::Conflict)?;
+        let original = &receipt.permit.dispatch.candidate;
+        if receipt.permit.port != route.port
+            || original.session != route.execution.session
+            || original.target != route.execution.target
+            || original.generation != route.execution.generation
+            || !matches!(original.target, TargetId::Branch { .. })
+        {
+            return Err(DecisionError::Conflict);
+        }
+        if claim.resumed_port_transfer.is_none() {
+            if *original != route.execution || receipt.listener != route.listener {
+                return Err(DecisionError::Conflict);
+            }
+            claim.resumed_port_transfer = Some(publication);
+        }
+        Ok(())
+    }
+
     pub(crate) fn restored_routes(&self, center: &CenterState) -> Vec<RestoreRouteIdentity> {
         self.records
             .iter()
             .filter_map(|row| {
-                let receipt = row.published_restore_activation()?;
+                let claim = row.restore_activation.as_ref()?;
+                if claim.resumed_port_transfer.is_some() {
+                    return None;
+                }
+                let receipt = claim.receipt.as_ref()?;
                 let dispatch = &receipt.permit.dispatch;
                 let execution = &dispatch.candidate;
                 let carrier =

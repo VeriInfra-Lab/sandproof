@@ -1,69 +1,125 @@
-# Sandproof
+# CertiBox
 
 **English** · [简体中文](README.zh-CN.md)
 
-Sandproof is a stateful sandbox system implemented in Rust, with Lean proofs for selected control logic. Its current goal is reliable suspension, unloading, restoration on the same host, and resource reclamation despite management-service crashes, request retries, and concurrent operations.
+**CertiBox** is a formally verified, crash-resilient stateful sandbox system built in Rust and Lean 4. It is designed for long-running AI agent and stateful compute workloads that require safe suspension, fast restoration, and high-density branching without losing user state or violating isolation—even across control-plane crashes, request retries, and concurrent data-plane writes.
 
-## Current goals
+> **Naming note:** Internal Cargo crates and repository paths retain the legacy `sandproof-*` identifier prefix to keep pinned formal-verification manifests stable.
 
-The first stage focuses on three connected problems:
+---
 
-- **Preserve the latest state.** Capture full memory, VM/device state, and the matching private disk during the same freeze interval before unloading the old VM. Restoration must continue the original session's state.
-- **Maintain exclusive execution authority.** Restore into a new execution incarnation. Old executors, duplicate requests, and late acknowledgments must not permit duplicate execution. Clients use operation keys to retrieve the result of the original request.
-- **Reclaim recovery materials safely.** Release the execution slot after unloading while continuing to account for the session and its recovery materials. Materials still used by a restore operation or a running VM must not be deleted prematurely.
+## Core Architecture
 
-The system retains a real center-to-host network path: one active center writer with authoritative Redis, and one fixed Linux/KVM host with SQLite, supporting multiple users and sessions. The center owns global authorization, bindings, reservations, and intent; the host owns local control, persistence, physical execution, and precise cleanup. Redis, SQLite, files, and the VMM do not share an atomic transaction.
+CertiBox unifies two complementary execution modes under a single verified control and runtime foundation:
 
-The [project plan (#1)](https://github.com/VeriInfra-Lab/sandproof/issues/1) and [first-stage blueprint](docs/project-blueprint.md) define the current scope. The new V0–V9 work is tracked in #632–#641, linked from the project plan. Delivery requires a working system, conditional proofs for the designated Rust implementation, and reproducible experiments covering state continuity, failures, and resources.
+```text
+                       ┌───────────────────────────────────────────┐
+                       │          Control Plane (Center)           │
+                       │  Global authority · Leases · Operation    │
+                       │  idempotency · Authoritative Redis (V1/V2)│
+                       └─────────────────────┬─────────────────────┘
+                                             │ mTLS RPC + Operation Keys
+                       ┌─────────────────────▼─────────────────────┐
+                       │           Host Controller (V3/V4/V5/V8)   │
+                       │  Durable inbox · SQLite · Write draining  │
+                       │  Single-activation fencing · Material GC  │
+                       └──────────┬─────────────────────┬──────────┘
+                                  │                     │
+              ┌───────────────────▼──────────┐ ┌────────▼───────────────────┐
+              │ Mode 1: Stateful MicroVMs    │ │ Mode 2: Instant Branching  │
+              │ (Firecracker + V6 Runtime)   │ │ (Stock Linux Btrfs +       │
+              │ • Sparse 4 MiB Merkle4M      │ │  Namespace + branchd)      │
+              │ • syncfs + UFFD/template     │ │ • Zero kernel patches      │
+              │ • Lineage & anti-PID-reuse   │ │ • Per-branch token auth    │
+              │   guards                     │ │ • root_fd path containment │
+              └──────────────────────────────┘ └────────────────────────────┘
+```
 
-## Goals and implementation status
+### Mode 1: Crash-Safe Stateful MicroVMs
+CertiBox separates global coordination (an authoritative center backed by Redis) from local host execution (a Linux/KVM host backed by SQLite and Firecracker) without assuming any cross-layer atomic transaction across Redis, SQLite, disk snapshots, and the VMM:
+- **State continuity (`LC-G1`)**: In-flight data-plane writes are drained and write routes revoked before VM freeze; full memory, VM/device state, and private disk state are captured coherently (using sparse 4 MiB `Merkle4M` integrity hashing, `syncfs`, and UFFD/template fast restore) before unloading the previous execution.
+- **Exclusive execution authority (`LC-G2`)**: Every restoration creates a monotonically advancing execution incarnation with single-activation fencing and operation-key idempotency, preventing split-brain execution from duplicate requests, late acknowledgments, or stale executors.
+- **Safe material reclamation (`LC-G3` / `LC-G4`)**: Unloading releases execution slots while keeping recovery materials pinned until no active restore, running VM, or live connection depends on them.
 
-The production path includes create, full unload, management-process restart, same-host resume, and destroy with recovery-material reclamation. Recorded revisions have passed the normal two-session/two-cycle real-machine scenario and selected failure scenarios. **These engineering results do not establish complete formal verification or acceptance of every failure interleaving.** Exact revisions, remaining obligations, and proof applicability are maintained only in [proof coverage](docs/proof-coverage.md#current-status).
+### Mode 2: Zero-Kernel-Patch Instant Branching (`branchd`)
+For high-density branching workloads on stock Linux kernels, CertiBox combines Btrfs copy-on-write storage, Linux namespace containment, and the guest daemon `branchd`:
+- **Strict revocation**: Unregistering a branch immediately invalidates every HTTP route (returning `401 Unauthorized` with connection close), even for previously valid tokens.
+- **Cross-branch isolation**: Constant-time SHA-512 token authentication, `root_fd`-anchored path traversal and symlink-loop prevention (re-anchoring absolute symlinks inside the branch root), and per-branch PID signal isolation prevent cross-branch access or escape.
 
-This is the integration development baseline, not a deployment release. Historical core proofs and component tests apply only to their recorded inputs and assumptions.
+---
 
-The first stage requires full snapshots on the same host and loading a restored VM in a paused state. Suspension and restoration must not reset the session's total lifetime. New lifecycle operations require an operation key known to the client before its first send. Existing SDK create calls without a key do not automatically acquire safe retry semantics, and existing TCP/vsock connections are not guaranteed to survive restoration.
+## Machine-Checked Formal Verification
 
-Cross-host migration, fork, incremental snapshots, object storage, center high availability, proofs of the complete guest protocol, and RAM recovery after arbitrary VMM death are outside this stage. Template builds and image conversion continue to rely on engineering tests. **Runtime snapshot management, restoration authority, and cleanup decisions are project-owned logic that must be verified in this stage.**
+CertiBox extracts **real production Rust code** directly into Lean 4.31 via **Charon + Aeneas** orchestrated by **`qedup` v1.0** (`proofs/`). All verified properties are checked by the Lean 4 kernel with **0 `sorry`, 0 `admit`, 0 `native_decide`, and 0 unregistered axioms**.
 
-## Development entry points
+### Verified Coverage (`135 / 135 own_L3`, `134 / 134 eff_L3`)
 
-Detailed documentation is currently primarily in Chinese. This English README is an entry point; it does not imply that all documents have English translations.
+| Layer | Rust Crates Extracted | Machine-Checked (`L3:KernelProved`) Guarantees | Theorems |
+|---|---|---|---:|
+| **Abstract Models** | *(Pure Lean)* | `LC-G1` state continuity, `LC-G2` unique execution, `LC-G3` safe material retention, monotone restore lineage | 5 |
+| **V1 Center Core** | `sandproof-center-core` | Monotonic lifecycle versioning, operation replay idempotency & conflict rejection, `StateLost` irreversibility, unload/resume phase guards, capacity & highwater overflow safety | 20 |
+| **V2 Center Store** | `sandproof-center-store` | `BoundedWriter` framing & overflow guards, write-fencing on uncertain CAS outcomes, durable reaffirmation, three-step fence recovery | 10 |
+| **V3 / V4 Local Core** | `sandbox-controller-core` | Host slot allocation/release (`reduce_slot`), failure-preserving `PauseContinue` (M1), `Resume` admission, `PauseCommit` stop-VM handoff gates, `handle_file_write` access gate | 24 |
+| **V5 Local Service** | `sandproof-controller-service` | Write-once restore activation & reload prohibition (M2), retirement completeness & pin closure (M3), `FullCapture` non-terminal stop protection, `InboxAdmission` lifetime invariance | 19 |
+| **V6 Host Runtime** | `sandbox-runtime` | Snapshot bundle & sparse `Merkle4M` integrity/bounds, `RestoreIntent` & `diff_parent` lineage + single-activation, anti-PID-reuse `(pid, start_time_ticks, boot_id)` stop guard | 23 |
+| **V8 Write Drain** | `sandproof-controller-service` | `DataLease` refcount & `local_routes_dropped` drain gate, `Unload`/renewal revocation, pre-freeze drain barrier wired into `LC-G1` | 9 |
+| **Mode 2 `branchd`** | `sandproof-guest-service`, `sandproof-guest-runtime` | Released-branch unconditional `401`, constant-time header/token/registration & PID-signal isolation, `root_fd` `..` traversal & 40-hop symlink re-anchoring | 14 |
+| **V9 System Composition** | *Cross-crate composition* | Unified Mode 1 (`LC-G1..G4`, M1–M3, V1–V6, V8) + Mode 2 (`branchd`) master theorem (`V9SystemCompositionMaster`) and explicit TCB envelope (`V9EndToEndWithTcbBoundaries`) | 11 |
+| **Total** | **7 production Rust crates** | **135 `own_L3` (`134` pure `eff_L3` + `1` explicit TCB envelope)** | **135** |
 
-- [Project plan and tasks](https://github.com/VeriInfra-Lab/sandproof/issues/1), [milestones](https://github.com/VeriInfra-Lab/sandproof/milestones)
-- [Contributing guide](CONTRIBUTING.md): branches, commits, PRs, testing, and documentation; task branch → integration → main
-- [Documentation index for this branch](docs/README.md): integrated baseline documentation and tooling
-- [Current stage blueprint](docs/project-blueprint.md), [architecture](docs/ARCHITECTURE.md), and [module contracts](docs/module-contracts.md): current goals, responsibilities, and failure semantics
-- [Current verification design](docs/formal-verification-design.md), [proof coverage](docs/proof-coverage.md), and [acceptance plan](docs/testing-plan.md): target properties, applicability, and real-machine acceptance criteria
-- [CI runs](https://github.com/VeriInfra-Lab/sandproof/actions)
+### Explicit, Narrowed TCB Envelope
 
-## Code and proofs
+CertiBox tracks its remaining trusted computing base explicitly as 14 typed `@[qedup.boundary]` contracts composed in [EndToEndTcbEnvelope.lean](proofs/Properties/EndToEndTcbEnvelope.lean) (visible directly via `qedup bounds`), rather than hidden global axioms:
+- **Host execution primitives (`S-C1..S-C6`, 6 boundaries)**: Linux kernel/KVM, Firecracker VMM freeze/restore/stop primitives, filesystem atomicity, and SHA-256/SHA-512 cryptographic collision resistance (after V6 pure Rust policy, lineage, and anti-PID-reuse checks were proved at L3).
+- **External storage & extension isolation (8 boundaries)**: Redis (`3`), SQLite durability (`1`), and kernel-mode no-op hooks for unverified checkpoint/fork extensions (`4`).
 
-| Directory | Purpose |
+Exact commit bindings, pinned `qedup` manifest hashes, and real-machine KVM E2E evidence are maintained in [Proof Coverage](docs/proof-coverage.md#current-status).
+
+---
+
+## Repository Layout
+
+| Directory | Role |
 |---|---|
-| `sandbox-center-core/`, `sandbox-center-store/` | Pure center decisions and persistent coordination through Redis |
-| `controller-core/`, `controller-service/` | Local host control, SQLite, and recovery orchestration |
-| `sandbox-node/`, `sandbox-runtime/` | Node protocol integration, physical resource execution, and precise cleanup |
-| `sandbox-center/`, `sandbox-server/` | Assembly entry points for the center and protected host services |
-| `SandboxModel/` | Lean models, properties, and correspondence proofs for designated Rust code |
-| `verification/` | Pinned Charon/Aeneas extraction, toolchain documentation, and proof dependency audits |
-| `scripts/`, `tools/` | Functional checks, proof acceptance, deployment, and development tools |
-| `docs/`, `benchmarks/` | Integrated design and coverage records, plus pinned compatibility and benchmark entry points |
+| `proofs/` | Active `qedup` v1.0 formal verification workspace (`Models/`, `Contracts/`, `Units/`, `Properties/`) covering 7 Rust crates |
+| `sandbox-center-core/`, `sandbox-center-store/` | Center pure decision core and authoritative Redis coordination |
+| `controller-core/`, `controller-service/` | Local host state machine, SQLite persistence, data draining, and lifecycle orchestration |
+| `sandbox-runtime/`, `sandbox-node/` | Firecracker microVM runtime, sparse `Merkle4M` snapshot store, UFFD/template restore, and anti-PID-reuse process control |
+| `sandbox-guest-core/`, `sandbox-guest-runtime/`, `sandbox-guest-service/` | Guest daemon (`branchd`), Btrfs/namespace containment, and token-authenticated branch plane |
+| `sandbox-protocol/`, `sandbox-internal/`, `sandbox-data-transport/`, `sandbox-stream-codec/` | Wire protocols, mTLS internal RPCs, and data-plane framing |
+| `sandbox-api/`, `sandbox-center-service/`, `sandbox-host-service/`, `sandbox-center/`, `sandbox-server/` | Public API shell, service wiring, and deployable binaries |
+| `scripts/`, `tools/`, `benchmarks/` | Local/CI checks, `qedup` proof workflows, and KVM/Terminal-Bench acceptance harnesses |
+| `docs/` | Architecture, module contracts, verification design, proof coverage, and testing plans |
+| `SandboxModel/`, `verification/` | Archived legacy Lean models and pre-`qedup` extraction tooling (frozen reference) |
 
-## Local checks
+---
 
-Follow the [contributing guide](CONTRIBUTING.md) and [CI environment instructions](docs/ci.md) to prepare the pinned toolchains, Python, and a verified Redis binary. Set `SANDPROOF_REDIS_SERVER` explicitly.
+## Running Checks & Reproducing Proofs
 
+### Core Rust & Documentation Checks
 ```sh
-bash scripts/check-function.sh             # Complete Linux baseline checks
-bash scripts/check-function.sh --portable  # macOS development checks; not Linux acceptance
+# Fast v0.3 verification kernel checks (5 core crates + doc link/anchor validation)
+bash scripts/check-v03-core.sh
+
+# Full Linux functional baseline checks (requires SANDPROOF_REDIS_SERVER)
+bash scripts/check-function.sh
 ```
 
-Before proof development, read the entire [proof workflow](docs/proof-workflow.md) and use its designated service and pinned toolchain. The complete proof acceptance entry point is:
+### Reproducing Lean 4 / `qedup` Verification
+With the pinned Lean 4.31, Charon, Aeneas, and `qedup` v1.0 toolchain configured (see [Proof Workflow](docs/proof-workflow.md) and [proofs/README.md](proofs/README.md)):
 
 ```sh
-scripts/bootstrap-aeneas.sh  # Prepare the pinned toolchain on first use
-scripts/verify-controller.sh
+qedup sync --json
+qedup verify --full --pin --base origin/integration --json
+qedup bounds --json
 ```
 
-Lean is the source of the protocol specification. Charon/Aeneas extracts designated real Rust into Lean functions, whose correspondence with the specification is then proved. Extraction is limited by the pinned toolchain's supported subset and external contracts. Model theorems, implementation correspondence, native tests, and Linux/KVM experiments are reported separately. Existing results apply only to their recorded code, inputs, failure models, and assumptions; they do not establish complete verification of the system, virtualization isolation, or the underlying OS.
+---
+
+## Documentation
+
+Detailed engineering and verification documentation is indexed in [docs/README.md](docs/README.md) (primarily in Chinese):
+
+- [Architecture](docs/ARCHITECTURE.md) · [Module Contracts](docs/module-contracts.md) · [Project Blueprint](docs/project-blueprint.md)
+- [Formal Verification Design](docs/formal-verification-design.md) · [Proof Coverage & Pinned Manifests](docs/proof-coverage.md#current-status) · [Proof Workflow](docs/proof-workflow.md)
+- [System Acceptance Plan (KVM & Terminal-Bench)](docs/testing-plan.md) · [CI Environment](docs/ci.md) · [Contributing Guide](CONTRIBUTING.md)

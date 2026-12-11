@@ -40,6 +40,20 @@ fn finish_permitted_activation(
 
 // Both activation and its observation-only recovery require fresh guest
 // readiness on the same loaded candidate and the same generation credential.
+fn verify_restore_guest_readiness_once(
+    already_verified: &std::cell::Cell<bool>,
+    probe: impl FnOnce() -> NodeResult<String>,
+) -> NodeResult<()> {
+    if already_verified.get() {
+        return Ok(());
+    }
+    if probe()? != "200" {
+        return Err("restore activation/current guest credential not observed".into());
+    }
+    already_verified.set(true);
+    Ok(())
+}
+
 fn confirm_restore_authorization(
     original: &LoadedSnapshotObservation,
     mut observe: impl FnMut() -> NodeResult<LoadedSnapshotObservation>,
@@ -53,6 +67,21 @@ fn confirm_restore_authorization(
     verify_services(&running.process)?;
     if observe()? != running || !credential_is_current()? {
         return Err("restore candidate or credential changed while checking guest services".into());
+    }
+    Ok(running)
+}
+
+fn confirm_running_credential_once(
+    original: &LoadedSnapshotObservation,
+    observe: impl FnOnce() -> NodeResult<LoadedSnapshotObservation>,
+    credential_is_current: impl FnOnce() -> NodeResult<bool>,
+) -> NodeResult<LoadedSnapshotObservation> {
+    let running = observe()?;
+    if running.process != original.process
+        || running.state != LoadedSnapshotState::Running
+        || !credential_is_current()?
+    {
+        return Err("restore candidate or credential changed after activation".into());
     }
     Ok(running)
 }
@@ -442,7 +471,7 @@ impl LinuxWorker {
         let item = cleanup.item();
         if !slot
             .helper_gate
-            .branch_route_drained(&slot, item.member.target.port)?
+            .branch_route_drained(&slot, item.member.effective_port())?
         {
             return Err("revoked branch relay has not drained".into());
         }
@@ -724,16 +753,25 @@ impl LinuxWorker {
         if branch_install.is_some() && listener.is_none() {
             return Err("branch restore requires the protected target listener".into());
         }
+        let file_access_verified = std::cell::Cell::new(false);
         let confirm = || {
+            // When activation already verified guest file access and no branch
+            // listener is active, avoid a redundant back-to-back observe()
+            // roundtrip with no service check in between.
+            if !observe_only && listener.is_none() && file_access_verified.get() {
+                return confirm_running_credential_once(
+                    &before,
+                    || context.observe(),
+                    || Ok(self.secret(context.sandbox, context.generation)? == secret),
+                );
+            }
             confirm_restore_authorization(
                 &before,
                 || context.observe(),
                 |process| {
-                    if self.guest_file_status(&context.name, &secret.token)? != "200" {
-                        return Err(
-                            "restore activation/current guest credential not observed".into()
-                        );
-                    }
+                    verify_restore_guest_readiness_once(&file_access_verified, || {
+                        self.guest_file_status(&context.name, &secret.token)
+                    })?;
                     if let Some(listener) = &listener {
                         listener.observe(|request| {
                             context
@@ -777,6 +815,7 @@ impl LinuxWorker {
                     // authorization; never dispatch startup a second time.
                     || {
                         self.initialize_guest_authorization(&context.name, &secret)?;
+                        file_access_verified.set(true);
                         if let Some(listener) = &listener {
                             bind_restored_listener(context, &before.process, listener)?;
                         }
@@ -787,6 +826,7 @@ impl LinuxWorker {
             };
             #[cfg(debug_assertions)]
             if !observe_only && Self::restore_activation_gate(context, &after, &secret.token)? {
+                file_access_verified.set(false);
                 confirm()?;
             }
             Ok(after)
@@ -848,3 +888,43 @@ mod activation_tests;
 #[cfg(test)]
 #[path = "restore_prepare_observation_tests.rs"]
 mod prepare_observation_tests;
+
+#[cfg(test)]
+mod restore_perf_tests {
+    use super::*;
+    use sandbox_runtime::RuntimeProcessIdentity;
+    use std::cell::Cell;
+
+    #[test]
+    fn single_observe_credential_confirm_avoids_duplicate_vmm_roundtrip() {
+        let running = LoadedSnapshotObservation {
+            process: RuntimeProcessIdentity {
+                pid: 42,
+                start_time_ticks: 99,
+                boot_id: "00000000-0000-0000-0000-000000000001".into(),
+            },
+            state: LoadedSnapshotState::Running,
+        };
+        let calls = Cell::new(0);
+        let confirmed = confirm_running_credential_once(
+            &running,
+            || {
+                calls.set(calls.get() + 1);
+                Ok(running.clone())
+            },
+            || Ok(true),
+        )
+        .unwrap();
+        assert_eq!(confirmed, running);
+        assert_eq!(calls.get(), 1);
+
+        // Rotated credential or exited candidate still fails closed.
+        assert!(
+            confirm_running_credential_once(&running, || Ok(running.clone()), || Ok(false))
+                .is_err()
+        );
+        let mut exited = running.clone();
+        exited.state = LoadedSnapshotState::Exited;
+        assert!(confirm_running_credential_once(&running, || Ok(exited), || Ok(true)).is_err());
+    }
+}

@@ -19,6 +19,13 @@ use std::{
     time::Duration,
 };
 
+#[path = "snapshot_restore/balloon.rs"]
+pub mod balloon;
+#[path = "snapshot_restore/template_create.rs"]
+pub mod template_create;
+#[path = "snapshot_restore/uffd.rs"]
+pub mod uffd;
+
 /// Physical state of the same candidate. Exited does not permit replaying its
 /// source: the controller's irreversible execution marker decides state loss.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,15 +78,101 @@ fn invalid(message: &'static str) -> RuntimeError {
     RuntimeError::IdentityMismatch(message)
 }
 
+/// Pure boot-plan compatibility guard for `require_snapshot_boot_plan`.
+pub(crate) fn restore_boot_plan_valid(
+    legacy_mmio: bool,
+    protected_matches_expected_legacy: bool,
+    protected_is_none: bool,
+) -> bool {
+    if legacy_mmio {
+        protected_matches_expected_legacy
+    } else {
+        protected_is_none
+    }
+}
+
+/// Pure version/id/config/digest/boot-plan guard for `RestoreIntent::require`.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn restore_intent_valid(
+    version: u32,
+    same_resource_id: bool,
+    same_config: bool,
+    same_manifest_sha256: bool,
+    same_work_sha256: bool,
+    boot_plan_ok: bool,
+) -> bool {
+    version == 1
+        && same_resource_id
+        && same_config
+        && same_manifest_sha256
+        && same_work_sha256
+        && boot_plan_ok
+}
+
+/// Pure loaded-record binding check (`tracked_restore_parent` & `observe_loaded_snapshot`).
+pub(crate) fn loaded_record_matches(same_intent_sha256: bool, same_process: bool) -> bool {
+    same_intent_sha256 && same_process
+}
+
+/// Pure restore API timeout guard (`1s <= timeout <= 300s`).
+pub(crate) fn restore_timeout_valid(secs: u64, nanos: u32) -> bool {
+    if secs < 1 {
+        return false;
+    }
+    secs < 300 || (secs == 300 && nanos == 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ActivationStep {
+    SendResume,
+    AlreadyRunning,
+}
+
+/// Pure pre-activation transition decision for `activate_loaded_snapshot` /
+/// `activate_same_loaded_candidate`: rejects foreign process or exited candidate,
+/// resumes `Paused`, and avoids redundant resume on already `Running`.
+pub(crate) fn decide_activation_step(
+    before_state: LoadedSnapshotState,
+    same_expected_process: bool,
+) -> Option<ActivationStep> {
+    if !same_expected_process {
+        return None;
+    }
+    match before_state {
+        LoadedSnapshotState::Paused => Some(ActivationStep::SendResume),
+        LoadedSnapshotState::Running => Some(ActivationStep::AlreadyRunning),
+        LoadedSnapshotState::Exited => None,
+    }
+}
+
+/// Pure post-activation confirmation guard: must observe the exact same process in `Running`.
+pub(crate) fn accepts_activation_outcome(
+    same_process: bool,
+    after_state: LoadedSnapshotState,
+) -> bool {
+    same_process && after_state == LoadedSnapshotState::Running
+}
+
+/// Pure invariant for Firecracker snapshot load requests: never auto-resumes or remaps network.
+pub(crate) fn load_request_paused_only(
+    resume_vm: bool,
+    clock_realtime: bool,
+    network_overrides_empty: bool,
+) -> bool {
+    !resume_vm && !clock_realtime && network_overrides_empty
+}
+
 pub(super) fn require_snapshot_boot_plan(
     config: &RuntimeConfig,
     protected: Option<[u8; 32]>,
 ) -> Result<(), RuntimeError> {
-    if config.workcheckpoint_legacy_mmio {
-        if protected == Some(BootPlan::for_runtime(config).digest()?) {
-            return Ok(());
-        }
-    } else if protected.is_none() {
+    let ok = if config.workcheckpoint_legacy_mmio {
+        let expected = BootPlan::for_runtime(config).digest()?;
+        restore_boot_plan_valid(true, protected == Some(expected), protected.is_none())
+    } else {
+        restore_boot_plan_valid(false, false, protected.is_none())
+    };
+    if ok {
         return Ok(());
     }
     Err(invalid("restore requested boot plan differs"))
@@ -100,17 +193,48 @@ fn require_snapshot_version(response: &[u8]) -> Result<(), RuntimeError> {
     Ok(())
 }
 
+pub(super) fn sync_restore_staging(root: &File, backing: &File) -> Result<(), RuntimeError> {
+    match fs::syncfs(root) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+            backing.sync_all()?;
+            root.sync_all()?;
+            Ok(())
+        }
+        Err(error) => Err(std::io::Error::from(error).into()),
+    }
+}
+
+fn load_request_with_backend(
+    track_dirty_pages: bool,
+    mem_backend: &uffd::MemBackend,
+) -> Result<Vec<u8>, RuntimeError> {
+    let request = uffd::SnapshotLoadRequest::new(
+        "/restore/restore-state.bin",
+        mem_backend.clone(),
+        track_dirty_pages,
+        false,
+    )?;
+    if !load_request_paused_only(
+        request.resume_vm,
+        request.clock_realtime,
+        request.network_overrides.is_empty(),
+    ) {
+        return Err(invalid(
+            "snapshot load must remain paused without network remap",
+        ));
+    }
+    request.to_json_bytes()
+}
+
+#[cfg(test)]
 fn load_request(track_dirty_pages: bool) -> serde_json::Value {
     // Fixed Firecracker 1.16.1 interface. No request-controlled file paths,
     // implicit auto-resume, UFFD handler or network remapping.
-    json!({
-        "snapshot_path": "/restore/restore-state.bin",
-        "mem_backend": {"backend_type":"File", "backend_path":"/restore/restore-memory.bin"},
-        "track_dirty_pages": track_dirty_pages,
-        "resume_vm": false,
-        "network_overrides": [],
-        "clock_realtime": false,
-    })
+    serde_json::to_value(uffd::SnapshotLoadRequest::default_paused_file(
+        track_dirty_pages,
+    ))
+    .expect("fixed SnapshotLoadRequest always serializes")
 }
 
 // Keep the actual state-dependent resume decision shared with the interruption
@@ -120,13 +244,13 @@ fn activate_same_loaded_candidate(
     resume: impl FnOnce() -> Result<(), RuntimeError>,
     observe: impl FnOnce() -> Result<LoadedSnapshotObservation, RuntimeError>,
 ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-    match before.state {
-        LoadedSnapshotState::Paused => resume()?,
-        LoadedSnapshotState::Running => {}
-        LoadedSnapshotState::Exited => return Err(invalid("restore candidate exited")),
+    match decide_activation_step(before.state, true) {
+        Some(ActivationStep::SendResume) => resume()?,
+        Some(ActivationStep::AlreadyRunning) => {}
+        None => return Err(invalid("restore candidate exited")),
     }
     let after = observe()?;
-    if after.process != before.process || after.state != LoadedSnapshotState::Running {
+    if !accepts_activation_outcome(after.process == before.process, after.state) {
         return Err(invalid(
             "restore activation not observed on original candidate",
         ));
@@ -145,12 +269,14 @@ impl RestoreIntent {
         manifest: [u8; 32],
         work: [u8; 32],
     ) -> Result<(), RuntimeError> {
-        if self.version != 1
-            || self.resource_id != id
-            || self.config != runtime.config
-            || self.manifest_sha256 != manifest
-            || self.work_sha256 != work
-        {
+        if !restore_intent_valid(
+            self.version,
+            self.resource_id == id,
+            self.config == runtime.config,
+            self.manifest_sha256 == manifest,
+            self.work_sha256 == work,
+            true,
+        ) {
             return Err(invalid("restore candidate intent differs"));
         }
         require_snapshot_boot_plan(&runtime.config, self.protected_boot_plan)
@@ -186,7 +312,10 @@ impl Runtime {
     ) -> Result<Option<FileStamp>, RuntimeError> {
         match read_trusted_record::<LoadedRecord>(&claim.join("restore-loaded.json")) {
             Ok(loaded)
-                if loaded.intent_sha256 == intent.digest()? && loaded.process == *process =>
+                if loaded_record_matches(
+                    loaded.intent_sha256 == intent.digest()?,
+                    loaded.process == *process,
+                ) =>
             {
                 Ok(loaded.diff_parent)
             }
@@ -215,13 +344,74 @@ impl Runtime {
         work_sha256: [u8; 32],
         options: SnapshotRestoreOptions,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        self.load_paused_snapshot_inner(
+            id,
+            bundle,
+            layout,
+            manifest_sha256,
+            work_sha256,
+            options,
+            &uffd::MemBackend::default_restore_file(),
+            |_, _| Ok(()),
+        )
+    }
+
+    /// Issue a single paused snapshot load backed by a host `userfaultfd` pager
+    /// listening on `uffd_uds_path` inside the jailer chroot.
+    ///
+    /// `prepare_uffd` is invoked with `(jail_root, restore_memory_path)` after
+    /// private backing files are cloned and synced, immediately before
+    /// `PUT /snapshot/load`.
+    /// # Errors
+    /// Every error preserves the claim, source and partial private materials.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_paused_snapshot_with_uffd(
+        &self,
+        id: &str,
+        bundle: &SnapshotBundle,
+        layout: &SnapshotLayout,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+        options: SnapshotRestoreOptions,
+        uffd_uds_path: &str,
+        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        let mem_backend = uffd::MemBackend::Uffd {
+            uds_path: uffd_uds_path.to_owned(),
+        };
+        mem_backend.validate()?;
+        self.load_paused_snapshot_inner(
+            id,
+            bundle,
+            layout,
+            manifest_sha256,
+            work_sha256,
+            options,
+            &mem_backend,
+            prepare_uffd,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_paused_snapshot_inner(
+        &self,
+        id: &str,
+        bundle: &SnapshotBundle,
+        layout: &SnapshotLayout,
+        manifest_sha256: [u8; 32],
+        work_sha256: [u8; 32],
+        options: SnapshotRestoreOptions,
+        mem_backend: &uffd::MemBackend,
+        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        mem_backend.validate()?;
         let SnapshotRestoreOptions {
             timeout,
             track_dirty_pages,
             protected_boot_plan,
         } = options;
         require_snapshot_boot_plan(&self.config, protected_boot_plan)?;
-        if timeout < Duration::from_secs(1) || timeout > Duration::from_mins(5) {
+        if !restore_timeout_valid(timeout.as_secs(), timeout.subsec_nanos()) {
             return Err(invalid("restore API timeout"));
         }
         validate_id(id)?;
@@ -268,30 +458,27 @@ impl Runtime {
         );
         self.stage_restore_kernel(id, &root, protected_boot_plan.is_some())?;
         let backing = self.stage_restore_backing(&root, layout, bundle)?;
-        let diff_parent = if track_dirty_pages {
-            Some(self.restored_memory_backing(&backing)?)
-        } else {
-            None
-        };
-        root.sync_all()?;
+        let diff_parent =
+            self.prepare_restore_memory_backing(&backing, track_dirty_pages, mem_backend)?;
         bundle.clone_for_restore(
             &root,
             SnapshotArtifact::Disk(0),
             self.config.vm_uid,
             self.config.vm_gid,
         )?;
+        sync_restore_staging(&root, &backing)?;
+        let jail_root_path = self.root_path(id);
+        prepare_uffd(
+            &jail_root_path,
+            &jail_root_path.join("restore").join("restore-memory.bin"),
+        )?;
         self.require_launch_jail(id, 0)?;
         bundle.verify_unchanged()?;
         if track_dirty_pages || protected_boot_plan.is_some() {
             require_snapshot_version(&self.api(id, "GET", "/version", None)?)?;
         }
-        self.api_with_timeout(
-            id,
-            "PUT",
-            "/snapshot/load",
-            Some(&serde_json::to_vec(&load_request(track_dirty_pages))?),
-            timeout,
-        )?;
+        let load_bytes = load_request_with_backend(track_dirty_pages, mem_backend)?;
+        self.api_with_timeout(id, "PUT", "/snapshot/load", Some(&load_bytes), timeout)?;
         let observed = self.observe_loaded_snapshot(id, manifest_sha256, work_sha256)?;
         if observed.state != LoadedSnapshotState::Paused {
             return Err(invalid("load did not leave exact candidate paused"));
@@ -337,6 +524,35 @@ impl Runtime {
         Ok(())
     }
 
+    fn prepare_restore_memory_backing(
+        &self,
+        backing: &File,
+        track_dirty_pages: bool,
+        mem_backend: &uffd::MemBackend,
+    ) -> Result<Option<(File, FileStamp)>, RuntimeError> {
+        let use_file_backend = matches!(mem_backend, uffd::MemBackend::File { .. });
+        if track_dirty_pages {
+            let (memory, stamp) = self.restored_memory_backing(backing)?;
+            if use_file_backend {
+                uffd::advise_lazy_file_backing(&memory)?;
+            }
+            return Ok(Some((memory, stamp)));
+        }
+        if use_file_backend {
+            let memory = File::from(
+                fs::openat(
+                    backing,
+                    "restore-memory.bin",
+                    OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(std::io::Error::from)?,
+            );
+            uffd::advise_lazy_file_backing(&memory)?;
+        }
+        Ok(None)
+    }
+
     fn stage_restore_backing(
         &self,
         root: &File,
@@ -367,7 +583,6 @@ impl Runtime {
         )
         .map_err(std::io::Error::from)?;
         backing.set_permissions(std::fs::Permissions::from_mode(0o500))?;
-        backing.sync_all()?;
         Ok(backing)
     }
 
@@ -426,7 +641,7 @@ impl Runtime {
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         let _gate = self.acquire_helper_gate()?;
         let before = self.observe_loaded_snapshot(id, manifest_sha256, work_sha256)?;
-        if before.process != *expected || before.state == LoadedSnapshotState::Exited {
+        if decide_activation_step(before.state, before.process == *expected).is_none() {
             return Err(invalid(
                 "restore activation original candidate differs or exited",
             ));
@@ -594,5 +809,32 @@ mod tests {
         assert_eq!(request["track_dirty_pages"], false);
         assert_eq!(load_request(true)["track_dirty_pages"], true);
         assert_eq!(request["clock_realtime"], false);
+
+        let uffd_bytes = load_request_with_backend(
+            true,
+            &uffd::MemBackend::Uffd {
+                uds_path: "/restore/uffd.sock".into(),
+            },
+        )
+        .unwrap();
+        let uffd_req: serde_json::Value = serde_json::from_slice(&uffd_bytes).unwrap();
+        assert_eq!(uffd_req["mem_backend"]["backend_type"], "Uffd");
+        assert_eq!(
+            uffd_req["mem_backend"]["backend_path"],
+            "/restore/uffd.sock"
+        );
+        assert_eq!(uffd_req["track_dirty_pages"], true);
+        assert_eq!(uffd_req["resume_vm"], false);
+    }
+
+    #[test]
+    fn sync_restore_staging_uses_syncfs_on_staged_jail_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("restore");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("restore-state.bin"), b"state").unwrap();
+        let root_fd = File::open(dir.path()).unwrap();
+        let backing_fd = File::open(&sub).unwrap();
+        sync_restore_staging(&root_fd, &backing_fd).unwrap();
     }
 }

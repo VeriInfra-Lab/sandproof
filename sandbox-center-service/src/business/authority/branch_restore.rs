@@ -2,7 +2,7 @@
 use super::{Envelope, SharedBusinessAuthority, branching::map_error};
 use crate::{
     application::authority_error,
-    branch_batch::{BranchBatchLedger, FrozenBranches, ResumeInstall},
+    branch_batch::{FrozenBranches, ResumeInstall},
 };
 use sandproof_api::PortError;
 use sandproof_center_core::{DecisionError, SessionPhase};
@@ -13,6 +13,7 @@ use sandproof_controller_service::application::branching::{
     BranchSnapshot, BranchSnapshotMember,
 };
 use sandproof_protocol::{
+    checkpoint::restore::RestoreRouteIdentity,
     internal::NodeIdentity,
     lifecycle::{
         AcceptedLifecycleIntent, ContentDigest, CurrentResumeReadiness, LifecycleOperation,
@@ -219,6 +220,13 @@ impl SharedBusinessAuthority {
                     .ok_or(DecisionError::NotFound)?
                     .settle_resume_close(&receipt.cleanup, digest)
                     .map_err(map_error)?;
+                if let Some(old) = &receipt.cleanup.member.restored {
+                    next.metadata
+                        .checkpoints
+                        .as_mut()
+                        .ok_or(DecisionError::Conflict)?
+                        .transfer_resumed_branch_port(old, digest)?;
+                }
                 next.metadata.reconcile_historical_branch_executions();
                 Ok((next, ()))
             })
@@ -237,22 +245,30 @@ impl SharedBusinessAuthority {
         receipt: &BranchResumeReceipt,
         now: impl FnOnce() -> Result<u64, PortError>,
     ) -> Result<(), PortError> {
-        self.confirm_branch_resume_inner(node, receipt, now, false)
+        self.confirm_branch_resume_inner(node, receipt, &[], now, false)
     }
 
-    pub(crate) fn confirm_branch_resume_ready(
+    /// Publish selected members using exact target-parent listener identities
+    /// provided by the authenticated host's whole-machine Resume readback.
+    ///
+    /// # Errors
+    /// Missing, mismatched, stale or incomplete successor evidence leaves
+    /// publication and current route authorization pending.
+    pub fn confirm_branch_resume_selected(
         &self,
         node: &NodeIdentity,
         receipt: &BranchResumeReceipt,
+        restored_routes: &[RestoreRouteIdentity],
         now: impl FnOnce() -> Result<u64, PortError>,
     ) -> Result<(), PortError> {
-        self.confirm_branch_resume_inner(node, receipt, now, true)
+        self.confirm_branch_resume_inner(node, receipt, restored_routes, now, true)
     }
 
     fn confirm_branch_resume_inner(
         &self,
         node: &NodeIdentity,
         receipt: &BranchResumeReceipt,
+        restored_routes: &[RestoreRouteIdentity],
         now: impl FnOnce() -> Result<u64, PortError>,
         require_settled_closes: bool,
     ) -> Result<(), PortError> {
@@ -268,7 +284,11 @@ impl SharedBusinessAuthority {
         {
             return Err(PortError::Conflict);
         }
-        let digest = receipt_digest(receipt)?;
+        let digest = if restored_routes.is_empty() {
+            receipt_digest(receipt)?
+        } else {
+            receipt_digest(&("branch-resume-selected-v1", receipt, restored_routes))?
+        };
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
@@ -291,12 +311,7 @@ impl SharedBusinessAuthority {
                     }
                     require_resume_target(current, resume)?;
                     let mut next = current.clone();
-                    let batches = next
-                        .metadata
-                        .branch_batches
-                        .as_mut()
-                        .ok_or(DecisionError::NotFound)?;
-                    settle_reconciled_receipts(batches, receipt, install)?;
+                    settle_reconciled_receipts(&mut next, receipt, install, digest)?;
                     next.metadata.reconcile_historical_branch_executions();
                     return Ok((next, ()));
                 }
@@ -313,26 +328,36 @@ impl SharedBusinessAuthority {
                 {
                     return Err(DecisionError::Conflict.into());
                 }
+                resumed_routes(restored_routes, &selected.current.selection)?;
                 let center = current
                     .center
                     .accept_lifecycle_resume_observation(observation)?;
                 let mut next = current.with_center(center);
-                let batches = next
-                    .metadata
+                if reconciled {
+                    settle_reconciled_receipts(&mut next, receipt, install, digest)?;
+                }
+                next.metadata
                     .branch_batches
                     .as_mut()
-                    .ok_or(DecisionError::NotFound)?;
-                if reconciled {
-                    settle_reconciled_receipts(batches, receipt, install)?;
-                }
-                batches
+                    .ok_or(DecisionError::NotFound)?
                     .publish_resumed(
                         resume,
                         &selected.current.selection,
                         &install.permit.selection.discard,
+                        restored_routes,
                         digest,
                     )
                     .map_err(map_error)?;
+                transfer_member_ports(
+                    &mut next,
+                    install
+                        .permit
+                        .selection
+                        .discard
+                        .iter()
+                        .chain(&selected.current.selection.retained),
+                    digest,
+                )?;
                 next.metadata.reconcile_historical_branch_executions();
                 Ok((next, ()))
             })
@@ -402,16 +427,41 @@ pub(super) fn freeze_unload(
     else {
         return Err(DecisionError::Invalid.into());
     };
-    let ledger = next
-        .metadata
+    let snapshot = observe_current_branch_snapshot(&next, &intent, source_incarnation)?;
+    next.metadata
         .branch_batches
         .as_mut()
-        .ok_or(DecisionError::Conflict)?;
-    let snapshot = ledger
-        .observe_branch_snapshot(&intent, source_incarnation)
+        .ok_or(DecisionError::Conflict)?
+        .freeze(snapshot)
         .map_err(map_error)?;
-    ledger.freeze(snapshot).map_err(map_error)?;
     Ok((next, intent))
+}
+
+pub(super) fn observe_current_branch_snapshot(
+    current: &Envelope,
+    unload: &AcceptedLifecycleIntent,
+    incarnation: sandproof_protocol::lifecycle::IncarnationId,
+) -> Result<BranchSnapshot, DecisionError> {
+    let batches = current
+        .metadata
+        .branch_batches
+        .as_ref()
+        .ok_or(DecisionError::Conflict)?;
+    let original = batches
+        .observe_branch_snapshot(unload, incarnation)
+        .map_err(map_error)?;
+    let Some(checkpoints) = current.metadata.checkpoints.as_ref() else {
+        return Ok(original);
+    };
+    let mut members = original.members().to_vec();
+    for member in &mut members {
+        member.restored = checkpoints.frozen_branch_route(
+            &member.selector,
+            &unload.request.binding.node,
+            batches.resumed_for_member(&member.selector),
+        )?;
+    }
+    BranchSnapshot::from_observation(unload, members).ok_or(DecisionError::Conflict)
 }
 
 pub(super) fn guard_resume_publication(
@@ -518,13 +568,26 @@ fn select_branches_at(
         return Err(DecisionError::Conflict);
     }
     let expired = now_ms >= facts.end_at_ms;
-    let selection = current
+    let batches = current
         .metadata
         .branch_batches
         .as_ref()
-        .ok_or(DecisionError::Conflict)?
+        .ok_or(DecisionError::Conflict)?;
+    let selection = batches
         .select_resumed_branches(snapshot, target, !expired)
         .map_err(map_error)?;
+    if let Some(checkpoints) = current.metadata.checkpoints.as_ref() {
+        for member in &selection.retained {
+            if checkpoints.frozen_branch_route(
+                &member.selector,
+                &binding.node,
+                batches.resumed_for_member(&member.selector),
+            )? != member.restored
+            {
+                return Err(DecisionError::Conflict);
+            }
+        }
+    }
     Ok((selection, expired))
 }
 
@@ -551,10 +614,16 @@ fn cleanup_source<'a>(
 }
 
 fn settle_reconciled_receipts(
-    batches: &mut BranchBatchLedger,
+    next: &mut Envelope,
     receipt: &BranchResumeReceipt,
     install: &ResumeInstall,
+    digest: ContentDigest,
 ) -> Result<(), AuthorityError> {
+    let batches = next
+        .metadata
+        .branch_batches
+        .as_mut()
+        .ok_or(DecisionError::NotFound)?;
     for proof in &receipt.discard_receipts {
         if install.has_close(&proof.member) {
             let close = BranchResumeCleanupReceipt {
@@ -566,6 +635,26 @@ fn settle_reconciled_receipts(
                 .settle_resume_close(&close.cleanup, digest)
                 .map_err(map_error)?;
         }
+    }
+    transfer_member_ports(
+        next,
+        receipt.discard_receipts.iter().map(|proof| &proof.member),
+        digest,
+    )?;
+    Ok(())
+}
+
+fn transfer_member_ports<'a>(
+    next: &mut Envelope,
+    members: impl Iterator<Item = &'a BranchSnapshotMember>,
+    digest: ContentDigest,
+) -> Result<(), DecisionError> {
+    for old in members.filter_map(|member| member.restored.as_ref()) {
+        next.metadata
+            .checkpoints
+            .as_mut()
+            .ok_or(DecisionError::Conflict)?
+            .transfer_resumed_branch_port(old, digest)?;
     }
     Ok(())
 }
@@ -586,6 +675,32 @@ fn require_resume_target(
         )
     {
         return Err(DecisionError::Conflict);
+    }
+    Ok(())
+}
+
+fn resumed_routes(
+    supplied: &[RestoreRouteIdentity],
+    selection: &BranchResumeSelection,
+) -> Result<(), DecisionError> {
+    let origins = selection
+        .retained
+        .iter()
+        .filter_map(|member| member.restored.as_ref());
+    if origins.clone().count() != supplied.len() {
+        return Err(DecisionError::Conflict);
+    }
+    for (original, route) in origins.zip(supplied) {
+        let mut expected = original.execution.clone();
+        expected.incarnation = selection.target_incarnation;
+        if route.operation != original.operation
+            || route.execution != expected
+            || route.port != original.port
+            || route.listener == original.listener
+            || !nonzero(&route.listener)
+        {
+            return Err(DecisionError::Conflict);
+        }
     }
     Ok(())
 }

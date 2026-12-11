@@ -129,7 +129,12 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             _ => return Ok(Some(false)),
         }
         time_left(deadline)?;
-        pending(authority.confirm_branch_resume_ready(node, &receipt, || self.now()))
+        pending(authority.confirm_branch_resume_selected(
+            node,
+            &receipt,
+            &receipt.restored_routes,
+            || self.now(),
+        ))
     }
 }
 

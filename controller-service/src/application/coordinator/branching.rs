@@ -89,7 +89,12 @@ impl BranchPins {
     }
 
     pub(super) fn drained(&self) -> bool {
-        *self.revoked.borrow() && self.revoked.receiver_count() == 0 && self.drain.drained()
+        crate::application::data_drain::pin_drained(
+            *self.revoked.borrow(),
+            self.revoked.receiver_count(),
+            self.drain.strong_count(),
+            self.drain.is_unknown(),
+        )
     }
 }
 
@@ -196,6 +201,26 @@ impl<H: ControllerHost> ControllerApplication<H> {
             },
             phase,
         )))
+    }
+
+    /// Read the guest ports bound to the current native parent, after checking
+    /// the complete original Fork targets. This grants no new control action.
+    ///
+    /// # Errors
+    /// Refuses absent, changed or stale ownership.
+    pub fn host_branch_effective_targets(
+        &self,
+        parent: &LifecycleAccessIdentity,
+        context: &AuthenticatedCenterContext,
+        key: &HostBranchBatchKey,
+        targets: &[BranchTarget],
+    ) -> Result<Vec<BranchTarget>, ApplicationError> {
+        self.inner
+            .lock()
+            .map_err(|_| ApplicationError::Busy)?
+            .journal
+            .host_branch_effective_targets(parent, context, key, targets, self.clock.now_ms()?)
+            .map_err(route_error)
     }
 
     /// Replay an exact branch release previously committed after physical drain.
@@ -441,6 +466,9 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .host_branch_data_route(identity, context, kind, self.clock.now_ms()?)
             .map_err(route_error)?;
+        if route.migrated().is_some() {
+            return Err(ApplicationError::NotFound.into());
+        }
         if let Some(original) = original
             && (!crate::application::branching::observation_guard::metadata_matches((
                 original.identity == *identity,
@@ -598,12 +626,18 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .host_branch_closing_ports(parent, context, key, scope, now_ms)
                 .map_err(route_error)?;
             for port in ports {
-                if !inner.host.branch_data_gate_drained(
-                    native.sandbox(),
-                    native.vm(),
-                    native.generation(),
-                    port,
-                )? {
+                if inner
+                    .restored_data_revocations
+                    .get(&native.sandbox().0)
+                    .and_then(|pins| pins.get(&port.get()))
+                    .is_some_and(|pin| !pin.drained())
+                    || !inner.host.branch_data_gate_drained(
+                        native.sandbox(),
+                        native.vm(),
+                        native.generation(),
+                        port,
+                    )?
+                {
                     return Err(ApplicationError::Busy);
                 }
             }
@@ -612,8 +646,21 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .change_host_branch_close(parent, context, key, now_ms, close);
         if matches!(result, Err(JournalError::CommitUncertain(_))) {
-            inner.revoke_branch_data(local.sandbox);
-        } else if result.is_ok()
+            inner.revoke_data(local.sandbox);
+        } else if result.is_ok() && !confirm {
+            let (native, ports) = inner
+                .journal
+                .host_branch_closing_ports(parent, context, key, scope, now_ms)
+                .map_err(route_error)?;
+            if let Some(pins) = inner.restored_data_revocations.get(&native.sandbox().0) {
+                for port in ports {
+                    if let Some(pin) = pins.get(&port.get()) {
+                        pin.revoke();
+                    }
+                }
+            }
+        }
+        if result.is_ok()
             && let Some(handles) = inner.branch_data_pins.get_mut(&local.sandbox.0)
         {
             handles.retain(|id, pins| {

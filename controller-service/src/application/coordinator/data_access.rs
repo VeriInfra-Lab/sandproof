@@ -177,7 +177,29 @@ impl<H: ControllerHost> ControllerApplication<H> {
             lifecycle: None,
         })
     }
+}
 
+/// Pure data-relay spawn guard: rejects revoked permits, closed checkpoint ingress,
+/// non-`Running` phases (including `Pausing`/`Paused`), stale VM, or stale generation.
+pub(crate) fn permits_relay_spawn(
+    revoked: bool,
+    ingress_closed: bool,
+    phase: core::Phase,
+    record_vm: Option<core::VmId>,
+    target_vm: core::VmId,
+    record_gen: core::Generation,
+    target_gen: core::Generation,
+) -> bool {
+    if revoked || ingress_closed || phase != core::Phase::Running {
+        return false;
+    }
+    match record_vm {
+        Some(vm) => vm == target_vm && record_gen == target_gen,
+        None => false,
+    }
+}
+
+impl<H: ControllerHost> ControllerApplication<H> {
     /// Recheck authority at the exact durable relay-launch boundary. The
     /// process remains gated until its host route-cell identity is committed.
     /// # Errors
@@ -188,7 +210,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         control: bool,
     ) -> Result<TrackedRelayChild, ApplicationError> {
         let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        if *permit.revocation.borrow() {
+        let revoked = *permit.revocation.borrow();
+        if revoked {
             return Err(ApplicationError::NotFound);
         }
         #[cfg(unix)]
@@ -223,9 +246,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let record = world
             .sandbox_record(permit.sandbox)
             .ok_or(ApplicationError::NotFound)?;
-        if record.current_vm != Some(permit.target.vm)
-            || record.generation != permit.target.generation
-        {
+        if !permits_relay_spawn(
+            revoked,
+            false,
+            core::Phase::Running,
+            record.current_vm,
+            permit.target.vm,
+            record.generation,
+            permit.target.generation,
+        ) {
             return Err(ApplicationError::NotFound);
         }
         data_credentials::verify_target(&inner, permit.sandbox, permit.target.generation)?;

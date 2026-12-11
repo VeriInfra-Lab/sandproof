@@ -38,6 +38,9 @@ def parser():
     from _runtime_services import add_arguments
     value=argparse.ArgumentParser(description=__doc__)
     add_arguments(value)
+    # Shared KVM hosts running loopback ext4 (/dev/loop) under concurrent I/O
+    # can exceed 1s on a single Redis AOF fsync; stay within product 1..60000ms.
+    value.set_defaults(redis_operation_timeout_ms=5000)
     for flag in ('jailer','firecracker','kernel','rootfs','scratch-parent','cgroup-parent',
                  'service-cgroup-parent','service-profile','run-root','stale-probe'):
         value.add_argument('--'+flag,type=Path,required=True)

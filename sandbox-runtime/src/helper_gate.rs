@@ -97,11 +97,11 @@ impl RuntimeProcessIdentity {
     /// # Errors
     /// Rejects invalid PID/start fields and noncanonical host boot identities.
     pub fn validate_fields(&self) -> Result<(), RuntimeError> {
-        if self.pid == 0
-            || self.pid > i32::MAX as u32
-            || self.start_time_ticks == 0
-            || !valid_boot_id(&self.boot_id)
-        {
+        if !valid_process_identity_fields(
+            self.pid,
+            self.start_time_ticks,
+            valid_boot_id(&self.boot_id),
+        ) {
             return Err(RuntimeError::IdentityMismatch(
                 "helper process identity fields",
             ));
@@ -110,15 +110,32 @@ impl RuntimeProcessIdentity {
     }
 }
 
+/// Pure canonical UUID byte predicate for Linux `/proc/sys/kernel/random/boot_id`.
+#[allow(clippy::manual_is_ascii_check, clippy::manual_range_contains)]
+pub(crate) fn valid_boot_id_byte(index: usize, byte: u8) -> bool {
+    if index == 8 || index == 13 || index == 18 || index == 23 {
+        byte == b'-'
+    } else {
+        (byte >= b'0' && byte <= b'9') || (byte >= b'a' && byte <= b'f')
+    }
+}
+
+/// Pure field representation guard for `RuntimeProcessIdentity::validate_fields`.
+#[allow(clippy::checked_conversions)]
+pub(crate) fn valid_process_identity_fields(
+    pid: u32,
+    start_time_ticks: u64,
+    boot_id_valid: bool,
+) -> bool {
+    pid != 0 && pid <= i32::MAX as u32 && start_time_ticks != 0 && boot_id_valid
+}
+
 fn valid_boot_id(value: &str) -> bool {
     value.len() == 36
-        && value.bytes().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                byte == b'-'
-            } else {
-                byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)
-            }
-        })
+        && value
+            .bytes()
+            .enumerate()
+            .all(|(index, byte)| valid_boot_id_byte(index, byte))
 }
 
 pub(super) fn boot_id() -> Result<String, RuntimeError> {

@@ -288,6 +288,35 @@ impl RegistryMetadata {
             .is_some_and(|ledger| ledger.find(key).is_some() || ledger.has_close_key(key))
     }
 
+    pub(super) fn current_restore_routes(
+        &self,
+        center: &sandproof_center_core::CenterState,
+    ) -> Vec<sandproof_protocol::checkpoint::restore::RestoreRouteIdentity> {
+        let mut routes = self
+            .checkpoints
+            .as_ref()
+            .map_or_else(Vec::new, |ledger| ledger.restored_routes(center));
+        if let Some(batches) = self.branch_batches.as_ref() {
+            for resumed in batches.active_resumed_restores() {
+                let same_target =
+                    |route: &sandproof_protocol::checkpoint::restore::RestoreRouteIdentity| {
+                        route.operation.owner == resumed.operation.owner
+                            && route.operation.deployment == resumed.operation.deployment
+                            && route.execution.incarnation == resumed.execution.incarnation
+                            && route.execution.session == resumed.execution.session
+                            && route.execution.target == resumed.execution.target
+                    };
+                if !routes.iter().any(|route| {
+                    same_target(route) && route.execution.generation >= resumed.execution.generation
+                }) {
+                    routes.retain(|route| !same_target(route));
+                    routes.push(resumed.clone());
+                }
+            }
+        }
+        routes
+    }
+
     pub(super) fn checkpoint_blocks_session(
         &self,
         owner: &sandproof_protocol::TenantId,

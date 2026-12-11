@@ -6,10 +6,24 @@ import os
 from pathlib import Path
 import secrets
 import stat
+import subprocess
 import sys
 import time
 
 NESTED = "/work/checkpoint-probe-" + "b" * 32
+
+
+def _worker_start_ticks(proc, host_ticks):
+    """Read the target's start_ticks in its own time namespace (CRIU restores use timens)."""
+    target_time = proc / "ns/time"
+    own_time = Path("/proc/self/ns/time")
+    if target_time.exists() and own_time.exists() and not os.path.samestat(target_time.stat(), own_time.stat()):
+        raw = subprocess.check_output(
+            ["/usr/bin/nsenter", f"--time={target_time}", "--", "/bin/cat", str(proc / "stat")],
+            text=True, timeout=2, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        return int(raw.rsplit(")", 1)[1].split()[19])
+    return host_ticks
 
 
 def observe(pid, ticks, namespace, whole_root=False):
@@ -55,7 +69,10 @@ def observe(pid, ticks, namespace, whole_root=False):
                 value = {}
             if value.get("token") == token:
                 fields = (proc / "stat").read_text().rsplit(")", 1)[1].split()
-                return (value["pid"] == local_pid and value["start_ticks"] == int(fields[19]) == ticks
+                host_ticks = int(fields[19])
+                expected_ticks = _worker_start_ticks(proc, host_ticks)
+                return (value["pid"] == local_pid and host_ticks == ticks
+                        and value["start_ticks"] == expected_ticks
                         and (proc / "ns/pid").stat().st_ino == namespace
                         and type(value["counter"]) is int and value["counter"] == value["offset"]
                         and type(value["nonce"]) is str and len(value["nonce"]) == 64)

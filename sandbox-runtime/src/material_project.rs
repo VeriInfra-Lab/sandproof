@@ -7,15 +7,20 @@ use rustix::fs::{self, Mode, OFlags};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::HashMap,
     fs::{File, Metadata},
     io::{self, Read},
     os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Component, PathBuf},
     process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
     time::Duration,
 };
 
 const TOOL_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
+type ToolDigestCache = Mutex<HashMap<PathBuf, (Stamp, [u8; 32])>>;
+static TOOL_DIGEST_CACHE: OnceLock<ToolDigestCache> = OnceLock::new();
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -63,7 +68,7 @@ struct Tool {
     file: File,
     stamp: Stamp,
 }
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct Stamp {
     device: u64,
     inode: u64,
@@ -114,27 +119,49 @@ impl Tool {
             return Err(error("material project tool identity"));
         }
         let stamp = Stamp::read(&meta);
-        let mut hash = Sha256::new();
-        let mut buffer = [0_u8; 8192];
-        let mut bytes = 0_u64;
-        loop {
-            let count = file.read(&mut buffer)?;
-            if count == 0 {
-                break;
+        let cache = TOOL_DIGEST_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let cached_digest = cache.lock().ok().and_then(|guard| {
+            guard
+                .get(&settings.path)
+                .filter(|(cached_stamp, _)| *cached_stamp == stamp)
+                .map(|(_, digest)| *digest)
+        });
+        let digest: [u8; 32] = if let Some(digest) = cached_digest {
+            if digest != settings.sha256 || Stamp::read(&file.metadata()?) != stamp {
+                return Err(error("material project tool fingerprint"));
             }
-            bytes += count as u64;
-            if bytes > TOOL_MAX_BYTES {
-                return Err(error("material project tool grew"));
+            digest
+        } else {
+            let mut hash = Sha256::new();
+            let mut buffer = vec![0_u8; 65536];
+            let mut bytes = 0_u64;
+            loop {
+                let count = file.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                bytes += count as u64;
+                if bytes > TOOL_MAX_BYTES {
+                    return Err(error("material project tool grew"));
+                }
+                hash.update(&buffer[..count]);
             }
-            hash.update(&buffer[..count]);
-        }
-        let digest: [u8; 32] = hash.finalize().into();
-        if bytes != meta.len()
-            || digest != settings.sha256
-            || Stamp::read(&file.metadata()?) != stamp
-        {
-            return Err(error("material project tool fingerprint"));
-        }
+            let digest: [u8; 32] = hash.finalize().into();
+            if bytes != meta.len()
+                || digest != settings.sha256
+                || Stamp::read(&file.metadata()?) != stamp
+            {
+                return Err(error("material project tool fingerprint"));
+            }
+            if let Ok(mut guard) = cache.lock() {
+                if guard.len() >= 16 && !guard.contains_key(&settings.path) {
+                    guard.clear();
+                }
+                guard.insert(settings.path.clone(), (stamp.clone(), digest));
+            }
+            digest
+        };
+        let _ = digest;
         Ok(Self { file, stamp })
     }
     fn run(&self, args: &[&str]) -> Result<Vec<u8>, RuntimeError> {

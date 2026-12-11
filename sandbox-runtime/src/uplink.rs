@@ -351,18 +351,32 @@ fn root_link_exists(name: &str) -> Result<bool, RuntimeError> {
         .any(|link| link["ifname"] == name))
 }
 
-fn root_table_exists(family: &str, table: &str) -> Result<bool, RuntimeError> {
+fn present_root_tables<'a>(
+    targets: &[(&'a str, &'a str)],
+) -> Result<Vec<(&'a str, &'a str)>, RuntimeError> {
     let bytes = output(
         "list root nft tables",
         "/usr/sbin/nft",
         &["-j", "list", "tables"],
     )?;
     let value: Value = serde_json::from_slice(&bytes)?;
-    Ok(value["nftables"]
+    let entries = value["nftables"]
         .as_array()
-        .ok_or(RuntimeError::Protocol("root table JSON"))?
+        .ok_or(RuntimeError::Protocol("root table JSON"))?;
+    Ok(targets
         .iter()
-        .any(|entry| entry["table"]["family"] == family && entry["table"]["name"] == table))
+        .copied()
+        .filter(|(family, table)| {
+            entries.iter().any(|entry| {
+                entry["table"]["family"] == *family && entry["table"]["name"] == *table
+            })
+        })
+        .collect())
+}
+
+#[cfg(test)]
+fn root_table_exists(family: &str, table: &str) -> Result<bool, RuntimeError> {
+    Ok(!present_root_tables(&[(family, table)])?.is_empty())
 }
 
 fn namespace_link_exists(runtime: &Runtime, id: &str, name: &str) -> Result<bool, RuntimeError> {
@@ -802,8 +816,8 @@ impl Runtime {
             Err(error) => return Err(error),
         };
         Ok(!root_link_exists(&plan.root_interface)?
-            && !root_table_exists("inet", &plan.filter_table)?
-            && !root_table_exists("ip", &plan.nat_table)?)
+            && present_root_tables(&[("inet", &plan.filter_table), ("ip", &plan.nat_table)])?
+                .is_empty())
     }
 
     /// Called only after the exact VMM is stopped and its namespace is gone.
@@ -855,22 +869,25 @@ impl Runtime {
         plan: &UplinkPlan,
         gate: Option<&crate::RuntimeHelperGuard>,
     ) -> Result<(), RuntimeError> {
-        for (family, table) in [("inet", &plan.filter_table), ("ip", &plan.nat_table)] {
-            if root_table_exists(family, table)? {
-                let script = format!("delete table {family} {table}\n");
-                if let Some(held) = gate {
-                    crate::linux::helper_gate::helper_output(
-                        Some(held),
-                        self.config.host_slot.as_ref(),
-                        "delete stopped uplink table",
-                        "/usr/sbin/nft",
-                        &["-f", "-"],
-                        Some(&script),
-                    )?;
-                } else {
-                    self.root_nft_script("delete stopped uplink table", &script)?;
-                }
-            }
+        let tables = present_root_tables(&[("inet", &plan.filter_table), ("ip", &plan.nat_table)])?;
+        if tables.is_empty() {
+            return Ok(());
+        }
+        let mut script = String::new();
+        for (family, table) in tables {
+            let _ = writeln!(script, "delete table {family} {table}");
+        }
+        if let Some(held) = gate {
+            crate::linux::helper_gate::helper_output(
+                Some(held),
+                self.config.host_slot.as_ref(),
+                "delete stopped uplink table",
+                "/usr/sbin/nft",
+                &["-f", "-"],
+                Some(&script),
+            )?;
+        } else {
+            self.root_nft_script("delete stopped uplink table", &script)?;
         }
         Ok(())
     }

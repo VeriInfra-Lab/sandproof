@@ -50,13 +50,17 @@ fn backing_memory(directory: &File, uid: u32, gid: u32, size: u64) -> Result<Fil
         .map_err(io::Error::from)?,
     );
     let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.len() != size
-        || metadata.nlink() != 1
-        || metadata.uid() != uid
-        || metadata.gid() != gid
-        || metadata.mode() & 0o7777 != 0o400
-    {
+    if !crate::snapshot_policy::accepts_backing_memory_facts(
+        metadata.is_file(),
+        metadata.len(),
+        size,
+        metadata.nlink(),
+        metadata.uid(),
+        uid,
+        metadata.gid(),
+        gid,
+        metadata.mode(),
+    ) {
         return Err(error("invalid private restore memory backing"));
     }
     matches_entry(directory, OsStr::new(BACKING_MEMORY), &file)?;
@@ -194,6 +198,27 @@ impl DiffTarget {
     }
 }
 
+/// Pure request-kind consistency guard for `check_request_kind`:
+/// a matching dirty-capture attempt requires the exact same source and matching non-None kind;
+/// an unmatched `Diff` return is always rejected.
+pub(super) fn permits_capture_request_kind(
+    attempt_matches_key: bool,
+    same_source: bool,
+    attempt_kind: Option<CaptureKind>,
+    returned: Option<CaptureKind>,
+) -> bool {
+    if attempt_matches_key {
+        same_source
+            && matches!(
+                (attempt_kind, returned),
+                (Some(CaptureKind::Full), Some(CaptureKind::Full))
+                    | (Some(CaptureKind::Diff), Some(CaptureKind::Diff))
+            )
+    } else {
+        !matches!(returned, Some(CaptureKind::Diff))
+    }
+}
+
 fn check_request_kind(
     attempt: Option<&DiffAttempt>,
     source: &RuntimeProcessIdentity,
@@ -201,7 +226,12 @@ fn check_request_kind(
     returned: Option<CaptureKind>,
 ) -> Result<(), RuntimeError> {
     if let Some(attempt) = attempt.filter(|attempt| attempt.directory_key == directory_key) {
-        return if attempt.source == *source && attempt.kind.is_some() && returned == attempt.kind {
+        return if permits_capture_request_kind(
+            true,
+            attempt.source == *source,
+            attempt.kind,
+            returned,
+        ) {
             Ok(())
         } else {
             Err(error(
@@ -209,7 +239,7 @@ fn check_request_kind(
             ))
         };
     }
-    if returned == Some(CaptureKind::Diff) {
+    if !permits_capture_request_kind(false, false, None, returned) {
         return Err(error("Diff request end lacks its original dirty attempt"));
     }
     // A cold Full, a later Full after the dirty epoch was consumed, and an

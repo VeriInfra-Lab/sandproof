@@ -17,8 +17,18 @@ use sandproof_protocol::internal::window::{
 use sandproof_protocol::internal::{
     NodeIdentity, PROBE_BODY_BYTES, PROBE_PATH, ProbeRequest, ProbeResponse,
 };
-use std::{net::SocketAddr, sync::Arc};
-use tokio::{net::TcpStream, sync::Semaphore, time::timeout};
+use std::{
+    collections::VecDeque,
+    net::SocketAddr,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    net::TcpStream,
+    sync::Semaphore,
+    time::{Instant, timeout},
+};
 use tokio_rustls::TlsConnector;
 
 mod branch_resume_cleanup;
@@ -65,14 +75,63 @@ impl RegisteredEndpoint {
     }
 }
 
-/// No connection pool, retry queue, response map or background driver to leak.
-/// Clones share the same total outstanding-call budget through complete bodies.
+const DEFAULT_MAX_POOL_SIZE: usize = 64;
+const DEFAULT_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+
+type ClientTlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+type Http1Sender = http1::SendRequest<Full<Bytes>>;
+type Http1Connection = Pin<Box<http1::Connection<TokioIo<ClientTlsStream>, Full<Bytes>>>>;
+
+struct PooledConnection {
+    sender: Http1Sender,
+    connection: Http1Connection,
+    last_used: Instant,
+}
+
+struct ConnectionPool {
+    max_size: usize,
+    idle_timeout: Duration,
+    idle: Mutex<VecDeque<PooledConnection>>,
+}
+
+impl ConnectionPool {
+    fn new(limits: Limits) -> Self {
+        let max_size = limits.max_connections.min(DEFAULT_MAX_POOL_SIZE);
+        // Evict slightly ahead of the server's keep-alive header timeout to avoid
+        // picking a connection that the peer is simultaneously closing.
+        let idle_timeout = limits
+            .request_timeout
+            .saturating_sub(Duration::from_millis(250))
+            .max(Duration::from_millis(50))
+            .min(DEFAULT_CLIENT_IDLE_TIMEOUT);
+        Self {
+            max_size,
+            idle_timeout,
+            idle: Mutex::new(VecDeque::with_capacity(max_size)),
+        }
+    }
+
+    fn evict_expired(guard: &mut VecDeque<PooledConnection>, now: Instant, ttl: Duration) {
+        while let Some(front) = guard.front() {
+            if now.saturating_duration_since(front.last_used) >= ttl {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Bounded per-endpoint mTLS HTTP/1.1 keep-alive connection pool. No retry queue,
+/// response map, or detached background driver to leak.
+/// Clones share the same total outstanding-call budget and connection pool.
 #[derive(Clone)]
 pub struct InternalClient {
     tls: ClientTls,
     endpoint: RegisteredEndpoint,
     limits: Limits,
     calls: Arc<Semaphore>,
+    pool: Arc<ConnectionPool>,
 }
 
 impl InternalClient {
@@ -83,12 +142,21 @@ impl InternalClient {
             endpoint,
             limits,
             calls: Arc::new(Semaphore::new(limits.max_connections)),
+            pool: Arc::new(ConnectionPool::new(limits)),
         }
     }
 
     #[must_use]
     pub fn active_calls(&self) -> usize {
         self.limits.max_connections - self.calls.available_permits()
+    }
+
+    #[must_use]
+    pub fn pooled_connections(&self) -> usize {
+        self.pool.idle.lock().map_or(0, |mut guard| {
+            ConnectionPool::evict_expired(&mut guard, Instant::now(), self.pool.idle_timeout);
+            guard.len()
+        })
     }
 
     /// The exact protected endpoint identity, never a public target selector.
@@ -240,16 +308,26 @@ impl InternalClient {
         Ok(response)
     }
 
-    async fn exchange_bytes(
-        &self,
-        path: &'static str,
-        encoded: Vec<u8>,
-        request_limit: usize,
-        response_limit: usize,
-    ) -> Result<Bytes, TransportError> {
-        if encoded.len() > request_limit {
-            return Err(TransportError::Rejected);
+    pub(crate) async fn trim_pool_for_new_connection(&self) {
+        let max_idle = self
+            .limits
+            .max_connections
+            .saturating_sub(self.active_calls());
+        let dropped = self.pool.idle.lock().is_ok_and(|mut guard| {
+            let before = guard.len();
+            while guard.len() > max_idle {
+                guard.pop_front();
+            }
+            guard.len() < before
+        });
+        if dropped {
+            tokio::task::yield_now().await;
+            tokio::task::yield_now().await;
         }
+    }
+
+    async fn connect_http1(&self) -> Result<(Http1Sender, Http1Connection), TransportError> {
+        self.trim_pool_for_new_connection().await;
         let socket = TcpStream::connect(self.endpoint.address)
             .await
             .map_err(|_| TransportError::Communication)?;
@@ -266,57 +344,119 @@ impl InternalClient {
         if stream.get_ref().1.alpn_protocol() != Some(b"http/1.1") {
             return Err(TransportError::Authentication);
         }
-        let (mut sender, connection) = http1::Builder::new()
+        let (sender, connection) = http1::Builder::new()
             .max_headers(HTTP_MAX_HEADERS)
             .max_buf_size(HTTP_HEADER_BUFFER_BYTES)
             .handshake(TokioIo::new(stream))
             .await
             .map_err(|_| TransportError::Communication)?;
+        Ok((sender, Box::pin(connection)))
+    }
+
+    async fn checkout_connection(&self) -> Option<(Http1Sender, Http1Connection)> {
+        loop {
+            let entry = {
+                let mut guard = self.pool.idle.lock().ok()?;
+                ConnectionPool::evict_expired(&mut guard, Instant::now(), self.pool.idle_timeout);
+                guard.pop_back()
+            };
+            let mut entry = entry?;
+            if is_connection_alive(&mut entry.sender, &mut entry.connection).await {
+                return Some((entry.sender, entry.connection));
+            }
+        }
+    }
+
+    fn checkin_connection(&self, sender: Http1Sender, connection: Http1Connection) {
+        if self.pool.max_size == 0 {
+            return;
+        }
+        if let Ok(mut guard) = self.pool.idle.lock() {
+            let now = Instant::now();
+            ConnectionPool::evict_expired(&mut guard, now, self.pool.idle_timeout);
+            while guard.len() >= self.pool.max_size {
+                guard.pop_front();
+            }
+            guard.push_back(PooledConnection {
+                sender,
+                connection,
+                last_used: now,
+            });
+        }
+    }
+
+    async fn exchange_bytes(
+        &self,
+        path: &'static str,
+        encoded: Vec<u8>,
+        request_limit: usize,
+        response_limit: usize,
+    ) -> Result<Bytes, TransportError> {
+        if encoded.len() > request_limit {
+            return Err(TransportError::Rejected);
+        }
+        let (mut sender, mut connection) = match self.checkout_connection().await {
+            Some(pair) => pair,
+            None => self.connect_http1().await?,
+        };
         let http_request = Request::post(path)
             .header(
                 hyper::header::HOST,
                 self.endpoint.server_name.to_str().as_ref(),
             )
             .header(hyper::header::CONTENT_TYPE, "application/json")
-            .header(hyper::header::CONNECTION, "close")
             .body(Full::new(Bytes::from(encoded)))
             .map_err(|_| TransportError::Configuration)?;
-        let exchange = async {
-            let response = sender
-                .send_request(http_request)
-                .await
-                .map_err(|_| TransportError::Communication)?;
-            if response.status() != hyper::StatusCode::OK {
-                return Err(TransportError::Rejected);
-            }
-            if response
-                .headers()
-                .get(hyper::header::CONTENT_TYPE)
-                .map(hyper::header::HeaderValue::as_bytes)
-                != Some(b"application/json")
-                || response
+        let mut peer_closed = false;
+        let mut conn_done = false;
+        let result = {
+            let exchange = async {
+                let response = sender
+                    .send_request(http_request)
+                    .await
+                    .map_err(|_| TransportError::Communication)?;
+                if response.status() != hyper::StatusCode::OK {
+                    return Err(TransportError::Rejected);
+                }
+                if response
                     .headers()
-                    .contains_key(hyper::header::CONTENT_ENCODING)
-            {
-                return Err(TransportError::InvalidResponse);
-            }
-            let body = Limited::new(response.into_body(), response_limit)
-                .collect()
-                .await
-                .map_err(|_| TransportError::InvalidResponse)?;
-            Ok(body.to_bytes())
+                    .get(hyper::header::CONTENT_TYPE)
+                    .map(hyper::header::HeaderValue::as_bytes)
+                    != Some(b"application/json")
+                    || response
+                        .headers()
+                        .contains_key(hyper::header::CONTENT_ENCODING)
+                {
+                    return Err(TransportError::InvalidResponse);
+                }
+                peer_closed = response_requests_close(response.version(), response.headers());
+                let body = Limited::new(response.into_body(), response_limit)
+                    .collect()
+                    .await
+                    .map_err(|_| TransportError::InvalidResponse)?;
+                Ok(body.to_bytes())
+            };
+            tokio::pin!(exchange);
+            let output = tokio::select! {
+                biased;
+                result = &mut exchange => result,
+                result = &mut connection => {
+                    result.map_err(|_| TransportError::Communication)?;
+                    conn_done = true;
+                    exchange.as_mut().await
+                }
+            };
+            output
         };
-        tokio::pin!(exchange);
-        tokio::pin!(connection);
-        tokio::select! {
-            biased;
-            result = &mut exchange => result,
-            result = &mut connection => {
-                result.map_err(|_| TransportError::Communication)?;
-                exchange.await
-            }
+        if result.is_ok()
+            && !peer_closed
+            && !conn_done
+            && is_connection_alive(&mut sender, &mut connection).await
+        {
+            self.checkin_connection(sender, connection);
         }
-        // Both futures and original TLS stream are dropped before permit return.
+        result
+        // Any errored, closed, timed-out, or cancelled TLS stream is dropped before permit return.
     }
 
     /// Obtain exact original engineering evidence, never a guest success report.
@@ -354,4 +494,33 @@ impl InternalClient {
             .await
             .map_err(|_| TransportError::Deadline)?
     }
+}
+
+async fn is_connection_alive(sender: &mut Http1Sender, connection: &mut Http1Connection) -> bool {
+    tokio::select! {
+        biased;
+        _ = connection => false,
+        res = sender.ready() => res.is_ok(),
+    }
+}
+
+fn response_requests_close(version: hyper::Version, headers: &hyper::HeaderMap) -> bool {
+    let mut has_close = false;
+    let mut has_keep_alive = false;
+    for value in headers.get_all(hyper::header::CONNECTION) {
+        if let Ok(text) = value.to_str() {
+            for token in text.split(',') {
+                let token = token.trim();
+                if token.eq_ignore_ascii_case("close") {
+                    has_close = true;
+                } else if token.eq_ignore_ascii_case("keep-alive") {
+                    has_keep_alive = true;
+                }
+            }
+        }
+    }
+    if has_close {
+        return true;
+    }
+    version == hyper::Version::HTTP_10 && !has_keep_alive
 }

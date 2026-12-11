@@ -53,6 +53,43 @@ fn bindings(
     })
 }
 
+/// Pure terminal-retirement closure guard extracted from `eligible`.
+#[must_use]
+pub(crate) fn permits_terminal_retirement(
+    facts: &super::MaterialReleaseFacts,
+    restored: bool,
+    row: &core::SandboxRecord,
+    writer_and_cleanup_closed: bool,
+    pins_closed: bool,
+) -> bool {
+    release::complete(facts, restored)
+        && row.terminal
+        && row.phase == core::Phase::Destroyed
+        && writer_and_cleanup_closed
+        && pins_closed
+}
+
+/// Pure `SuccessorAdopted` capture-completion guard extracted from `successor_matches`.
+#[must_use]
+pub(crate) fn successor_capture_eligible(
+    completed: Option<sandproof_protocol::lifecycle::ContentDigest>,
+    material_bytes: Option<u64>,
+    plan: &core::OperationPlan,
+    operation: &core::OperationLedgerRecord,
+    writer_closed: bool,
+) -> bool {
+    completed.is_some()
+        && material_bytes.is_some()
+        && plan
+            .capture
+            .is_some_and(|value| value.commit() == core::capture::CaptureCommit::Registered)
+        && plan.target_snapshot.is_some()
+        && operation.operation.kind == core::OperationKind::Pause
+        && operation.operation.status == core::OperationStatus::Succeeded
+        && operation.result == plan.target_snapshot.map(core::OperationResult::Paused)
+        && writer_closed
+}
+
 fn successor_matches(
     record: &SourceWorkRecord,
     successor: &SourceWorkRecord,
@@ -84,16 +121,20 @@ fn successor_matches(
         && successor.work.anchor.native.current_vm == Some(consumer.context.binding.vm)
         && successor.work.request().request.binding.session
             == record.work.request().request.binding.session
-        && capture.completed.is_some()
-        && capture.material_bytes.is_some()
-        && plan
-            .capture
-            .is_some_and(|value| value.commit() == core::capture::CaptureCommit::Registered)
-        && plan.target_snapshot.is_some()
-        && operation.operation.kind == core::OperationKind::Pause
-        && operation.operation.status == core::OperationStatus::Succeeded
-        && operation.result == plan.target_snapshot.map(core::OperationResult::Paused)
-        && full::material_writer_closed(successor, world)?)
+        && successor_capture_eligible(
+            capture.completed,
+            capture.material_bytes,
+            plan,
+            operation,
+            true,
+        )
+        && successor_capture_eligible(
+            capture.completed,
+            capture.material_bytes,
+            plan,
+            operation,
+            full::material_writer_closed(successor, world)?,
+        ))
 }
 
 pub(super) fn eligible(
@@ -112,9 +153,25 @@ pub(super) fn eligible(
         .sandbox_record(sandbox)
         .ok_or(JournalError::CorruptStore)?;
     if row.terminal && row.phase == core::Phase::Destroyed {
-        if core::maintenance::retirement::validate_terminal_cleanup(world, sandbox).is_err()
-            || !checkpoint::material_retirement_pins_closed(connection, world, sandbox)?
-        {
+        let terminal_ok =
+            core::maintenance::retirement::validate_terminal_cleanup(world, sandbox).is_ok();
+        if !permits_terminal_retirement(
+            &record.material_release,
+            record.restore.is_some(),
+            row,
+            terminal_ok,
+            true,
+        ) {
+            return Ok(None);
+        }
+        let pins_ok = checkpoint::material_retirement_pins_closed(connection, world, sandbox)?;
+        if !permits_terminal_retirement(
+            &record.material_release,
+            record.restore.is_some(),
+            row,
+            terminal_ok,
+            pins_ok,
+        ) {
             return Ok(None);
         }
         return bindings(

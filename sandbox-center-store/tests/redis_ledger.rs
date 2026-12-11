@@ -110,14 +110,22 @@ fn center_authority_with_state(
     address: SocketAddrV4,
     state: &CenterState,
 ) -> CenterAuthority {
-    let limit = state.required_authority_bytes();
-    let (ledger, _) = RedisLedger::initialize(
-        endpoint(address),
-        Engine::config(limit),
-        fixture.lease(),
+    center_authority_with_config(
+        fixture,
+        address,
+        Engine::config(state.required_authority_bytes()),
         state,
     )
-    .unwrap();
+}
+
+fn center_authority_with_config(
+    fixture: &Engine,
+    address: SocketAddrV4,
+    config: StoreConfig,
+    state: &CenterState,
+) -> CenterAuthority {
+    let (ledger, _) =
+        RedisLedger::initialize(endpoint(address), config, fixture.lease(), state).unwrap();
     CenterAuthority::attach(ledger).unwrap()
 }
 
@@ -381,7 +389,16 @@ fn revision_above_lua_integer_precision_is_exact_and_exhaustion_never_wraps() {
 #[test]
 fn every_required_persistence_setting_is_checked_before_write() {
     let fixture = Engine::new();
-    let (mut ledger, original) = fixture.initialize(1024);
+    let (mut ledger, committed) = RedisLedger::initialize(
+        endpoint(fixture.address),
+        Engine::config(1024)
+            .with_health_check_ttl(Duration::ZERO)
+            .unwrap(),
+        fixture.lease(),
+        &state(1),
+    )
+    .unwrap();
+    let original = committed.into_observed();
     for (name, good, bad) in [
         ("appendfsync", "always", "everysec"),
         ("maxmemory-policy", "noeviction", "allkeys-lru"),
@@ -638,4 +655,63 @@ fn stalled_real_engine_has_finite_operation_deadline_and_no_automatic_reconnect(
     assert!(matches!(ledger.read(), Err(StoreError::Unavailable))); // old stream discarded
     ledger.reconnect().unwrap();
     assert_eq!(ledger.read().unwrap().state(), &state(1));
+}
+
+#[test]
+fn health_check_is_cached_within_ttl_and_rechecked_after_ttl_or_error_or_reconnect() {
+    let fixture = Engine::new();
+    let proxy = ReplyLoss::new(fixture.address);
+    let config = Engine::config(1024)
+        .with_health_check_ttl(Duration::from_millis(80))
+        .unwrap();
+    let (mut ledger, _committed) =
+        RedisLedger::initialize(endpoint(proxy.address), config, fixture.lease(), &state(1))
+            .unwrap();
+    assert_eq!(ledger.health_check_count(), 1);
+
+    // Steady-state reads and writes inside TTL reuse the cached healthy check.
+    let observed = ledger.read().unwrap();
+    assert_eq!(ledger.health_check_count(), 1);
+    let committed = ledger.commit(&observed, &state(2)).unwrap();
+    assert_eq!(ledger.health_check_count(), 1);
+    let committed = ledger.reaffirm(&committed.into_observed()).unwrap();
+    assert_eq!(ledger.health_check_count(), 1);
+
+    // Once TTL expires, the next operation performs a full check and detects
+    // durability policy violations before mutating state.
+    std::thread::sleep(Duration::from_millis(100));
+    let _: () = redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("appendfsync")
+        .arg("everysec")
+        .query(&mut connect(fixture.address))
+        .unwrap();
+    assert!(matches!(
+        ledger.commit(&committed.into_observed(), &state(3)),
+        Err(StoreError::Configuration)
+    ));
+    assert_eq!(ledger.health_check_count(), 2);
+    assert_eq!(fixture.revision(), "3");
+
+    let _: () = redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("appendfsync")
+        .arg("always")
+        .query(&mut connect(fixture.address))
+        .unwrap();
+    let observed = ledger.read().unwrap();
+    assert_eq!(ledger.health_check_count(), 3);
+
+    // Any Redis transport error invalidates the cached health check and
+    // reconnect() immediately runs a full verification again.
+    proxy.armed.store(1, Ordering::SeqCst);
+    assert!(matches!(
+        ledger.commit(&observed, &state(4)),
+        Err(StoreError::OutcomeUnknown)
+    ));
+    ledger.reconnect().unwrap();
+    assert_eq!(ledger.health_check_count(), 4);
+    let recovered = ledger.read().unwrap();
+    assert_eq!(ledger.health_check_count(), 4);
+    assert_eq!(recovered.revision().get(), 4);
 }

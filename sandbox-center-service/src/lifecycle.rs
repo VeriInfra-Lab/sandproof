@@ -25,6 +25,20 @@ fn query_lock_error(stage: DiagnosticStage) -> PortError {
 }
 
 impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority, H, T> {
+    /// Run one lifecycle background round and report whether any pending
+    /// lifecycle operations remain to be reconciled.
+    pub fn lifecycle_background_round_has_pending(
+        &self,
+        refresh: impl FnOnce() -> Result<(), PortError>,
+    ) -> bool {
+        self.lifecycle_background_round(refresh);
+        self.authority
+            .lock()
+            .ok()
+            .and_then(|mut auth| crate::AuthorityPort::lifecycle_dispatch_batch(&mut *auth).ok())
+            .is_some_and(|pending| !pending.is_empty())
+    }
+
     /// # Errors
     /// No caller chooses another owner or resets the persisted window frontier.
     pub fn lifecycle_request_window(
@@ -53,6 +67,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
             .accept_public_destroy(&owner, session, request)?;
+        self.wake_lifecycle();
         Ok(acceptance(intent))
     }
     /// # Errors
@@ -68,6 +83,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
             .accept_public_create(&owner, request, (&self.config).into(), || self.now())?;
+        self.wake_lifecycle();
         Ok(acceptance(intent))
     }
 
@@ -96,7 +112,10 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         let deadline = self.reply_deadline()?;
         loop {
             match self.accept_unload_from_current_observation(&owner, session, request, deadline) {
-                Ok(intent) => return Ok(acceptance(intent)),
+                Ok(intent) => {
+                    self.wake_lifecycle();
+                    return Ok(acceptance(intent));
+                }
                 Err(cause) => {
                     let pending = matches!(cause, CurrentObservationError::Pending);
                     let observation_expired = matches!(cause, CurrentObservationError::Deadline);
@@ -132,8 +151,8 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                         );
                         return Err(error);
                     }
-                    // Only an authenticated Pending view is waited on. No new
-                    // key, no repeated unknown write, and no refreshed deadline.
+                    // Wake reconciliation immediately and wait boundedly for state progress.
+                    self.wake_lifecycle();
                     std::thread::sleep(self.config.poll_interval.min(left));
                     if Instant::now() >= deadline {
                         return Err(error);
@@ -208,6 +227,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
             .accept_public_resume(&owner, session, request, || self.now())?;
+        self.wake_lifecycle();
         Ok(acceptance(intent))
     }
 
@@ -237,7 +257,16 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         match prepared {
             LifecycleQuery::Ready(view) => Ok(view),
             LifecycleQuery::Current { intent, phase } => {
-                self.query_lifecycle_projection(&owner, session, &intent, phase)
+                let result = self.query_lifecycle_projection(&owner, session, &intent, phase);
+                if matches!(
+                    &result,
+                    Ok(view) if is_transitional_public_phase(view.phase)
+                ) || (matches!(result, Err(PortError::Busy))
+                    && is_transitional_session_phase(phase))
+                {
+                    self.wake_lifecycle();
+                }
+                result
             }
         }
     }
@@ -438,4 +467,26 @@ fn acceptance(intent: AcceptedLifecycleIntent) -> PublicAcceptance {
         key: intent.request.binding.key,
         accepted_version: intent.accepted_version,
     }
+}
+
+const fn is_transitional_session_phase(phase: SessionPhase) -> bool {
+    matches!(
+        phase,
+        SessionPhase::Creating
+            | SessionPhase::Renewing
+            | SessionPhase::Unloading
+            | SessionPhase::Resuming
+            | SessionPhase::Terminating
+    )
+}
+
+const fn is_transitional_public_phase(phase: PublicSessionPhase) -> bool {
+    matches!(
+        phase,
+        PublicSessionPhase::Creating
+            | PublicSessionPhase::Renewing
+            | PublicSessionPhase::Unloading
+            | PublicSessionPhase::Resuming
+            | PublicSessionPhase::Terminating
+    )
 }

@@ -7,6 +7,20 @@ use sandproof_center_core::{LifecycleSubmission, Sandbox};
 use sandproof_protocol::TenantId;
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, SessionId};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecyclePersistAction {
+    CommitNew,
+    ReaffirmOnly,
+}
+
+pub(crate) fn decide_lifecycle_persistence(changed: bool) -> LifecyclePersistAction {
+    if changed {
+        LifecyclePersistAction::CommitNew
+    } else {
+        LifecyclePersistAction::ReaffirmOnly
+    }
+}
+
 impl<S: AuthorityState> CenterAuthority<S> {
     /// Persist the exact current restore result with the original complete
     /// business envelope and CAS. This does not authorize any host action.
@@ -77,11 +91,14 @@ impl<S: AuthorityState> CenterAuthority<S> {
         now_ms: u64,
     ) -> Result<AcceptedLifecycleIntent, AuthorityError> {
         let (next, intent) = self.state()?.accept_lifecycle(owner, submission, now_ms)?;
-        if &next == self.state()? {
-            // A replay is not permission to return a stale cached acceptance.
-            self.snapshot()?;
-        } else {
-            self.commit_center(next)?;
+        match decide_lifecycle_persistence(&next != self.state()?) {
+            LifecyclePersistAction::ReaffirmOnly => {
+                // A replay is not permission to return a stale cached acceptance.
+                self.snapshot()?;
+            }
+            LifecyclePersistAction::CommitNew => {
+                self.commit_center(next)?;
+            }
         }
         Ok(intent)
     }

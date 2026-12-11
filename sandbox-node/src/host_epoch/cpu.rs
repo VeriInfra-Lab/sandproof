@@ -1,6 +1,11 @@
 use super::{Result, error, files::host_text};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::Path,
+    sync::{Mutex, OnceLock},
+};
 
 const MAX_CPU_ID: u32 = 8191;
 const MAX_ALLOWED: usize = 256;
@@ -83,7 +88,9 @@ fn status_allowed(status: &str) -> Result<Vec<u32>> {
     }
     allowed.ok_or_else(|| error("missing manager CPU domain"))
 }
-fn descriptions(cpuinfo: &str, allowed: &[u32]) -> Result<Vec<CpuDescription>> {
+type ParsedCpuMap = BTreeMap<u32, BTreeMap<String, String>>;
+
+fn parse_all_cpus(cpuinfo: &str) -> Result<ParsedCpuMap> {
     let mut all = BTreeMap::new();
     for block in cpuinfo.split("\n\n").filter(|part| !part.trim().is_empty()) {
         if all.len() > MAX_CPU_ID as usize {
@@ -115,11 +122,16 @@ fn descriptions(cpuinfo: &str, allowed: &[u32]) -> Result<Vec<CpuDescription>> {
             return Err(error("duplicate CPU description"));
         }
     }
+    Ok(all)
+}
+
+fn select_descriptions(all: &ParsedCpuMap, allowed: &[u32]) -> Result<Vec<CpuDescription>> {
     let mut result = Vec::new();
     for id in allowed {
         let stable = all
-            .remove(id)
-            .ok_or_else(|| error("allowed CPU has no actual description"))?;
+            .get(id)
+            .ok_or_else(|| error("allowed CPU has no actual description"))?
+            .clone();
         if HOMOGENEOUS
             .iter()
             .any(|key| stable.get(*key).is_none_or(String::is_empty))
@@ -151,6 +163,78 @@ fn descriptions(cpuinfo: &str, allowed: &[u32]) -> Result<Vec<CpuDescription>> {
     Ok(result)
 }
 
+#[cfg(test)]
+fn descriptions(cpuinfo: &str, allowed: &[u32]) -> Result<Vec<CpuDescription>> {
+    select_descriptions(&parse_all_cpus(cpuinfo)?, allowed)
+}
+
+struct CpuInfoCache {
+    online: Vec<u32>,
+    allowed: Vec<u32>,
+    all: ParsedCpuMap,
+    descriptions: Vec<CpuDescription>,
+}
+
+fn cpuinfo_cache() -> &'static Mutex<Option<CpuInfoCache>> {
+    static CACHE: OnceLock<Mutex<Option<CpuInfoCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_CPUINFO_CACHE_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TEST_CPUINFO_PARSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn cached_descriptions_with(
+    cache: &Mutex<Option<CpuInfoCache>>,
+    online: &[u32],
+    allowed: &[u32],
+    read_cpuinfo: impl FnOnce() -> Result<String>,
+) -> Result<Vec<CpuDescription>> {
+    {
+        let mut cache = cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = cache.as_mut()
+            && entry.online == online
+        {
+            if entry.allowed == allowed {
+                #[cfg(test)]
+                TEST_CPUINFO_CACHE_HITS.with(|hits| hits.set(hits.get() + 1));
+                return Ok(entry.descriptions.clone());
+            }
+            let selected = select_descriptions(&entry.all, allowed)?;
+            entry.allowed = allowed.to_vec();
+            entry.descriptions.clone_from(&selected);
+            #[cfg(test)]
+            TEST_CPUINFO_CACHE_HITS.with(|hits| hits.set(hits.get() + 1));
+            return Ok(selected);
+        }
+    }
+    let text = read_cpuinfo()?;
+    let all = parse_all_cpus(&text)?;
+    let selected = select_descriptions(&all, allowed)?;
+    #[cfg(test)]
+    TEST_CPUINFO_PARSES.with(|parses| parses.set(parses.get() + 1));
+    let mut cache = cache
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *cache = Some(CpuInfoCache {
+        online: online.to_vec(),
+        allowed: allowed.to_vec(),
+        all,
+        descriptions: selected.clone(),
+    });
+    Ok(selected)
+}
+
+fn cached_descriptions(online: &[u32], allowed: &[u32]) -> Result<Vec<CpuDescription>> {
+    cached_descriptions_with(cpuinfo_cache(), online, allowed, || {
+        host_text(Path::new("/proc/cpuinfo"), 16 * 1024 * 1024)
+    })
+}
+
 pub(super) fn read_domain() -> Result<CpuDomain> {
     let online = list(
         &host_text(Path::new("/sys/devices/system/cpu/online"), 65536)?,
@@ -163,10 +247,7 @@ pub(super) fn read_domain() -> Result<CpuDomain> {
     if allowed.iter().any(|cpu| online.binary_search(cpu).is_err()) {
         return Err(error("manager CPU domain includes offline CPUs"));
     }
-    let descriptions = descriptions(
-        &host_text(Path::new("/proc/cpuinfo"), 16 * 1024 * 1024)?,
-        &allowed,
-    )?;
+    let descriptions = cached_descriptions(&online, &allowed)?;
     let mut count = 0;
     for entry in fs::read_dir("/proc/self/task")? {
         count += 1;
@@ -244,5 +325,49 @@ mod tests {
                 .join("\n");
             assert!(descriptions(&incomplete, &[0]).is_err());
         }
+    }
+
+    #[test]
+    fn cpuinfo_cache_hits_on_unchanged_domain_and_invalidates_when_online_changes() {
+        let cache = Mutex::new(None);
+        let second = CPU
+            .replace("processor : 0", "processor : 1")
+            .replace("physical id : 0", "physical id : 1");
+        let both = format!("{CPU}\n{second}");
+        let mut reads = 0_usize;
+
+        let first = cached_descriptions_with(&cache, &[0, 1], &[0], || {
+            reads += 1;
+            Ok(both.clone())
+        })
+        .unwrap();
+        assert_eq!(reads, 1);
+
+        // Steady-state repeat hit does not re-read or re-parse cpuinfo.
+        let repeat = cached_descriptions_with(&cache, &[0, 1], &[0], || {
+            reads += 1;
+            Ok(both.clone())
+        })
+        .unwrap();
+        assert_eq!(reads, 1);
+        assert_eq!(repeat, first);
+
+        // Changing allowed subset with unchanged online reuses parsed map.
+        let subset = cached_descriptions_with(&cache, &[0, 1], &[0, 1], || {
+            reads += 1;
+            Ok(both.clone())
+        })
+        .unwrap();
+        assert_eq!(reads, 1);
+        assert_eq!(subset.len(), 2);
+
+        // Changing online CPUs invalidates the cached cpuinfo parse.
+        let updated = cached_descriptions_with(&cache, &[0], &[0], || {
+            reads += 1;
+            Ok(CPU.to_owned())
+        })
+        .unwrap();
+        assert_eq!(reads, 2);
+        assert_eq!(updated, first);
     }
 }

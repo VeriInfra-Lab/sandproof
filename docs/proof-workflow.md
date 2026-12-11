@@ -457,4 +457,10 @@ bash scripts/python-entry.sh -m tools.ci_lookup_acceptance closeout \
 - 已无可化简项时允许局部结束，但不能吞掉真实失败或未解决的附加条件。
 - 诊断 `partial: true` 只表示检查未完成，必须等同一源码指纹的完整诊断。
 - 试验请求、失败原因与指纹存入 artifacts，不导入正式库；一次性工作日志放 PR，不再追加到本页。
-- 当前覆盖、前提和验收记录只在[证明覆盖](proof-coverage.md)维护，不在工作流复制测试或定理数量。
+- 当前覆盖、前提和验收记录只在[证明覆盖](proof-coverage.md#current-status)维护，不在工作流复制测试或定理数量。
+
+## QEDup v1.0 渐进证明约定（v0.3 最小验证内核）
+
+- **新老并轨、渐进迁移**：既有 `SandboxModel/` 与 `verification/` 历史证明按原记录提交保留不动；v0.3 最小验证内核（V1–V5 + V9 的 `LC-G1/G2/G3`）的新增证明与按需接触的旧切片统一渐进迁入 `qedup` v1.0 四空间（`Models/`、`Contracts/`、`Units/`、`Properties/`），按 crate 共享 `Extracted.<Crate>.Types` 并通过 `InterfaceDigest` 两级早截断避免全仓连坐。
+- **杜绝全局公理**：外部引擎（Redis/SQLite/Firecracker/XFS）、分层黑盒 `--opaque` 切点及内核模式下的 DeltaBox 回调统一使用 `@[qedup.boundary]` + Lean Typeclass 依赖注入建模，通过 `qedup bounds` 透明暴露信任树。
+- **日常与封口分离**：日常 PR 跑增量 `qedup verify --base origin/integration` 与对应 Tier-0 测试；最终发版封口在 `ning` 运行无 stub 冷启动 `qedup verify --full` + `qedup bounds`，不再运行已冻结的历史全仓 `.sha256` 批处理。正式四空间配置见 [qedup.toml](../qedup.toml)（原旧版 `verification/qedup/` 试点已于 W0-1 `#1264` 升级退役）。

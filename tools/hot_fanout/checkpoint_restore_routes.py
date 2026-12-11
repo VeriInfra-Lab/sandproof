@@ -63,6 +63,17 @@ class RestoreRoutes:
         self.owner._write(self._path(plan), row)
         sync_directory(self.directory)
 
+    def retire_whole_vm_route(self, plan, installed):
+        row = self.owner._row(self._path(plan), plan)
+        if (row is None or row["phase"] not in {"ready", "retired"}
+                or any(row[key] != installed[key] for key in ("source", "process", "scope", "prepared", "port"))
+                or not self.listeners.discarded(plan)):
+            raise ValueError("selected Restore listener retirement is unconfirmed")
+        if row["phase"] != "retired":
+            retired = dict(row, phase="retired")
+            retired.pop("token")
+            self._store(plan, retired)
+
     def selected_ready(self, plan, prepared, source):
         row = self.owner._row(self._path(plan), plan)
         return (row is not None and row["prepared"] == prepared and row["source"] == asdict(source)
@@ -104,6 +115,8 @@ class RestoreRoutes:
                         "port": port, "token": token}
             row = self.owner._row(self._path(plan), plan)
             if row is not None:
+                if row["phase"] == "retired":
+                    return False
                 if any(row[k] != v for k, v in original.items()):
                     raise ValueError("restore listener allocation changed")
                 return self._candidate_ready(plan, row, old_token)
@@ -118,7 +131,8 @@ class RestoreRoutes:
             self.resources.require_candidate(plan, candidate)
             records = [json.loads(path.read_bytes()) for path in self.directory.glob("*.json")]
             if len(records) >= self.owner.max_plans or any(
-                    row["port"] == port or row["token"] == token for row in records):
+                    row["phase"] != "retired" and (row["port"] == port or row["token"] == token)
+                    for row in records):
                 raise ValueError("restore listener capacity or exact port is already held")
             self._store(plan, dict(original, phase="launching"))
             try:

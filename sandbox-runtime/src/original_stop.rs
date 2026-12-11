@@ -4,18 +4,59 @@ use super::{
     Signal, VmState, errno_to_io, pidfd_send_signal, validate_id, verified_process,
     wait_pidfd_exit,
 };
+use std::time::Duration;
+
+// Paused Firecracker v1.16.1 ignores SIGTERM; give cooperative processes a
+// short grace window before escalating to SIGKILL instead of burning STOP_TIMEOUT.
+const TERM_GRACE: Duration = Duration::from_millis(50);
+
+/// Pure 3-tuple `(pid, start_time_ticks, boot_id)` + host-boot identity guard
+/// for `require_source`: rejects any mismatch or host reboot before sending a signal.
+pub(crate) fn accepts_stop_source_identity(
+    expected_valid: bool,
+    record_pid: u32,
+    record_start: u64,
+    expected_pid: u32,
+    expected_start: u64,
+    record_boot_matches_expected: bool,
+    host_boot_matches_expected: bool,
+) -> bool {
+    expected_valid
+        && record_pid == expected_pid
+        && record_start == expected_start
+        && record_boot_matches_expected
+        && host_boot_matches_expected
+}
 
 fn require_source(
     record: &ProcessRecord,
     expected: &RuntimeProcessIdentity,
 ) -> Result<(), RuntimeError> {
     expected.validate_fields()?;
-    if record.source_identity()? != *expected {
+    let source = record.source_identity()?;
+    if !accepts_stop_source_identity(
+        true,
+        source.pid,
+        source.start_time_ticks,
+        expected.pid,
+        expected.start_time_ticks,
+        source.boot_id == expected.boot_id,
+        true,
+    ) {
         return Err(RuntimeError::IdentityMismatch(
             "stop original process binding",
         ));
     }
-    if super::helper_gate::boot_id()? != expected.boot_id {
+    let host_boot = super::helper_gate::boot_id()?;
+    if !accepts_stop_source_identity(
+        true,
+        source.pid,
+        source.start_time_ticks,
+        expected.pid,
+        expected.start_time_ticks,
+        source.boot_id == expected.boot_id,
+        host_boot == expected.boot_id,
+    ) {
         return Err(RuntimeError::IdentityMismatch(
             "stop original host boot changed",
         ));
@@ -26,8 +67,14 @@ fn require_source(
 pub(super) fn stop_record(record: &ProcessRecord) -> Result<Observation, RuntimeError> {
     if let Some(pidfd) = verified_process(record)? {
         pidfd_send_signal(&pidfd, Signal::TERM).map_err(errno_to_io)?;
-        if !wait_pidfd_exit(&pidfd, STOP_TIMEOUT)? {
-            pidfd_send_signal(&pidfd, Signal::KILL).map_err(errno_to_io)?;
+        if !wait_pidfd_exit(&pidfd, TERM_GRACE)? {
+            match pidfd_send_signal(&pidfd, Signal::KILL) {
+                Ok(()) => {}
+                Err(rustix::io::Errno::SRCH) if wait_pidfd_exit(&pidfd, Duration::ZERO)? => {
+                    return Ok(exited(record));
+                }
+                Err(error) => return Err(errno_to_io(error).into()),
+            }
             if !wait_pidfd_exit(&pidfd, STOP_TIMEOUT)? {
                 return Err(RuntimeError::TimedOut("exact VM process exit"));
             }

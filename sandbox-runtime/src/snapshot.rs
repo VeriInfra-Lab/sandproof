@@ -17,8 +17,8 @@ pub(super) mod diff;
 pub use request_end::{FullCaptureApiContext, FullCaptureRequestEnd, FullCaptureRequestOutcome};
 
 use crate::snapshot_store::{
-    PublishedSnapshotFiles, SnapshotArtifact, SnapshotArtifactEvent, SnapshotFileMeasurement,
-    SnapshotStage,
+    DigestScheme, PublishedSnapshotFiles, SnapshotArtifact, SnapshotArtifactEvent,
+    SnapshotFileMeasurement, SnapshotStage,
 };
 use rustix::{
     fs::{self, Mode, OFlags},
@@ -171,8 +171,9 @@ fn source_at(parent: &File, name: &str, owner: u32) -> Result<File, RuntimeError
     }
     // Newly generated files live in the original private capture directory.
     // Tightening their mode does not reopen or substitute the original inode.
+    // SnapshotStage::copy_artifacts immediately FICLONEs them on the same XFS
+    // filesystem and SnapshotStage::publish syncs the stage before rename.
     file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    file.sync_all()?;
     Ok(file)
 }
 
@@ -301,7 +302,21 @@ impl Runtime {
         directory_key: [u8; 32],
         limits: FullCaptureLimits,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(paused, layout, directory_key, limits, &mut |_, _| Ok(()))
+        self.capture_full_cloning(paused, layout, directory_key, limits, None, None)
+    }
+
+    /// Capture full snapshot using an explicit [`DigestScheme`] (such as [`DigestScheme::Merkle4M`]).
+    /// # Errors
+    /// Preserves the original VMM and every partial source/store directory.
+    pub fn capture_full_into_with_scheme(
+        &self,
+        paused: &PausedOriginalVm,
+        layout: &SnapshotLayout,
+        directory_key: [u8; 32],
+        limits: FullCaptureLimits,
+        scheme: DigestScheme,
+    ) -> Result<CapturedFullSnapshot, RuntimeError> {
+        self.capture_full_cloning(paused, layout, directory_key, limits, Some(scheme), None)
     }
 
     /// Observe clone/target-measurement/sync boundaries in controlled debug builds.
@@ -318,7 +333,30 @@ impl Runtime {
         limits: FullCaptureLimits,
         observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
-        self.capture_full_cloning(paused, layout, directory_key, limits, observe)
+        self.capture_full_cloning(paused, layout, directory_key, limits, None, Some(observe))
+    }
+
+    /// Observe clone/target-measurement/sync boundaries with an explicit [`DigestScheme`].
+    /// # Errors
+    /// An observation failure preserves the same original/partial materials.
+    #[cfg(debug_assertions)]
+    pub fn capture_full_into_observed_with_scheme(
+        &self,
+        paused: &PausedOriginalVm,
+        layout: &SnapshotLayout,
+        directory_key: [u8; 32],
+        limits: FullCaptureLimits,
+        scheme: DigestScheme,
+        observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+    ) -> Result<CapturedFullSnapshot, RuntimeError> {
+        self.capture_full_cloning(
+            paused,
+            layout,
+            directory_key,
+            limits,
+            Some(scheme),
+            Some(observe),
+        )
     }
 
     fn capture_full_cloning(
@@ -327,7 +365,10 @@ impl Runtime {
         layout: &SnapshotLayout,
         directory_key: [u8; 32],
         limits: FullCaptureLimits,
-        observe: &mut impl FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+        scheme: Option<DigestScheme>,
+        observe: Option<
+            &mut dyn FnMut(SnapshotArtifact, SnapshotArtifactEvent) -> Result<(), RuntimeError>,
+        >,
     ) -> Result<CapturedFullSnapshot, RuntimeError> {
         if limits.state_bytes == 0
             || limits.disk_bytes == 0
@@ -336,7 +377,10 @@ impl Runtime {
         {
             return Err(error("full capture budgets or timeout"));
         }
-        let store = layout.store_for_runtime(&self.config.chroot_base)?;
+        let mut store = layout.store_for_runtime(&self.config.chroot_base)?;
+        if let Some(explicit) = scheme {
+            store = store.with_digest_scheme(explicit);
+        }
         self.verify_original_capture(paused, true)?;
         let mut stage = store.begin(directory_key)?;
         let mut capture_name = "full-".to_owned();
@@ -362,8 +406,6 @@ impl Runtime {
             Some(Gid::from_raw(self.config.vm_gid)),
         )
         .map_err(errno)?;
-        directory.sync_all()?;
-        paused.original.root.sync_all()?;
         if let Some(diff) = &diff {
             diff.require_unchanged_lineage(&paused.original.root, &directory)?;
         }
@@ -381,25 +423,27 @@ impl Runtime {
         // This profile is exactly the drive configured by stage_and_boot, never
         // a guest-supplied path. Later profiles must enumerate every drive.
         let mut disk = source_at(&paused.original.root, "rootfs.ext4", self.config.vm_uid)?;
-        stage.copy_artifact_observing(
-            &mut state_file,
-            self.config.vm_uid,
-            SnapshotArtifact::State,
-            limits.state_bytes,
-            observe,
-        )?;
-        stage.copy_artifact_observing(
-            &mut memory,
-            self.config.vm_uid,
-            SnapshotArtifact::Memory,
-            memory_bytes,
-            observe,
-        )?;
-        stage.copy_artifact_observing(
-            &mut disk,
-            self.config.vm_uid,
-            SnapshotArtifact::Disk(0),
-            limits.disk_bytes,
+        stage.copy_artifacts_observing(
+            &mut [
+                (
+                    &mut state_file,
+                    self.config.vm_uid,
+                    SnapshotArtifact::State,
+                    limits.state_bytes,
+                ),
+                (
+                    &mut memory,
+                    self.config.vm_uid,
+                    SnapshotArtifact::Memory,
+                    memory_bytes,
+                ),
+                (
+                    &mut disk,
+                    self.config.vm_uid,
+                    SnapshotArtifact::Disk(0),
+                    limits.disk_bytes,
+                ),
+            ],
             observe,
         )?;
         if let Some(diff) = &diff {

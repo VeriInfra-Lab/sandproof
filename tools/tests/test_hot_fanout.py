@@ -355,3 +355,132 @@ class HotFanoutTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 owner.start(plan("overflow", (31004,), "also"))
             self.assertEqual(self.backend.starts, 1)
+
+
+    def test_branchd_control_client_and_guest_lifecycle(self):
+        import shutil
+        import socket
+        import struct
+        import threading
+        import zipfile
+        from tools.build_hot_fanout_guest import install_archive, start_script
+        from tools.hot_fanout.control import Plan
+        from tools.hot_fanout.linux import LinuxGuest, _branchd_call, _find_keeper_pid
+
+        root = Path(self.tmp.name)
+        sock_path = root / "branchd.sock"
+        recorded = []
+        registered = {}
+
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(sock_path))
+        listener.listen(8)
+
+        stop = threading.Event()
+
+        def serve():
+            while not stop.is_set():
+                listener.settimeout(0.05)
+                try:
+                    conn, _ = listener.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                with conn:
+                    hdr = conn.recv(4)
+                    if len(hdr) < 4:
+                        continue
+                    (n,) = struct.unpack(">I", hdr)
+                    payload = json.loads(conn.recv(n))
+                    recorded.append(payload)
+                    op = payload["op"]
+                    if op == "register_branch":
+                        registered[payload["branch_id"]] = payload
+                        reply = {"ok": True, "branch": {
+                            "branch_id": payload["branch_id"],
+                            "port": payload["port"],
+                            "listen_addr": f"127.0.0.1:{payload['port']}",
+                            "root_path": payload["root_path"],
+                            "keeper_pid": payload["keeper_pid"],
+                            "cgroup_path": payload.get("cgroup_path"),
+                            "active": True,
+                        }}
+                    elif op == "list_branches":
+                        reply = {"ok": True, "branches": [
+                            {
+                                "branch_id": bid,
+                                "port": item["port"],
+                                "listen_addr": f"127.0.0.1:{item['port']}",
+                                "root_path": item["root_path"],
+                                "keeper_pid": item["keeper_pid"],
+                                "cgroup_path": item.get("cgroup_path"),
+                                "active": True,
+                            }
+                            for bid, item in registered.items()
+                        ]}
+                    elif op == "unregister_branch":
+                        removed = registered.pop(payload["branch_id"], None) is not None
+                        reply = {"ok": True, "removed": removed}
+                    else:
+                        reply = {"ok": False, "error": "unknown op"}
+                    encoded = json.dumps(reply).encode()
+                    conn.sendall(struct.pack(">I", len(encoded)) + encoded)
+
+        thread = threading.Thread(target=serve, daemon=True)
+        thread.start()
+        try:
+            # Verify _branchd_call round-trip
+            res = _branchd_call(sock_path, {"op": "list_branches"}, 1.0)
+            self.assertEqual(res["branches"], [])
+
+            # Verify LinuxGuest branchd_socket validation & stubbed _ready_branchd / present / release
+            guest = LinuxGuest.__new__(LinuxGuest)
+            guest.data = root / "branches"
+            guest.cgroups = root / "cgroups"
+            guest.branchd_socket = sock_path
+            guest.default_user = "ubuntu"
+            guest.default_workdir = "/home/ubuntu"
+            guest.cleanup_timeout = 1.0
+            guest.data.mkdir()
+            guest.cgroups.mkdir()
+
+            parsed = Plan.parse(plan("b0", (31010,), "br"), 4, range(31000, 31100))
+            slot, cgroup = guest._paths(parsed.batch_id, 0)
+            slot.mkdir(parents=True)
+            cgroup.mkdir(parents=True)
+            (cgroup / "cgroup.procs").write_text("4242\n")
+
+            with patch("tools.hot_fanout.linux._find_keeper_pid", return_value=4242), \
+                 patch("tools.hot_fanout.linux._status", side_effect=[204, 200]):
+                guest._ready_branchd(parsed, 1e12)
+
+            self.assertIn("br0", registered)
+            self.assertEqual(registered["br0"]["root_path"], "/proc/4242/root")
+            self.assertEqual(registered["br0"]["keeper_pid"], 4242)
+            self.assertTrue(guest.present(parsed.batch_id, 0, 31010))
+            (cgroup / "cgroup.procs").write_text("")
+            self.assertFalse(guest.present(parsed.batch_id, 0, 31010))
+
+            # Release calls unregister_branch before cgroup teardown
+            (cgroup / "cgroup.kill").write_text("")
+            (cgroup / "cgroup.events").write_text("populated 0\n")
+            with patch("tools.hot_fanout.linux._write_control"), \
+                 patch.object(Path, "rmdir", lambda self: shutil.rmtree(self)):
+                guest.release(parsed.batch_id, 0)
+            self.assertNotIn("br0", registered)
+            self.assertFalse(cgroup.exists())
+            self.assertFalse(slot.exists())
+
+            # Verify archive + start script generation with branchd_socket
+            archive_path = root / "checkpoint.pyz"
+            install_archive(archive_path, "warm0", 4, 32, branchd_socket="/run/sandproof-branchd.sock")
+            with zipfile.ZipFile(archive_path) as zf:
+                main_src = zf.read("__main__.py").decode()
+            self.assertIn("branchd_socket=BRANCHD_SOCKET", main_src)
+            self.assertIn("sandproof-branchd --control-socket /run/sandproof-branchd.sock",
+                          start_script("/run/sandproof-branchd.sock"))
+        finally:
+            stop.set()
+            listener.close()
+            thread.join(timeout=2)

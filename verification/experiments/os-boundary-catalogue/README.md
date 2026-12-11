@@ -1,6 +1,6 @@
 # T7/T8 存储与 OS：有限使用域对账
 
-返回[证明工作流](../../../docs/proof-workflow.md) · [V0 验收点](../../../docs/formal/00-foundations.md#t0t8-公共底座验收点) · [权威依赖合同](../../../docs/formal/dependencies.md) · [覆盖记录](../../../docs/proof-coverage.md)
+返回[证明工作流](../../../docs/proof-workflow.md) · [V0 验收点](../../../docs/formal/00-foundations.md#3-t0t9-的有限验收清单) · [权威依赖合同](../../../docs/formal/dependencies.md) · [覆盖记录](../../../docs/proof-coverage.md)
 
 这份材料审查 integration `e576a8475043c2d21b68231b7f6b1ead09be1952` 的既有使用域，不增设业务规格或批准可信保证。机器可核对目录在 [os-boundary-catalogue.json](../../os-boundary-catalogue.json)。`registered_contract` 仅表示可以用现有 A1–A12/B1–B4 描述该类底层操作，不表示整函数已验证或每个实际调用都已满足条件。
 
