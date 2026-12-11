@@ -68,6 +68,8 @@ bash scripts/python-entry.sh -m tools.ci_promotion_acceptance closeout \
 
 现有 E2E 已记录准备单元身份不明、且原虚拟机和各场景均未启动时，可由受信运维使用[监督器](../tools/ci_e2e_supervisor.py)的 `--recover-stopped-preparation` 入口登记下一真实候选。它在原 supervisor 与准入锁下核对并保留旧状态、原失败检查和准备记录，只发布等待状态。正常 supervisor 重新核对新候选与原 CI 后才派发。涉及实际场景、虚拟机、宿主租约或无法确认原退出状态时，保持原阻断。
 
+当配置中显式开启 `"auto_heal_empty_blocked": true`（默认 `false`）或运维执行 `--heal-empty-blocked` 时，[监督器](../tools/ci_e2e_supervisor.py)提供 fail-closed 空泄漏自愈：仅在终态 GitHub 失败检查已发布、无活跃 `sandproof-e2e-*` 单元、全部委派 cgroup 子树 `cgroup.procs` 为空、且宿主无存活 `firecracker`/`jailer`/`sandproof-host`/`sandproof-center` 进程时，才按底向上 `rmdir` 清理空 cgroup 与孤立 `vm-*` netns、硬链接归档旧 `state.json` 并按同 run ID 释放 `HostLease`；随后在 `healed-failures.json` 登记已失败 `(candidate, base)` 防止对同一失败提交死循环重跑，并在有新晋升提交时自动接取。若检测到任何存活进程、非空 cgroup 或外属宿主锁，则拒绝自愈并维持 `blocked`。
+
 局部 Rust 和已经固定输入的 Lean 可以同时运行。它们使用独立的可写构建与证据目录，共享已批准的工具和依赖。需要同一 Redis 压测资源、KVM 工作池或可写缓存时沿用对应锁。开始前核对同一物理设备的容量、可用内存和在途负载，结束记录起止时间、实际重叠和峰值，避免用多个挂载路径重复计算容量。
 
 ### 预打包晋升回归

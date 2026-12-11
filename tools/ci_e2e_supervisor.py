@@ -1080,6 +1080,209 @@ def recover_stopped_preparation(supervisor, approval, source_client):
                                        next_promotion=asdict(new), previous_test=previous))
 
 
+HEALED_FAILURES_LIMIT = 64
+LIVE_RUNTIME_COMMS = frozenset({'firecracker', 'jailer', 'sandproof-host', 'sandproof-center'})
+ORPHAN_VM_NETNS = re.compile(r'^vm-[0-9a-f]+-[0-9]+$')
+
+
+def active_e2e_work_units():
+    output = subprocess.check_output(
+        ['systemctl', 'list-units', '--all', '--plain', '--no-legend',
+         '--state=active,activating,deactivating',
+         'sandproof-e2e-batch-*.service', 'sandproof-e2e-prepare-*.service'],
+        text=True, timeout=20,
+    )
+    return [line.split()[0] for line in output.splitlines() if line.strip()]
+
+
+def audit_empty_cgroups(parents):
+    """Verify every delegated cgroup parent and descendant has zero live PIDs."""
+    empty_children = []
+    for raw_parent in parents:
+        parent = Path(raw_parent)
+        if not parent.exists():
+            continue
+        if parent.is_symlink() or not parent.is_dir():
+            return False, 'delegated_cgroup_parent_invalid', []
+        for current_str, _dirs, _files in os.walk(parent, topdown=False, followlinks=False):
+            current = Path(current_str)
+            procs_file = current / 'cgroup.procs'
+            try:
+                procs = procs_file.read_text(encoding='utf-8').strip()
+            except OSError:
+                return False, 'cgroup_procs_unreadable', []
+            if procs:
+                return False, 'live_cgroup_processes_present', []
+            if current != parent:
+                empty_children.append(current)
+    return True, None, empty_children
+
+
+def live_vm_processes_present(*, proc_root=Path('/proc')):
+    """Return True if any Firecracker, jailer, or Sandproof service process is alive."""
+    if not proc_root.is_dir():
+        return False
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            comm = (entry / 'comm').read_text(encoding='utf-8').strip()
+        except OSError:
+            continue
+        if comm in LIVE_RUNTIME_COMMS:
+            return True
+    return False
+
+
+def healed_failures_path(state_root):
+    return private_path(state_root, directory=True) / 'healed-failures.json'
+
+
+def load_healed_failures(state_root):
+    path = healed_failures_path(state_root)
+    if not path.exists():
+        return []
+    rows = json_file(private_path(path), limit=256 * 1024)
+    if not isinstance(rows, list):
+        return []
+    return rows
+
+
+def is_healed_failure(state_root, candidate, base):
+    return any(
+        isinstance(row, dict) and row.get('candidate') == candidate and row.get('base') == base
+        for row in load_healed_failures(state_root)
+    )
+
+
+def record_healed_failure(state_root, candidate, base, run_id, reason, archive_name):
+    rows = [
+        row for row in load_healed_failures(state_root)
+        if isinstance(row, dict) and not (row.get('candidate') == candidate and row.get('base') == base)
+    ]
+    rows.append(dict(
+        candidate=candidate,
+        base=base,
+        id=run_id,
+        reason=reason,
+        archive=archive_name,
+        healed_at=int(time.time()),
+    ))
+    atomic_json(healed_failures_path(state_root), rows[-HEALED_FAILURES_LIMIT:])
+
+
+def _recorded_units(state):
+    units = []
+    if isinstance(state.get('prepare_unit'), str):
+        units.append(state['prepare_unit'])
+    for key in ('dk', 'envd'):
+        group = state.get(key)
+        if isinstance(group, dict) and isinstance(group.get('unit'), str):
+            units.append(group['unit'])
+    for batch in state.get('batches') or ():
+        if isinstance(batch, dict) and isinstance(batch.get('unit'), str):
+            units.append(batch['unit'])
+    return units
+
+
+def safe_heal_blocked(supervisor, *, proc_root=Path('/proc'), netns_root=Path('/run/netns')):
+    """Fail-closed self-healing for a blocked E2E supervisor with zero live leaks.
+
+    Refuses to heal unless terminal GitHub publication is already complete, zero
+    E2E systemd work units are active, every delegated cgroup tree has empty
+    cgroup.procs, and zero Firecracker/jailer/center/host processes are running.
+    Archives blocked state.json before releasing this run's HostLease markers.
+    """
+    state = supervisor.state
+    if not state or state.get('phase') != 'blocked':
+        return dict(healed=False, reason='not_blocked')
+    if state.get('check_publish_pending') is not False:
+        return dict(healed=False, reason='terminal_check_publish_pending')
+    run_id = state.get('id', '')
+    if re.fullmatch(r'[0-9a-f]{64}', run_id) is None:
+        return dict(healed=False, reason='blocked_run_identity_invalid')
+    try:
+        if active_e2e_work_units():
+            return dict(healed=False, reason='active_e2e_units_present')
+    except (OSError, subprocess.SubprocessError):
+        return dict(healed=False, reason='systemd_unit_query_failed')
+    cfg = state.get('configuration') or supervisor.config
+    parents = [Path(cfg[k]) for k in ('cgroup_parent', 'build_cgroup_parent', 'service_cgroup_parent') if cfg.get(k)]
+    ok, cgroup_reason, empty_dirs = audit_empty_cgroups(parents)
+    if not ok:
+        return dict(healed=False, reason=cgroup_reason)
+    if live_vm_processes_present(proc_root=proc_root):
+        return dict(healed=False, reason='live_vm_or_service_processes_present')
+
+    removed_cgroups = []
+    for child in empty_dirs:
+        try:
+            os.rmdir(child)
+            removed_cgroups.append(str(child))
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return dict(healed=False, reason='cgroup_rmdir_failed', path=str(child))
+
+    removed_netns = []
+    if netns_root.is_dir():
+        for entry in sorted(netns_root.iterdir()):
+            if not ORPHAN_VM_NETNS.fullmatch(entry.name):
+                continue
+            res = subprocess.run(['ip', 'netns', 'delete', entry.name], capture_output=True, text=True, timeout=20)
+            if res.returncode == 0 or not entry.exists():
+                removed_netns.append(entry.name)
+            else:
+                return dict(healed=False, reason='netns_delete_failed', netns=entry.name)
+
+    ci_root = cfg.get('ci_state_root') or supervisor.config.get('ci_state_root')
+    if ci_root:
+        try:
+            HostLease(Path(ci_root), run_id).release()
+        except (OSError, ValueError):
+            return dict(healed=False, reason='host_lease_release_refused')
+
+    stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+    archive_name = f'archived-blocked-{run_id}-{stamp}-{uuid.uuid4().hex[:6]}.json'
+    archive_path = supervisor.root / archive_name
+    state_file = private_path(supervisor.path)
+    os.link(state_file, archive_path, follow_symlinks=False)
+    fd = os.open(supervisor.root, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    state_file.unlink()
+    fd = os.open(supervisor.root, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    for unit in _recorded_units(state):
+        subprocess.run(['systemctl', 'reset-failed', unit], capture_output=True, text=True, timeout=20)
+
+    record_healed_failure(
+        supervisor.root,
+        state.get('candidate', ''),
+        state.get('base', ''),
+        run_id,
+        state.get('reason'),
+        archive_name,
+    )
+    supervisor.state = None
+    return dict(
+        healed=True,
+        candidate=state.get('candidate'),
+        base=state.get('base'),
+        id=run_id,
+        reason=state.get('reason'),
+        archive=str(archive_path),
+        removed_cgroups=removed_cgroups,
+        removed_netns=removed_netns,
+    )
+
+
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1090,6 +1293,8 @@ def main():
                            help='reviewed integration promotions to main only')
     parser.add_argument('--recover-stopped-preparation', type=Path,
                         help='operator-approved old failure and exact next promotion; queue only')
+    parser.add_argument('--heal-empty-blocked', action='store_true',
+                        help='fail-closed one-shot cleanup of a blocked run with zero live VMs/cgroups')
     parser.add_argument('--local-only', action='store_true', help='no GitHub check write; not automatic CI acceptance')
     selected = parser.add_mutually_exclusive_group()
     selected.add_argument('--profile', help='reviewed task profile from the frozen catalog')
@@ -1099,6 +1304,14 @@ def main():
     if os.geteuid() != 0:
         parser.error('trusted root host only; never run as a GitHub PR job')
     config = json_file(private_path(args.config))
+    if args.heal_empty_blocked:
+        root = private_path(config['state_root'], directory=True)
+        lock = (root / 'supervisor.lock').open('a')
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        supervisor = Supervisor(config, None)
+        outcome = safe_heal_blocked(supervisor)
+        print(json.dumps(outcome))
+        return 0 if outcome.get('healed') else 1
     if args.follow_promotions and (args.profile or args.task or args.batch_size is not None):
         parser.error('automatic selection comes only from the protected host policy')
     if args.recover_stopped_preparation is not None and not args.follow_promotions:
@@ -1146,11 +1359,18 @@ def main():
         print(json.dumps({'phase': supervisor.state['phase'], 'candidate': supervisor.state['candidate']}))
         return 0
     observed_refs = None
+    auto_heal = config.get('auto_heal_empty_blocked') is True
     while True:
         try:
             if supervisor.state and supervisor.state.get('check_publish_pending'):
                 supervisor.publish_terminal()
             if supervisor.state and supervisor.state['phase'] == 'blocked':
+                if args.follow_promotions and auto_heal:
+                    heal = safe_heal_blocked(supervisor)
+                    print(json.dumps({'event': 'auto_heal_blocked', **heal}), flush=True)
+                    if heal.get('healed'):
+                        time.sleep(15)
+                        continue
                 break
             if not supervisor.state or supervisor.state['phase'] == 'done':
                 observed_promotion = None
@@ -1172,6 +1392,9 @@ def main():
                         time.sleep(15)
                         continue
                     source, target, candidate, base = proposal
+                    if auto_heal and is_healed_failure(supervisor.root, candidate, base):
+                        time.sleep(15)
+                        continue
                     observed_promotion = (source, target, candidate)
                 else:
                     candidate, base = args.candidate, args.base
@@ -1181,6 +1404,12 @@ def main():
                 supervisor.config = prepared
                 supervisor.begin(candidate, base, observed_promotion=observed_promotion)
             if supervisor.state['phase'] == 'blocked':
+                if args.follow_promotions and auto_heal:
+                    heal = safe_heal_blocked(supervisor)
+                    print(json.dumps({'event': 'auto_heal_blocked', **heal}), flush=True)
+                    if heal.get('healed'):
+                        time.sleep(15)
+                        continue
                 break
             if supervisor.state['phase'] == 'waiting' and supervisor.state.get('operator_recovery'):
                 from tools.ci_promotion_acceptance import Candidate

@@ -4,6 +4,7 @@
   "installation_id": 1,
   "proxy": "http://127.0.0.1:7897",
   "auto_promotions": false,
+  "auto_heal_empty_blocked": false,
   "promotion_floor": "replace-with-reviewed-gate-commit-sha",
   "ordinary_check_app_id": 15368,
   "approved_commits": [],
