@@ -4,7 +4,7 @@
 
 **CertiBox** 是一个基于 Rust 与 Lean 4 构建的**形式化验证、崩溃安全有状态沙箱系统**。面向长周期 AI Agent 与有状态计算负载，CertiBox 在控制面崩溃重启、请求重试与并发数据面写入交错下，提供机器检查保障的暂停卸载、无损恢复、安全材料回收以及零内核补丁的高密度热分支隔离。
 
-> **命名说明**：为保持已钉住的 135 条形式化证明清单与构建缓存稳定，仓库内 Rust crate 与代码路径暂保留历史前缀 `sandproof-*`。
+18 个 Rust workspace 成员按职责放在 `crates/` 下，Cargo 包名沿用原名。
 
 ---
 
@@ -81,12 +81,10 @@ CertiBox 不使用隐藏全局公理，所有剩余可信计算基（TCB）均�
 | 目录 | 职责 |
 |---|---|
 | `proofs/` | 现役 `qedup` v1.0 四空间验证工作区（`Models/`、`Contracts/`、`Units/`、`Properties/`），覆盖 7 个 Rust crate |
-| `sandbox-center-core/`、`sandbox-center-store/` | 中心纯决策核心与 Redis 权威持久化协调 |
-| `controller-core/`、`controller-service/` | 宿主本地状态机、SQLite 持久化、并发写排空与生命周期编排 |
-| `sandbox-runtime/`、`sandbox-node/` | Firecracker 微虚机运行时、稀疏 `Merkle4M` 快照库、UFFD/模板恢复与防 PID 复用进程控制 |
-| `sandbox-guest-core/`、`sandbox-guest-runtime/`、`sandbox-guest-service/` | 来宾守护进程（`branchd`）、Btrfs/Namespace 路径隔离与分支鉴权平面 |
-| `sandbox-protocol/`、`sandbox-internal/`、`sandbox-data-transport/`、`sandbox-stream-codec/` | 线协议、mTLS 内部 RPC 与数据面帧编解码 |
-| `sandbox-api/`、`sandbox-center-service/`、`sandbox-host-service/`、`sandbox-center/`、`sandbox-server/` | 公开 API 外壳、服务装配层与可运行二进制入口 |
+| [中心](crates/center/) | `server` 和 `service` 装配控制面服务，`core` 定义生命周期决策，`store` 负责 Redis 权威持久化。 |
+| [宿主](crates/host/) | `server` 和 `service` 装配宿主服务，`controller/{core,service}` 负责状态机、SQLite 持久化和写排空，`node` 和 `runtime` 管理 Firecracker、快照与恢复。 |
+| [来宾](crates/guest/) | `core`、`runtime` 和 `service` 实现来宾守护进程、Btrfs/Namespace 隔离与分支鉴权。 |
+| [公共组件](crates/shared/) | `api`、`protocol`、`internal-rpc`、`data-transport` 和 `stream-codec` 提供公开 API 类型、mTLS 内部 RPC 和数据面帧编解码。 |
 | `scripts/`、`tools/`、`benchmarks/` | 本地/CI 校验、`qedup` 证明流程与 KVM/Terminal-Bench 评测入口 |
 | `docs/` | 系统架构、模块合同、验证设计、覆盖记录与实机验收清单 |
 | `SandboxModel/`、`verification/` | 历史 Lean 模型与旧版全仓抽取归档（冻结参考） |

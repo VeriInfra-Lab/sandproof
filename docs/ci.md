@@ -161,7 +161,7 @@ KVM 实机入口单独启动 Redis 并按各角色的独立目录做存储计量
 `EADDRINUSE`，才丢弃该次私有目录并重新分配；各次分配共用原五秒就绪期限。
 未知、身份错误、其它启动错误或期限到达仍失败；已使用引擎的显式重开保留原端点和
 AOF，不自动重试。原子进程/INFO-PID 双侧核对、密码、内存和 AOF 同步设置保持。
-[确定性夹具回归](../sandbox-center-store/tests/support/engine/initial.rs)持有实际监听 socket
+[确定性夹具回归](../crates/center/store/tests/support/engine/initial.rs)持有实际监听 socket
 制造冲突，覆盖重新分配、耗尽、其它错误、已耗期限及原端点重开/数据保留；它不代替
 产品 Redis、VM 或完整系统故障验收。
 

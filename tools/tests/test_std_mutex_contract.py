@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import unittest
 
+from tools.workspace_paths import source_path
 from tools.check_std_mutex_contract import ROOT, SOURCE_FILES, check, extraction, digest
 from tools.check_foundations_extraction import llbc_digest
 
@@ -17,7 +18,7 @@ class StdMutexAdmissionTests(unittest.TestCase):
         self.env=json.loads((ROOT/'verification/std-mutex-environment.json').read_text())
         for name in self.env['inputs']:
             destination=self.root/name;destination.parent.mkdir(parents=True,exist_ok=True)
-            shutil.copyfile(ROOT/name,destination)
+            shutil.copyfile(source_path(ROOT, name), destination)
         for role,library in self.env['standard_library'].items():
             self.sysroots[role]=Path(temporary.name)/role
             for name in library['sources']:

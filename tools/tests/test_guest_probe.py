@@ -547,7 +547,7 @@ class GuestObservationTests(unittest.TestCase):
 
     def test_observation_commands_fit_original_guest_context_and_frame_budgets(self):
         root = Path(__file__).resolve().parents[2]
-        config = json.loads((root / 'sandbox-guest-service/src/daemon/tests/configuration.json').read_text())
+        config = json.loads((root / 'crates/guest/service/src/daemon/tests/configuration.json').read_text())
         commands = (probe.command(self.expected),
                     probe.go_command(probe.load_go_expected()['file']),
                     probe.resource_command(self.expected, self.observe()))

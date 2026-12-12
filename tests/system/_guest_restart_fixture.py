@@ -38,7 +38,7 @@ def original_init(path, guest, template):
     binding = secret['template']
     if binding['guest'] != guest or binding['template_id'] != template:
         raise ValueError('original guest/template identity mismatch')
-    # Match sandbox-node/src/startup.rs::init_payload, including create overrides.
+    # Match crates/host/node/src/startup.rs::init_payload, including create overrides.
     startup = binding.get('startup')
     env = dict(startup['env_vars']) if startup is not None else {}
     env.update(secret.get('env_vars', {}))

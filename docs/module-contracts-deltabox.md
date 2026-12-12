@@ -44,7 +44,7 @@ vsock。启动、观察和释放的成功都绑定原计划，未收到可信响
 
 ## 训练分支持久检查点（#1178，目标合同）
 
-[共享消息](../sandbox-protocol/src/checkpoint.rs)和[可执行样例](../sandbox-protocol/tests/checkpoint_examples.json)
+[共享消息](../crates/shared/protocol/src/checkpoint.rs)和[可执行样例](../crates/shared/protocol/tests/checkpoint_examples.json)
 定义公开扩展 v1。受信模板修订持久绑定可用操作和经验证的保存范围，设备登记另行标识
 vsock，派生分支数由当前账本给出。创建原始受管目标时派生分支数为零。旧模板和旧会话只使用其原有资格；
 未验收的模板修订、来宾配置、挂载或运行条件在新操作准入时拒绝。整机继续使用原 pause/resume 入口，
@@ -103,7 +103,7 @@ vsock，派生分支数由当前账本给出。创建原始受管目标时派生
 两项缺省关闭。关闭新准入后，同键同参重试返回已持久受理的记录，同键异参冲突。
 来宾默认提供保存和历史 Fork，整机控制指令仅对显式启用的独立来宾配置开放。
 
-[整根与旧工作区 v1 样例](../sandbox-protocol/tests/checkpoint_scope_examples.json)覆盖成功和失败发布。
+[整根与旧工作区 v1 样例](../crates/shared/protocol/tests/checkpoint_scope_examples.json)覆盖成功和失败发布。
 冷分支使用 Ready 回包的 `execution.target.branch` 调用原版 `Sandbox.connect`。在同一已授权
 SDK 会话中，普通用户可调用 `commands.run("jq --version")` 和 `files.read("/etc/…")`。
 验收须先由受控管理员真实安装 jq 并写入系统配置和用户家目录，随后在原父确认退出后的同一 B

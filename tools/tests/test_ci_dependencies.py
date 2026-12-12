@@ -73,32 +73,34 @@ class CiDependencyInputsTests(unittest.TestCase):
                                  (ROOT / project / 'uv.lock').read_bytes())
 
     def test_internal_transport_is_fixed_manifest_metadata_not_repository_source(self):
-        path = 'sandbox-internal/Cargo.toml'
-        self.assertIn('sandbox-internal', deps.MEMBERS)
+        path = 'crates/shared/internal-rpc/Cargo.toml'
+        self.assertIn('crates/shared/internal-rpc', deps.MEMBERS)
         self.assertIn(path, deps.INPUT_PATHS)
         files = deps.validate_input(self.bundle)
         self.assertEqual(files[path], (ROOT / path).read_bytes())
-        self.assertNotIn('sandbox-internal/src/tls.rs', files)
+        self.assertNotIn('crates/shared/internal-rpc/src/tls.rs', files)
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             deps.write_workspace(directory, files)
             self.assertEqual((directory / path).read_bytes(), files[path])
-            self.assertEqual((directory / 'sandbox-internal/src/lib.rs').read_text(),
+            self.assertEqual((directory / 'crates/shared/internal-rpc/src/lib.rs').read_text(),
                              '// Dependency fetch metadata only.\n')
-            self.assertFalse((directory / 'sandbox-internal/src/tls.rs').exists())
+            self.assertFalse((directory / 'crates/shared/internal-rpc/src/tls.rs').exists())
             self.assertEqual(deps.CARGO_ARGUMENTS,
                              ['fetch', '--locked', '--target', deps.PLATFORM['target']])
 
     def test_new_member_does_not_allow_unregistered_members_paths_or_git_sources(self):
         root = (ROOT / 'Cargo.toml').read_bytes()
-        manifest = (ROOT / 'sandbox-internal/Cargo.toml').read_bytes()
+        manifest = (ROOT / 'crates/shared/internal-rpc/Cargo.toml').read_bytes()
         mutations = [
-            ('Cargo.toml', root.replace(b'"sandbox-internal"', b'"unregistered-member"')),
-            ('sandbox-internal/Cargo.toml', manifest.replace(
-                b'path = "../sandbox-protocol"', b'path = "../../private"')),
-            ('sandbox-internal/Cargo.toml', manifest.replace(
-                b'path = "../sandbox-protocol"', b'path = "../unregistered-member"')),
-            ('sandbox-internal/Cargo.toml', manifest +
+            ('Cargo.toml', root.replace(b'"crates/shared/internal-rpc"', b'"unregistered-member"')),
+            ('crates/shared/internal-rpc/Cargo.toml', manifest.replace(
+                b'path = "../protocol"', b'path = "../../private"')),
+            ('crates/shared/internal-rpc/Cargo.toml', manifest.replace(
+                b'path = "../protocol"', b'path = "../../../shared/protocol"')),
+            ('crates/shared/internal-rpc/Cargo.toml', manifest.replace(
+                b'path = "../protocol"', b'path = "../unregistered-member"')),
+            ('crates/shared/internal-rpc/Cargo.toml', manifest +
                 b'\n[dependencies.unregistered]\ngit = "https://example.invalid/code"\n'),
         ]
         for path, data in mutations:
@@ -107,19 +109,19 @@ class CiDependencyInputsTests(unittest.TestCase):
         for section in ('files', 'manifest'):
             bundle = self.damaged()
             files = bundle[section] if section == 'files' else bundle['manifest']['files']
-            del files['sandbox-internal/Cargo.toml']
+            del files['crates/shared/internal-rpc/Cargo.toml']
             with self.subTest(section=section), self.assertRaises(ValueError):
                 deps.validate_input(self.resign(bundle))
 
     def test_center_store_fetches_only_registered_fixed_dependency_metadata(self):
-        path = 'sandbox-center-store/Cargo.toml'
-        self.assertIn('sandbox-center-store', deps.MEMBERS)
+        path = 'crates/center/store/Cargo.toml'
+        self.assertIn('crates/center/store', deps.MEMBERS)
         files = deps.validate_input(self.bundle)
         self.assertEqual(files[path], (ROOT / path).read_bytes())
-        self.assertNotIn('sandbox-center-store/src/store.rs', files)
+        self.assertNotIn('crates/center/store/src/store.rs', files)
         manifest = files[path]
-        for data in (manifest.replace(b'../sandbox-protocol', b'../../private'),
-                     manifest.replace(b'../sandbox-protocol', b'../unregistered-member'),
+        for data in (manifest.replace(b'../../shared/protocol', b'../../private'),
+                     manifest.replace(b'../../shared/protocol', b'../unregistered-member'),
                      manifest.replace(b'name = "redis_ledger"', b'name = "../private"'),
                      manifest.replace(b'name = "redis_ledger"', b'name = "/private"'),
                      manifest.replace(b'name = "redis_ledger"', b'name = ""'),
@@ -130,20 +132,20 @@ class CiDependencyInputsTests(unittest.TestCase):
             directory = Path(temporary)
             deps.write_workspace(directory, files)
             self.assertEqual((directory / path).read_bytes(), manifest)
-            self.assertFalse((directory / 'sandbox-center-store/src/store.rs').exists())
-            self.assertEqual((directory / 'sandbox-center-store/tests/redis_ledger.rs').read_text(),
+            self.assertFalse((directory / 'crates/center/store/src/store.rs').exists())
+            self.assertEqual((directory / 'crates/center/store/tests/redis_ledger.rs').read_text(),
                              '// Dependency fetch metadata only.\n')
 
     def test_center_service_preheats_fixed_metadata_without_packaging_product_code(self):
-        path = 'sandbox-center-service/Cargo.toml'
-        self.assertIn('sandbox-center-service', deps.MEMBERS)
+        path = 'crates/center/service/Cargo.toml'
+        self.assertIn('crates/center/service', deps.MEMBERS)
         self.assertIn(path, deps.INPUT_PATHS)
         files = deps.validate_input(self.bundle)
         self.assertEqual(files[path], (ROOT / path).read_bytes())
-        self.assertNotIn('sandbox-center-service/src/application.rs', files)
+        self.assertNotIn('crates/center/service/src/application.rs', files)
         manifest = files[path]
-        for data in (manifest.replace(b'../sandbox-protocol', b'../../private'),
-                     manifest.replace(b'../sandbox-protocol', b'../unregistered-member'),
+        for data in (manifest.replace(b'../../shared/protocol', b'../../private'),
+                     manifest.replace(b'../../shared/protocol', b'../unregistered-member'),
                      manifest + b'\n[dependencies.unregistered]\ngit = "https://example.invalid/code"\n'):
             with self.subTest(data=data[-80:]), self.assertRaises(ValueError):
                 deps.validate_input(self.replace_file(self.damaged(), path, data))
@@ -151,27 +153,27 @@ class CiDependencyInputsTests(unittest.TestCase):
             directory = Path(temporary)
             deps.write_workspace(directory, files)
             self.assertEqual((directory / path).read_bytes(), manifest)
-            self.assertEqual((directory / 'sandbox-center-service/src/lib.rs').read_text(),
+            self.assertEqual((directory / 'crates/center/service/src/lib.rs').read_text(),
                              '// Dependency fetch metadata only.\n')
-            self.assertFalse((directory / 'sandbox-center-service/src/application.rs').exists())
+            self.assertFalse((directory / 'crates/center/service/src/application.rs').exists())
 
     def test_center_core_registers_metadata_but_never_packages_source(self):
-        path = 'sandbox-center-core/Cargo.toml'
-        self.assertIn('sandbox-center-core', deps.MEMBERS)
+        path = 'crates/center/core/Cargo.toml'
+        self.assertIn('crates/center/core', deps.MEMBERS)
         files = deps.validate_input(self.bundle)
         self.assertEqual(files[path], (ROOT / path).read_bytes())
-        self.assertNotIn('sandbox-center-core/src/decision.rs', files)
+        self.assertNotIn('crates/center/core/src/decision.rs', files)
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             deps.write_workspace(directory, files)
-            self.assertEqual((directory / 'sandbox-center-core/src/lib.rs').read_text(),
+            self.assertEqual((directory / 'crates/center/core/src/lib.rs').read_text(),
                              '// Dependency fetch metadata only.\n')
-            self.assertFalse((directory / 'sandbox-center-core/src/decision.rs').exists())
+            self.assertFalse((directory / 'crates/center/core/src/decision.rs').exists())
 
     def test_host_service_is_metadata_only_and_redis_artifact_cannot_be_substituted(self):
         files = deps.validate_input(self.bundle)
-        self.assertIn('sandbox-host-service/Cargo.toml', files)
-        self.assertNotIn('sandbox-host-service/src/lib.rs', files)
+        self.assertIn('crates/host/service/Cargo.toml', files)
+        self.assertNotIn('crates/host/service/src/lib.rs', files)
         self.assertEqual(files['tools/ci_redis.py'], (ROOT / 'tools/ci_redis.py').read_bytes())
         for value in ('%%%', base64.b64encode(b'wrong engine').decode(), 'a' * (4 * deps.ci_redis.ARCHIVE_LIMIT + 1)):
             bundle = self.damaged()
@@ -184,18 +186,18 @@ class CiDependencyInputsTests(unittest.TestCase):
             deps.validate_input(bundle)
 
     def test_shared_codec_preheat_registers_manifest_without_packaging_implementation(self):
-        path = 'sandbox-stream-codec/Cargo.toml'
+        path = 'crates/shared/stream-codec/Cargo.toml'
         files = deps.validate_input(self.bundle)
-        self.assertIn('sandbox-stream-codec', deps.MEMBERS)
+        self.assertIn('crates/shared/stream-codec', deps.MEMBERS)
         self.assertEqual(files[path], (ROOT / path).read_bytes())
-        self.assertNotIn('sandbox-stream-codec/src/header.rs', files)
+        self.assertNotIn('crates/shared/stream-codec/src/header.rs', files)
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             deps.write_workspace(directory, files)
             self.assertEqual((directory / path).read_bytes(), files[path])
-            self.assertEqual((directory / 'sandbox-stream-codec/src/lib.rs').read_text(),
+            self.assertEqual((directory / 'crates/shared/stream-codec/src/lib.rs').read_text(),
                              '// Dependency fetch metadata only.\n')
-            self.assertFalse((directory / 'sandbox-stream-codec/src/header.rs').exists())
+            self.assertFalse((directory / 'crates/shared/stream-codec/src/header.rs').exists())
 
     def test_prepare_rejects_wrong_approval_dirty_blob_or_existing_output(self):
         with tempfile.TemporaryDirectory() as temporary:

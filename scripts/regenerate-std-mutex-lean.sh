@@ -20,7 +20,7 @@ if [[ -f "$LLBC" ]]; then mv "$LLBC" "$PREVIOUS/previous.llbc"; fi
   --include sandproof_controller_service \
   --start-from crate::application::diagnostics::_::get_mut \
   --dest-file "$LLBC" -- \
-  --manifest-path controller-service/Cargo.toml --lib \
+  --manifest-path crates/host/controller/service/Cargo.toml --lib \
   --features contention-diagnostics --locked --offline
 test -s "$LLBC"
 "$AENEAS" -backend lean -abort-on-error -warnings-as-errors -split-files \

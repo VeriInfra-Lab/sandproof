@@ -126,7 +126,7 @@ class GuestArtifactTests(unittest.TestCase):
         with self.assertRaises(ValueError): artifacts.check_reports(dict(VERSIONS, config_version=4), service, worker)
 
     def configuration(self):
-        config = json.loads((ROOT / 'sandbox-guest-service/src/daemon/tests/configuration.json').read_bytes())
+        config = json.loads((ROOT / 'crates/guest/service/src/daemon/tests/configuration.json').read_bytes())
         config['worker'] = artifacts.worker_configuration(self.manifest)
         path = self.root / 'configuration.json'
         write_once(path, config)

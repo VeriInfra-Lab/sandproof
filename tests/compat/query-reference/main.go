@@ -1,6 +1,6 @@
 // Fixed envd api.gen.go GetFiles/PostFiles parameter binding order at
 // f455fd58fa3f289e78ce1de690c35968d8d29322 (Apache-2.0, license retained at
-// ../../../sandbox-guest-runtime/src/file_encoding/E2B-LICENSE).
+// ../../../crates/guest/runtime/src/file_encoding/E2B-LICENSE).
 // Calls the original URL.Query and locked oapi runtime v1.6.0 binder; no files,
 // auth or full envd server. HTTP mode observes Go's real http.Error transport.
 package main

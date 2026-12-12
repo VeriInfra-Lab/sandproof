@@ -13,7 +13,7 @@ test "$(git -C .tools/aeneas/charon rev-parse HEAD)" = b104e24fea7d721b71e6c39fd
 
 mkdir -p artifacts/guest-extraction
 TRIAL_DIR="$(mktemp -d "$PROJECT_ROOT/artifacts/guest-extraction/trial.XXXXXX")"
-SOURCE_FILES=(Cargo.toml Cargo.lock rust-toolchain.toml sandbox-guest-core/Cargo.toml sandbox-guest-core/src/*.rs)
+SOURCE_FILES=(Cargo.toml Cargo.lock rust-toolchain.toml crates/guest/core/Cargo.toml crates/guest/core/src/*.rs)
 sha256sum "${SOURCE_FILES[@]}" > "$TRIAL_DIR/source-before.sha256"
 git rev-parse HEAD > "$TRIAL_DIR/base-commit.txt"
 
@@ -48,7 +48,7 @@ printf '%s\n' "${ROOTS[@]}" > "$TRIAL_DIR/roots.txt"
 CARGO_TARGET_DIR="$PROJECT_ROOT/artifacts/guest-extraction/target" \
   "$CHARON" cargo --preset=aeneas --error-on-warnings --sysroot default \
   "${ROOT_ARGS[@]}" --dest-file "$TRIAL_DIR/sandproof_guest_core.llbc" -- \
-  --manifest-path sandbox-guest-core/Cargo.toml --lib --locked --offline \
+  --manifest-path crates/guest/core/Cargo.toml --lib --locked --offline \
   > "$TRIAL_DIR/charon.log" 2>&1
 
 "$AENEAS" -backend lean -abort-on-error -warnings-as-errors -split-files \

@@ -1,6 +1,6 @@
 // Fixed envd permissions/keepalive.go, blob
 // 3d7a0461afcbeed804dd479e4e327932e72fd65a. Apache-2.0 license at
-// ../../../sandbox-guest-runtime/src/file_encoding/E2B-LICENSE.
+// ../../../crates/guest/runtime/src/file_encoding/E2B-LICENSE.
 // Preserve Header.Get, Atoi, Duration multiplication and actual NewTicker.
 // Observation-only additions: return the duration, catch its known panic and
 // stop a created ticker immediately. No reset timing or envd process is tested.

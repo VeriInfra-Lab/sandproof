@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import unittest
 
+from tools.workspace_paths import source_path
 from tools.check_json_request_binding import check_registry, snapshot
 
 from tools.tests.proof_input_fixture import reference_root
@@ -132,14 +133,14 @@ class CurrentProductionAdmissionTests(unittest.TestCase):
         import tempfile
         from tools.tests.proof_input_fixture import CHECKOUT
         changed = [name for name in self.registry_sources()
-                   if (CHECKOUT / name).read_bytes() != (ROOT / name).read_bytes()]
+                   if source_path(CHECKOUT, name).read_bytes() != (ROOT / name).read_bytes()]
         # A future legitimately re-proved tree may equal the reference; source
         # drift rejection itself remains covered by the existing hash mutation.
         with tempfile.TemporaryDirectory() as temporary:
             candidate = Path(temporary) / 'reference'
             shutil.copytree(ROOT, candidate)
             for name in changed:
-                shutil.copyfile(CHECKOUT / name, candidate / name)
+                shutil.copyfile(source_path(CHECKOUT, name), candidate / name)
             if changed:
                 with self.assertRaisesRegex(ValueError, 'production binding source changed'):
                     check_registry(candidate)

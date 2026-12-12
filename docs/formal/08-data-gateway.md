@@ -6,7 +6,7 @@
 
 ## 1. 收缩范围
 
-对应 center/host 两端网关、[sandbox-data-transport](../../sandbox-data-transport/src/lib.rs) 和必要 guest 连接。保留已有后台持额、完整请求绑定、授权重查/撤销、锁和排空试点；只完成本阶段状态交接所需真实连接，不把全部 PTY/压缩/文件内容协议加入前置。
+对应 center/host 两端网关、[sandbox-data-transport](../../crates/shared/data-transport/src/lib.rs) 和必要 guest 连接。保留已有后台持额、完整请求绑定、授权重查/撤销、锁和排空试点；只完成本阶段状态交接所需真实连接，不把全部 PTY/压缩/文件内容协议加入前置。
 
 端点模型维护当前 `(owner,session,incarnation,permission,deadline,credential)`、开放/关闭门、已登记连接/工作及撤销代次。物理用户流、宿主 relay、guest 进程是不同对象；关闭 HTTP/vsock 不自动证明命令退出，也不应误杀应保留进程。
 

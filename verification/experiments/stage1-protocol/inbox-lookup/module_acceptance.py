@@ -55,6 +55,7 @@ METADATA_FILES = {'inventory.json', 'frozen.json', 'candidate.json', 'package-in
                   'sources.json', 'input-closure.json'}
 
 sys.path.insert(0, str(ROOT))
+from tools.workspace_paths import source_path
 from tools.acceptance_receipts import (contract_inputs, digest, native_test_configuration,
                                        repository_inputs, rules, rust_inputs, sha, tree_digest, write_json)
 
@@ -133,6 +134,10 @@ def downstream(root, seed_templates):
     return sorted(direct), sorted(affected)
 
 
+def workspace_name(root, recorded):
+    return source_path(root, recorded).relative_to(root).as_posix()
+
+
 def select(paths, root=ROOT):
     inventory = read(root / HERE / 'inventory.json')
     paths = sorted(set(paths))
@@ -146,12 +151,12 @@ def select(paths, root=ROOT):
         if WRONG_PAGE not in paths or not (lean_consumers(root, {WRONG_PAGE}) - {MODULE}):
             return dict(scope, status='ready', affected_modules=[MODULE],
                         checks=['original-native', 'formal-correct', 'formal-key-only'],
-                        production_entry=f'{MODEL}:Inbox::find / Session::find_entry',
+                        production_entry=f'{workspace_name(root, MODEL)}:Inbox::find / Session::find_entry',
                         rust_test_filter='sandproof-controller-service: proof_lookup::',
                         extraction_roots=str(HERE / 'formal.py') + ':ROOTS',
                         input_inventory=str(HERE / 'inventory.json'),
                         contract=THEOREM_TYPE.strip())
-    shared_modules = set(inventory['production_inputs']) | {
+    shared_modules = {workspace_name(root, name) for name in inventory['production_inputs']} | {
         'Cargo.lock', 'Cargo.toml', 'lean-toolchain', 'rust-toolchain.toml', 'lakefile.toml',
         'tools/proof_batch.py', 'tools/proof_services.py', 'tools/acceptance_receipts.py',
         str(STAGE1 / 'formal_runtime.py'), str(STAGE1 / 'registered.py'),
@@ -379,6 +384,10 @@ def checked_proof_inputs(paths, seeds, freezes, root, base, ignored=()):
     hashes = {name: sha(root / name) for name in seeds if (root / name).is_file()}
     if set(hashes) != seeds:
         return None
+    model = workspace_name(root, MODEL)
+    if model in seeds:
+        # The reviewed manifests record the path of the original model.
+        hashes[MODEL] = hashes[model]
     pending = set(paths) - seeds - set(ignored) - freezes
     if any(base is None or not Path(name).is_relative_to(STAGE1) or Path(name).name not in METADATA_FILES
            for name in pending):
@@ -425,7 +434,7 @@ def registered_impact(paths, root=ROOT, base=None):
     """
     inventory = read(root / HERE / 'inventory.json')
     pages = {str(HERE / (name + '.lean.in')) for name in inventory['audits']}
-    seeds = set(paths) & (pages | {MODEL})
+    seeds = set(paths) & (pages | {workspace_name(root, MODEL)})
     if not seeds:
         return None
     if checked_proof_inputs(paths, seeds, {FREEZE}, root, base, ignored=ISOLATED_INPUTS) is None:
@@ -438,9 +447,10 @@ def selected_registered_impact(seeds, root):
     pages = {str(HERE / (name + '.lean.in')) for name in inventory['audits']}
     stage = root / STAGE1
     actual_sources = []
-    affected = {MODULE, *lean_consumers(root, seeds & pages)} if MODEL not in seeds else {
+    model_changed = workspace_name(root, MODEL) in seeds
+    affected = {MODULE, *lean_consumers(root, seeds & pages)} if not model_changed else {
         MODULE, *downstream(root, set(inventory['audits']))[1]}
-    if MODEL in seeds:
+    if model_changed:
         # A file is the current registered Rust freeze unit. This file also
         # implements recording, validation, and retention, not lookup alone.
         for path in sorted(stage.rglob('*.json')):
@@ -474,7 +484,7 @@ def selected_registered_impact(seeds, root):
                  native=job['native'], cases=job['cases'])
             for job in sorted(selected.values(), key=lambda job: job['name'])]
     rust = []
-    if MODEL in seeds:
+    if model_changed:
         rust = [
             ['cargo', '--config', 'scripts/check-profiles.toml', 'test', '--locked', '--offline',
              '-p', 'sandproof-controller-service', '--lib', 'controller::lifecycle_inbox::tests::'],
@@ -604,7 +614,7 @@ def admit_formal(native, record, folder, variant, commit, permitted=()):
     source_hash = record['candidate_model_sha256']
     source = folder / 'source'
     if (native['variants'][rust_variant]['inputs'][MODEL] != source_hash
-            or sha(source / MODEL) != source_hash
+            or sha(source_path(source, MODEL)) != source_hash
             or native['variants']['original']['inputs'][MODEL] != native['variants']['restored']['inputs'][MODEL]):
         raise ValueError('Rust and Lean views do not bind the same lookup implementation')
     for name in ('cargo', 'rustc'):

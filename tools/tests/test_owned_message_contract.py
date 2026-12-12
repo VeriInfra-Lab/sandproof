@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tools.workspace_paths import source_path
 from tools.check_owned_message_contract import ROOT, check, digest
 
 
@@ -19,7 +20,7 @@ class OwnedMessageAdmissionTests(unittest.TestCase):
         for name in self.environment['inputs']:
             destination = self.root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, destination)
+            shutil.copyfile(source_path(ROOT, name), destination)
         # Only these unit tests use synthetic library files. Production
         # admission checks locked archives and actual reviewed source hashes.
         lock = 'version = 4\n'

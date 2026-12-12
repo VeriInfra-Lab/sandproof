@@ -4,7 +4,7 @@
 
 ## 实际验证什么
 
-[验证根](../../extract-loop-callbacks/src/lib.rs)直接调用原 [Store](../../../controller-core/src/store.rs)；没有复制查询算法。固定原 Charon/Aeneas 生成独立的 `SandproofLoopCallbacks` 库。
+[验证根](../../extract-loop-callbacks/src/lib.rs)直接调用原 [Store](../../../crates/host/controller/core/src/store.rs)；没有复制查询算法。固定原 Charon/Aeneas 生成独立的 `SandproofLoopCallbacks` 库。
 
 - `QueryContract`：在原有序行中找第一个相等的键，返回该行原值的表示；找不到返回 None。允许重复键。
 - `MembershipContract`：成员判断等于同一次原查询结果是否为 Some。

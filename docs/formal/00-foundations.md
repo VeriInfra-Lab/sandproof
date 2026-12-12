@@ -8,7 +8,7 @@
 
 V0 固定本阶段共享身份、数值、事件、表示关系和逐接口依赖；不负责 VM 生命周期业务，也不建通用 Rust 异步解释器。原 #333/#515/#510 的历史成果按准确适用范围保留，旧计划由本任务接替。T0–T9 是本 issue 内验收点，不另开 stage 或通用工具项目。
 
-主要代码为 [sandbox-protocol](../../sandbox-protocol/src/lib.rs)、[数值](../../sandbox-protocol/src/numeric.rs)、[内部生命周期](../../sandbox-protocol/src/internal/lifecycle.rs)、[有限表](../../controller-core/src/store.rs)。现有 [Model](../../SandboxModel/Foundations/Model.lean)、[Representation](../../SandboxModel/Foundations/Representation.lean)、[FiniteCopy](../../SandboxModel/Foundations/FiniteCopy.lean)、[FiniteInsert](../../SandboxModel/Foundations/FiniteInsert.lean)、锁/任务/存储边界可以复用；具体实例仍需证明实际调用对应。
+主要代码为 [sandbox-protocol](../../crates/shared/protocol/src/lib.rs)、[数值](../../crates/shared/protocol/src/numeric.rs)、[内部生命周期](../../crates/shared/protocol/src/internal/lifecycle.rs)、[有限表](../../crates/host/controller/core/src/store.rs)。现有 [Model](../../SandboxModel/Foundations/Model.lean)、[Representation](../../SandboxModel/Foundations/Representation.lean)、[FiniteCopy](../../SandboxModel/Foundations/FiniteCopy.lean)、[FiniteInsert](../../SandboxModel/Foundations/FiniteInsert.lean)、锁/任务/存储边界可以复用；具体实例仍需证明实际调用对应。
 
 共用合同写清输入前提、输出事件、修改范围、错误/未知/部分效果、取消/崩溃和预算。Accepted、SnapshotCommitted、LoadedPaused、MayHaveExecuted、Ready、Stopped、Cleaned、Released 不互相替代。地址、PID、位置、逻辑编号与内容哈希不是同一身份。
 
