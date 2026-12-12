@@ -10,9 +10,13 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT))
+from tools.workspace_paths import source_path
+
 HERE = Path('verification/experiments/stage1-protocol/production-json')
 ENV = 'SANDPROOF_PRODUCTION_JSON_ORIGINAL_EVIDENCE'
 ENTRY = 'production-json'
@@ -53,7 +57,7 @@ def current(root):
         relative = Path(name)
         if relative.is_absolute() or '..' in relative.parts:
             raise ValueError('unsafe JSON source path')
-        path = root/relative
+        path = source_path(root, relative)
         data = file_bytes(path)
         if sha(data) != expected:
             raise ValueError('current JSON input differs: '+name)
