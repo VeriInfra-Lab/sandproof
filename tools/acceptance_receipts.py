@@ -104,8 +104,8 @@ def rust_inputs(root):
     selected = {name for name in names if name and (
         name.endswith(('.rs', 'Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml'))
         or name.startswith(('.cargo/','deploy/','references/','tests/','verification/extract-'))
-        or name.split('/')[0].startswith(('sandbox-','controller-')))}
-    for directory in [root / 'verification/extract-storage', *root.glob('sandbox-*'),
+        or name.startswith('crates/') or name.split('/')[0].startswith(('sandbox-','controller-')))}
+    for directory in [root / 'verification/extract-storage', root / 'crates', *root.glob('sandbox-*'),
                       *root.glob('controller-*')]:
         if not directory.is_dir():
             continue

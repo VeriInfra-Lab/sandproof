@@ -39,19 +39,19 @@ Firecracker 进程，加载完整快照。新宿主端点和运行状态核对�
 
 ## 训练分支持久检查点验收（#1178、#1182）
 
-[公开夹具](../sandbox-protocol/tests/checkpoint_examples.json)从零派生分支的同一个起点保存 B，
+[公开夹具](../crates/shared/protocol/tests/checkpoint_examples.json)从零派生分支的同一个起点保存 B，
 分别描述原地回滚、第 20 步继续运行并从 B 派生、丢回复后的原键重放。夹具附失败、
 已接受待核对、未知提交、异参、跨 owner 和额度拒绝，并核对当前目标派生、关闭、删除及新键版本拒绝。
 目标与列表样例验证模板能力、设备、分支数、截止时间各自独立。运行
 `cargo test -p sandproof-protocol --locked --test checkpoint_examples` 核对共享类型、键和结果形状；
-[HTTP 组件用例](../sandbox-api/src/checkpoint/tests.rs)使用共享夹具和受控权威替身，
+[HTTP 组件用例](../crates/shared/api/src/checkpoint/tests.rs)使用共享夹具和受控权威替身，
 分别验证原键未知、202、pending、ready，未发布对象及跨 owner 不可读。
-[HTTP／Redis／SQLite 组合](../sandbox-center-service/tests/business_authority/checkpoint_http.rs)
+[HTTP／Redis／SQLite 组合](../crates/center/service/tests/business_authority/checkpoint_http.rs)
 使用原中心权威、原宿主材料接管和真实文件目录。依次注入 Redis 接受丢回复、宿主提交后丢回复及
 错回执，按原键确认一次初派、只观察续办与 B 可见性，另查来源代及材料字节预算拒绝。
 公开逻辑删除用同一 HTTP 入口和原 Redis 账本。用例核对新键版本 400、跨 owner 404、同参重放
 202 和异参 409。原操作查询返回 `Deleted` 及原留存截止，B 立即关闭新读取，存储占额在物理退役前保留。
-[宿主捕获接管回归](../sandbox-host-service/tests/durable_https/branch_control.rs)从原宿主 application
+[宿主捕获接管回归](../crates/host/service/tests/durable_https/branch_control.rs)从原宿主 application
 验证初派丢回复、原捕获观察、两个独立本地 socket 流、 SQLite 重开和原接管重放。
 中心和宿主的装配回归分别核对隔离门 A 描述符与运行 pin，覆盖未配置、同名替换资产、
 外部署、外租户及非回环中心监听。在受保护中心和宿主配置的 `checkpoint_save` 下各设

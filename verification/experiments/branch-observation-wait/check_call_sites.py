@@ -5,13 +5,13 @@ import sys
 
 root = Path(sys.argv[1])
 
-branch = "controller-service/src/application/coordinator/branching.rs"
-gateway = "sandbox-host-service/src/data_gateway.rs"
-wait = "sandbox-host-service/src/data_gateway/gate_wait.rs"
-decision = "sandbox-host-service/src/data_gateway/pre_dispatch.rs"
-admission = "sandbox-api/src/admission.rs"
-drain = "controller-service/src/application/data_drain.rs"
-revocation = "sandbox-data-transport/src/revocation.rs"
+branch = "crates/host/controller/service/src/application/coordinator/branching.rs"
+gateway = "crates/host/service/src/data_gateway.rs"
+wait = "crates/host/service/src/data_gateway/gate_wait.rs"
+decision = "crates/host/service/src/data_gateway/pre_dispatch.rs"
+admission = "crates/shared/api/src/admission.rs"
+drain = "crates/host/controller/service/src/application/data_drain.rs"
+revocation = "crates/shared/data-transport/src/revocation.rs"
 
 
 def source(path):

@@ -2,7 +2,7 @@
 // from mime/type.go and type_unix.go, with only package/import wiring changed.
 // DetectContentType, FormatMediaType and filepath helpers call the original
 // standard library. Catalog inputs are isolated temporary files, not host MIME.
-// BSD license: ../../sandbox-guest-runtime/src/multipart/GO-LICENSE.
+// BSD license: ../../crates/guest/runtime/src/multipart/GO-LICENSE.
 package main
 
 import (

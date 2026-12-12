@@ -27,6 +27,8 @@ sandproof-host ↔ 原 SQLite（本地状态、原操作、执行尝试、引用
 
 ## 2. 模块与状态所有权
 
+Rust 源码按运行位置分为[中心](../crates/center/)、[宿主](../crates/host/)、[来宾](../crates/guest/)与[公共组件](../crates/shared/)。宿主状态机和编排代码在 [host/controller](../crates/host/controller/)。
+
 | 实现 | 当前职责与本阶段增加内容 | 证明归属 |
 |---|---|---|
 | sandbox-api / sandbox-center-service | 解析、鉴权；新增带操作键的生命周期及授权结果查询 | V7；网关 V8 |

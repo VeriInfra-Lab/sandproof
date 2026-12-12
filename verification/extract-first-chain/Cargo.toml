@@ -8,5 +8,5 @@ publish = false
 [workspace]
 
 [dependencies]
-sandproof-protocol = { path = "../../sandbox-protocol" }
-sandproof-center-core = { path = "../../sandbox-center-core" }
+sandproof-protocol = { path = "../../crates/shared/protocol" }
+sandproof-center-core = { path = "../../crates/center/core" }

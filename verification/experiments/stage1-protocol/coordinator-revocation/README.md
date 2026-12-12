@@ -23,7 +23,7 @@
 | 当前版本只向本次回复映射的沙箱定向撤销 | `SandproofActualRecordRust.ValidatedUnloadMapping.target_iff_current` 与 `successful_state` |
 | 普通拒绝选择无动作，公开提交不确定分支选择广播 | `SandproofActualRecordRust.UnloadRetainedRoutes.refusal_none_iff` 与 `SandproofActualRecordRust.PublicUnloadBroadcast.broadcast_iff` |
 
-发送端由实际的 `ControllerApplication::record_lifecycle_intent` 持锁执行。`None` 分支直接返回 journal 结果。`Sandbox` 分支将本次值交给 `Inner::revoke_data`，从该沙箱的已登记发送者中逐个调用 `send_replace(true)`。`All` 分支遍历各沙箱的发送者执行同一调用。Charon 接线核对锁、方法、实参和发送者来源。[父调用](../../../../controller-service/src/application/coordinator/lifecycle_intent.rs) · [定向发送](../../../../controller-service/src/application/coordinator.rs) · [实际发送检查](sender_binding.py)
+发送端由实际的 `ControllerApplication::record_lifecycle_intent` 持锁执行。`None` 分支直接返回 journal 结果。`Sandbox` 分支将本次值交给 `Inner::revoke_data`，从该沙箱的已登记发送者中逐个调用 `send_replace(true)`。`All` 分支遍历各沙箱的发送者执行同一调用。Charon 接线核对锁、方法、实参和发送者来源。[父调用](../../../../crates/host/controller/service/src/application/coordinator/lifecycle_intent.rs) · [定向发送](../../../../crates/host/controller/service/src/application/coordinator.rs) · [实际发送检查](sender_binding.py)
 
 V7 提供认证上下文和网关订阅与运行代的对应。V5 提供同一 SQLite 事务及持久读回。标准编码、文件和数据库调用通过各自的逐符号合同提供。网关组从上述发送者继续到接收方，观察已有连接、同伴连接和其他独立撤销来源。B 负责两个观察者的 SQLite 验收，D 负责公共登记、正式输入冻结及最终组合。[事务定理](public-begin/ValidatedUnloadMapping.lean.in) · [全文重放](public-begin/UnloadRetainedRoutes.lean.in) · [依赖合同](../../../../docs/formal/dependencies.md) · [交付父票](https://github.com/VeriInfra-Lab/sandproof/issues/1122)
 

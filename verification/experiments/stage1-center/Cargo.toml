@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-sandproof-center-core = { path = "../../../sandbox-center-core" }
-sandproof-protocol = { path = "../../../sandbox-protocol" }
-sandbox-controller-core = { path = "../../../controller-core", features = ["serde"] }
-sandproof-controller-service = { path = "../../../controller-service", default-features = false }
+sandproof-center-core = { path = "../../../crates/center/core" }
+sandproof-protocol = { path = "../../../crates/shared/protocol" }
+sandbox-controller-core = { path = "../../../crates/host/controller/core", features = ["serde"] }
+sandproof-controller-service = { path = "../../../crates/host/controller/service", default-features = false }

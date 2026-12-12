@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tools.workspace_paths import source_path
 from tools.check_joinset_contract import ROOT, check, digest, SOURCE_FILES
 
 
@@ -19,7 +20,7 @@ class JoinSetAdmissionTests(unittest.TestCase):
         for name in self.env['inputs']:
             destination = self.root/name
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT/name, destination)
+            shutil.copyfile(source_path(ROOT, name), destination)
         for name in self.env['tokio']['reviewed_sources']:
             library = self.cargo/'registry/src/unit-test/tokio-1.49.0'/name
             library.parent.mkdir(parents=True, exist_ok=True)

@@ -1,7 +1,7 @@
 // Fixed envd encoding oracle; only the package/imports and driver are changed.
 // Selection functions below are copied verbatim from e2b-dev/runtime commit
 // f455fd58fa3f289e78ce1de690c35968d8d29322 packages/envd/internal/api/encoding.go.
-// Apache-2.0: ../../sandbox-guest-runtime/src/file_encoding/E2B-LICENSE.
+// Apache-2.0: ../../crates/guest/runtime/src/file_encoding/E2B-LICENSE.
 // The service, HTTP effects and filesystem are NOT exercised here.
 package main
 

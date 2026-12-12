@@ -1,5 +1,5 @@
 // Fixed runtime f455fd58fa3f289e78ce1de690c35968d8d29322 auth.go and keys/sha256.go.
-// Apache-2.0: ../../sandbox-guest-runtime/src/file_encoding/E2B-LICENSE.
+// Apache-2.0: ../../crates/guest/runtime/src/file_encoding/E2B-LICENSE.
 // Original generateSignature/validateSigning bodies below. Only dependency
 // names, zeroization helper and an injected Unix clock are adapted. The token
 // store/logger are test substitutes; no MMDS, file endpoint or full envd runs.

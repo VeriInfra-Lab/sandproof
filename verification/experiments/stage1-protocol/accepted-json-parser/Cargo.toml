@@ -10,7 +10,7 @@ publish = false
 path = "lib.rs"
 
 [dependencies]
-sandproof-protocol = { path = "../../../../sandbox-protocol" }
+sandproof-protocol = { path = "../../../../crates/shared/protocol" }
 serde = { version = "=1.0.228", features = ["alloc"] }
 serde_core = { version = "=1.0.228", features = ["alloc"] }
 serde_json = { version = "=1.0.142", features = ["raw_value"] }

@@ -694,11 +694,11 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 备料 reader 继续等待原宿主独立关闭。Redis、注册 mTLS、宿主来宾事实生产及公开 SDK 消费的
 实现对应尚未由局部模型覆盖。
 [CenterPublication](../SandboxModel/BranchCheckpoint/CenterPublication.lean) 是依赖已确认回执的局部模型。
-其阶段投影来自 [中心记录](../sandbox-center-service/src/checkpoint.rs) 的
+其阶段投影来自 [中心记录](../crates/center/service/src/checkpoint.rs) 的
 `Record::is_duplicate`、`Record::observe` 和 `Record::view`。
-检查完整候选与指纹的是 [evidence.rs](../sandbox-center-service/src/checkpoint/evidence.rs)；
+检查完整候选与指纹的是 [evidence.rs](../crates/center/service/src/checkpoint/evidence.rs)；
 读者、物理后继和精确退额的实际 Redis 变更在
-[material.rs](../sandbox-center-service/src/checkpoint/material.rs) 中。
+[material.rs](../crates/center/service/src/checkpoint/material.rs) 中。
 历史 Fork 的确定损坏将证据保留在原操作行，按同一 Redis CAS 先进入清退，再凭原批次全量清理
 与同一 B 读者释放回执提交既有 `checkpoint_unavailable`。宿主损坏分类、持久回执和
 这条清退终局联结尚未纳入 CenterPublication 的定理；原局部模型的阶段投影函数未改动。
@@ -706,7 +706,7 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 回收可由原键重建身份的成功 Save 行。回收与下一次准入使用同一 Redis CAS。
 原键命名规则、跨窗口移除后的迟到拒绝、有界工作发现及 Redis 恢复属于工程覆盖，
 现有局部模型尚未连接这些 Rust 转换、持久窗口前沿和宿主调度。
-原 Save 空间失败由 [save_cleanup.rs](../sandbox-center-service/src/checkpoint/save_cleanup.rs)
+原 Save 空间失败由 [save_cleanup.rs](../crates/center/service/src/checkpoint/save_cleanup.rs)
 保留持久的宿主清理阶段。只有同一意图、清单和宿主事实对应的来宾 staging 收尾及 C 继续
 回执才提交失败终局并释放中心额度。线上的宿主/来宾证据生产、稳定摘要、Redis 转换和
 旧 Save wire 兼容由定向工程验收覆盖，局部 Lean 尚无这些接线的实现对应。
@@ -720,7 +720,7 @@ mTLS 传输回归验证头部与请求体，生产来宾流、跨进程身份和
 旧 VMM 进程、原 staging 实体及精确源代的持久连接仍待宿主提供，原输入不足时保留原责任。
 
 模型将原键、候选及节点的精确比对抽象为布尔输入，将 Redis CAS 的已确认后继视图作为前提。
-中心和宿主的 [共享退役类型](../controller-service/src/checkpoint_retirement.rs) 沿用宿主原字段及摘要编码。
+中心和宿主的 [共享退役类型](../crates/host/controller/service/src/checkpoint_retirement.rs) 沿用宿主原字段及摘要编码。
 线 4 的后继候选将 `ForkRouted` 的逐路原登记摘要与同一 `Prepared` 选择精确匹配。
 `checkpoint_fork_routes` 再核对原载体和版本，SDK 及实际宿主路由登记需在组合候选验收。
 `finish_checkpoint_reader` 在 SQLite 原读者确切关闭后返回节点、操作键和材料完整身份，
@@ -1079,7 +1079,7 @@ capture-caller、pause-publication、pause-stop 原模块分别为 278.988、328
 故障矩阵与验收入口见测试清单；这些页面链接本节，不重复维护阶段状态表。
 
 #1187 的中心整机发布候选把原 Unload 冻结名单、宿主捕获回执和原 Resume 发布写进
-已有 Redis 包络。[整机发布事务](../sandbox-center-service/src/business/authority/branch_restore.rs)
+已有 Redis 包络。[整机发布事务](../crates/center/service/src/business/authority/branch_restore.rs)
 在同一 CAS 重查寿命、原捕获和活动分支，同时提交目标代、撤销成员的退额与新路由。
 普通观察走同一围栏。原 Unload/Resume 部分合同和历史冻结范围继续按登记版本使用。
 原批次名单表示、Redis/宿主分布式对应与新 VMM 的实际回执生产者仍需联验；
@@ -1138,8 +1138,8 @@ Python 组件回归使用来宾协议处理器和受控进程后端，实际来�
 
 宿主整机恢复在 Full 捕获和重载时重新核对受保护启动计划、内核身份和恢复后配置。
 门 C 的 MEMCG 模板按独立修订、固定根盘摘要与原 SDK 默认值登记。
-[宿主启动准入](../sandbox-node/src/linux/credentials.rs)和
-[快照重载](../sandbox-runtime/src/snapshot_restore.rs)的 Rust 定向回归覆盖旧启动计划、
+[宿主启动准入](../crates/host/node/src/linux/credentials.rs)和
+[快照重载](../crates/host/runtime/src/snapshot_restore.rs)的 Rust 定向回归覆盖旧启动计划、
 错误材料和目标代监听拒绝。旧冻结结果仍绑定原登记输入。本次 Rust 路径、实际
 Firecracker 配置读回和宿主回执到中心发布的组合尚无实现对应证明。
 
@@ -1641,7 +1641,7 @@ Host；AfterCapture 和 BeforeAdmission 场景分别通过，场景耗时 112.97
 
 #683 后继补充公开卸载的有限错误分类与同步调用关联，仅接入原诊断输出，不改变接受、重放或错误返回。此诊断接线尚无 Lean 对应证明；实机拒绝根因和实际通过范围按精确候选证据报告。
 
-#683 的后继修改涉及 [`CenterApplication::unload_lifecycle`](../sandbox-center-service/src/lifecycle.rs)：锁外宿主观察期间发生同键接受时，错误返回前重查原完整请求的已确认接受。该服务入口及新增重查目前没有 Lean 对应证明；先前 Continue 薄根、中心纯核心或旧服务的结论不能覆盖这一变化。组件与实际 VM 的验收状态按 #683 的精确提交分别记录，不把组件通过当作恢复/GC 全链路通过。
+#683 的后继修改涉及 [`CenterApplication::unload_lifecycle`](../crates/center/service/src/lifecycle.rs)：锁外宿主观察期间发生同键接受时，错误返回前重查原完整请求的已确认接受。该服务入口及新增重查目前没有 Lean 对应证明；先前 Continue 薄根、中心纯核心或旧服务的结论不能覆盖这一变化。组件与实际 VM 的验收状态按 #683 的精确提交分别记录，不把组件通过当作恢复/GC 全链路通过。
 
 统一开发候选 `4253662a79807db43ac4b5444975338bd7423151` 已组合失败继续、工作器 Ready/Release、终态排空、材料退休及原生元数据退休接线。最新定向组件已通过原 Destroy 登记、运行位置释放及实际维护入口回归；核心与服务严格 Clippy 通过。尚未完成全仓基础入口、实际 VM/材料删除与整套生命周期验收，不能把组件结果解释为系统已经部署或全部证明。
 
@@ -1782,7 +1782,7 @@ Renew 保存原前驱有效期限，不能用 Create 的期限替代；下一 SD
 
 [回执屏障](../tests/system/_internal_fault_relay.py)在 `b3e7bbea47d255794e8bd5acd673b4abb3fc943f` 仅迁移原两个 Python 测试文件，基于统一 `d78c9f59` 接入，没有合入 OS 旧父链。屏障只在真实 create-observation 路径的 200 响应中识别完整 `CreateObservation`；收件成功不冒充 Ready。检查原/当前完整请求、独立登记节点、启动和寿命边界，重复观察只允许观察时间变化，其余原请求与执行事实保持。分区记录保存完整 `AcceptedLifecycleIntent`，只有原 record 路径的 Destroy 设置销毁事件。ning 原 Python 单测 **19/19**，原 `secure_probe` 双向 mTLS 状态查询精确 **1/1**，共 **5.973 秒**；原证书链、ALPN、叶子 pin 拒绝和名额收尾断言保留。这里的新 Ready 检查仍是有限 Python 匹配测试；状态查询穿过真实双 TLS 连接，不表示真实 Ready 已穿过屏障，也不是 Rust/Lean 对应证明。该轮 DK02/DK04、原审计和故障脚本读取器尚待迁移；后继源码迁移及普通单测见下方，真实故障场景仍未执行，不能据此认领整个系统故障矩阵。
 
-[Redis＋HTTPS 应用消费者](../sandbox-center-service/tests/redis_https_application.rs)在 `b891414731937dd14de0d748ed7bd184953bab9d` 复用原当前应用包装、真实 SQLite、固定 Redis 及实际 TLS/独立中心上下文；收件、观察、续期/终态确认和关闭均调用原 Host，后台使用原 `run_driver`。ning 显式启用 `redis-tests`，实际 **5/5**、零忽略，完整该测试目标严格 Clippy 和格式通过，共 **22.461 秒**。唯一格式产物按前后摘要导回 `fec85a8a7a84f9e0fb7386b912ce94262f835545`，没有重复运行未变输入。覆盖租户/选项/寿命、当前观察回包丢失后中心重开仍保留原请求和启动/到期/最大寿命、查询的一次 Redis 快照及真实存储失败后的围栏。并发例保持原 normal4/control2：屏障阻塞 A 的原 Prepare，B 仍完成真实 Create/Ready 和 Destroy，再放行 A；两个原 sandbox 各 Prepare 一次，最终额度归零、原位置收到准确释放调用且工作排空。Host 效果和 PID/boot 仍是受控夹具，不能将原 sandbox 计数解释为物理 VM 唯一性或真实宿主释放证明。
+[Redis＋HTTPS 应用消费者](../crates/center/service/tests/redis_https_application.rs)在 `b891414731937dd14de0d748ed7bd184953bab9d` 复用原当前应用包装、真实 SQLite、固定 Redis 及实际 TLS/独立中心上下文；收件、观察、续期/终态确认和关闭均调用原 Host，后台使用原 `run_driver`。ning 显式启用 `redis-tests`，实际 **5/5**、零忽略，完整该测试目标严格 Clippy 和格式通过，共 **22.461 秒**。唯一格式产物按前后摘要导回 `fec85a8a7a84f9e0fb7386b912ce94262f835545`，没有重复运行未变输入。覆盖租户/选项/寿命、当前观察回包丢失后中心重开仍保留原请求和启动/到期/最大寿命、查询的一次 Redis 快照及真实存储失败后的围栏。并发例保持原 normal4/control2：屏障阻塞 A 的原 Prepare，B 仍完成真实 Create/Ready 和 Destroy，再放行 A；两个原 sandbox 各 Prepare 一次，最终额度归零、原位置收到准确释放调用且工作排空。Host 效果和 PID/boot 仍是受控夹具，不能将原 sandbox 计数解释为物理 VM 唯一性或真实宿主释放证明。
 
 该组首轮 `389528d129353e54b88e8359a0aa9a3fc90c29c9` 已实际编译并运行，但 **0/5**，另有测试长度 lint，原记录保留。旧测试 builder 未设置当前必需的 `lifecycle_observation_policy`，原入口在调用 Host 观察前即拒绝，因而出现 503 和未收到观察通知；真实生产装配已经设置该策略。后继仅补原有限 5000/100ms 时效策略、保持实际时间戳/寿命检查，并按原顺序提取相同 Prepare 断言 helper；没有延长等待或放宽安全断言。这两组未修改公共 `internal_application`/`lifecycle_application` 夹具、生产调度器或 B 的捕获/授权/driver 草稿，六份原 B 草稿未入测试归档或提交；不新增 KVM、Guest、SDK、Lean 或完整基础/系统验收结论，不刷新旧冻结记录。
 
@@ -1908,8 +1908,8 @@ Aeneas已越过早退循环和原切片`find`的生命周期约束，进入192�
 
 ### 原中心生命周期首片：实际实现与证明缺口
 
-新增 [原 CenterState 的受限 profile](../sandbox-center-core/src/lifecycle.rs)、
-[同一 Redis CAS 接线](../sandbox-center-store/src/authority/lifecycle.rs)和
+新增 [原 CenterState 的受限 profile](../crates/center/core/src/lifecycle.rs)、
+[同一 Redis CAS 接线](../crates/center/store/src/authority/lifecycle.rs)和
 [可复现组件](../verification/experiments/stage1-center/README.md)，对应 #633/#634/#635。
 本片保存完整相对提交参数与原分配器派生的规范请求、接受版本、owner/固定节点、预留及可枚举 outbox。
 已有键按全文重放；Ready 连接原寿命守卫；Unload 暂不释额，Destroy 保留原终止预留。
@@ -1938,12 +1938,12 @@ Aeneas已越过早退循环和原切片`find`的生命周期约束，进入192�
 原运行时完整依赖截至 #650 的 `5e8784429d3f823b79d5be5d2847ec45a9111259`。
 本批实际组合和测试适配的结果见 #641 及对应 PR，不以来源 PR 各自通过代替组合验收。
 
-#651 修改了原[分配准入](../controller-service/src/controller/admission.rs)、
-[内部收件准入](../controller-service/src/controller/internal_inbox/admission.rs)、
-[恢复打开](../controller-service/src/journal.rs)及启动派发的 epoch 检查，
-并增加[原 SQLite 的 v3 收件](../controller-service/src/controller/lifecycle_inbox.rs)。
-#650 的 [BootPlan](../sandbox-runtime/src/boot_plan.rs)实际用于
-[原启动配置调用](../sandbox-runtime/src/linux.rs)。
+#651 修改了原[分配准入](../crates/host/controller/service/src/controller/admission.rs)、
+[内部收件准入](../crates/host/controller/service/src/controller/internal_inbox/admission.rs)、
+[恢复打开](../crates/host/controller/service/src/journal.rs)及启动派发的 epoch 检查，
+并增加[原 SQLite 的 v3 收件](../crates/host/controller/service/src/controller/lifecycle_inbox.rs)。
+#650 的 [BootPlan](../crates/host/runtime/src/boot_plan.rs)实际用于
+[原启动配置调用](../crates/host/runtime/src/linux.rs)。
 这些新调用、事务/恢复连接、真实宿主 epoch 提供方，以及 BootPlan 重构前后的行为对应均未由旧定理证明。
 下文旧结果仍只适用各条原记录列明的精确提交、冻结输入和条件，不能背书本组合新增或修改的函数；
 本批没有新增 Lean 定理，也未迁移旧证明、刷新旧冻结摘要或执行完整证明验收。
@@ -1953,9 +1953,9 @@ Aeneas已越过早退循环和原切片`find`的生命周期约束，进入192�
 ### 公开接受与受保护 Recorded 收件的历史组件证据
 
 本批在 `279002a0c7be5e0ec650a501f653516334eb0fd0` 的依赖组合上增加
-[显式公开入口](../sandbox-api/src/lifecycle.rs)、
-[原业务包络接受](../sandbox-center-service/src/business/authority/lifecycle.rs)和
-[原 TLS 收件的当前源码位置](../sandbox-internal/src/server/lifecycle.rs)。
+[显式公开入口](../crates/shared/api/src/lifecycle.rs)、
+[原业务包络接受](../crates/center/service/src/business/authority/lifecycle.rs)和
+[原 TLS 收件的当前源码位置](../crates/shared/internal-rpc/src/server/lifecycle.rs)。
 公开认证给出 owner，原中心状态给出 deployment/node/session；客户不能在正文选择它们。
 相对参数按全文重放，首次接受才读取当前受保护模板、政策和时钟，并沿原 Redis CAS 保存。
 该历史候选使用单独的可见性投影；当前开发已改为唯一生命周期行，不保留该旧运行分支。202 仅表示持久接受。历史组件结果不自动适用于当前重构。
@@ -2154,7 +2154,7 @@ functional 文档检查。上述独立单组件收据及六份形式反例没有
 
 [草稿 PR #642](https://github.com/VeriInfra-Lab/sandproof/pull/642) 的生产 Rust 适用
 `584e155163f641582e93f5d94538329e257c74f8`。相对首个字段提交，循环/借用写法作保持首错和短路的小拆分，
-当时新增未启用的 codec；其[当前源码位置](../sandbox-internal/src/lifecycle.rs)已随唯一实现重构调整。
+当时新增未启用的 codec；其[当前源码位置](../crates/shared/internal-rpc/src/lifecycle.rs)已随唯一实现重构调整。
 当时尚无新 HTTP 路由、持久收件或驱动。该历史提交保留旧路径，不表示当前运行实现仍支持两套合同；以下局部结论只认领列明版本，源码审查和对照测试不是一般性行为对应证明。
 
 [独立 Model](../SandboxModel/Lifecycle/Protocol/Model.lean) 不导入被检查的生成 Funs。
@@ -2899,15 +2899,15 @@ SQLite 原子事务、Linux/pidfd/文件系统观察、Firecracker/jailer 及密
 
 ## 中心与系统组合：工程实现与待证明连接
 
-`1890690` 之后的重确认写放大候选修改 [Redis CAS 脚本](../sandbox-center-store/src/scripts.rs)：保留原类型、四字段、部署/格式、原修订、完整旧 payload 字节、长度与无 TTL 检查；已存在且新旧 payload 字节完全相同时，仅写入原 Rust 已检查的新修订，初始化及 payload 变化仍写完整四字段。每条接受路径仍恰好一次实际 HSET，原 `appendfsync always`、写后持久健康核对、期限、未知围栏及显式恢复不变。真实 Redis 的 AOF 增长、原记录和强制重启回归属于工程证据，不是 Lua、效果传播或耐久连接的证明。旧冻结候选及旧 Lua 前端试验的摘要、指令和适用结论不覆盖这份新脚本；实际 CAS 与表示/恢复连接仍由 V2 提供。未改纯核心、抽取物、Lean、假设或工具版本。
+`1890690` 之后的重确认写放大候选修改 [Redis CAS 脚本](../crates/center/store/src/scripts.rs)：保留原类型、四字段、部署/格式、原修订、完整旧 payload 字节、长度与无 TTL 检查；已存在且新旧 payload 字节完全相同时，仅写入原 Rust 已检查的新修订，初始化及 payload 变化仍写完整四字段。每条接受路径仍恰好一次实际 HSET，原 `appendfsync always`、写后持久健康核对、期限、未知围栏及显式恢复不变。真实 Redis 的 AOF 增长、原记录和强制重启回归属于工程证据，不是 Lua、效果传播或耐久连接的证明。旧冻结候选及旧 Lua 前端试验的摘要、指令和适用结论不覆盖这份新脚本；实际 CAS 与表示/恢复连接仍由 V2 提供。未改纯核心、抽取物、Lean、假设或工具版本。
 
-`a45f490` 之后的创建故障诊断候选修改原[中心等待](../sandbox-center-service/src/application.rs)和[Redis 查询适配](../sandbox-center-store/src/store.rs)，仅增加失败阶段、封闭错误类别及有限数值输出；每进程最多各 64 次写入尝试，输出失败不重试。原返回、期限、写围栏、未知语义和身份检查保持；这些诊断副作用及服务连接尚未证明，旧指定版本定理不覆盖新增代码。纯核心、抽取输入、Lean 和工具版本未修改。
+`a45f490` 之后的创建故障诊断候选修改原[中心等待](../crates/center/service/src/application.rs)和[Redis 查询适配](../crates/center/store/src/store.rs)，仅增加失败阶段、封闭错误类别及有限数值输出；每进程最多各 64 次写入尝试，输出失败不重试。原返回、期限、写围栏、未知语义和身份检查保持；这些诊断副作用及服务连接尚未证明，旧指定版本定理不覆盖新增代码。纯核心、抽取输入、Lean 和工具版本未修改。
 
-私有构建数据路由在原节点新鲜度检查拒绝时，补充与公开路由相同的固定 `CenterNodeFreshness` 诊断；不输出令牌、路径或请求内容，不改变原 Busy 返回、健康期限或授权条件。适用差异为 `29ee414` 之后的该诊断候选；[私有入口](../sandbox-center-service/src/private_gate.rs)及诊断副作用连接尚未证明，旧局部定理不覆盖它。中心纯核心、已抽取根和 Lean 均未修改。实际 Redis 回归检查重复拒绝不变更权威状态、其他租户仍拒绝、原健康观察恢复后保持同一实例路由；它不证明宿主健康持续可用，也不解释尚无具体诊断的实机 503。
+私有构建数据路由在原节点新鲜度检查拒绝时，补充与公开路由相同的固定 `CenterNodeFreshness` 诊断；不输出令牌、路径或请求内容，不改变原 Busy 返回、健康期限或授权条件。适用差异为 `29ee414` 之后的该诊断候选；[私有入口](../crates/center/service/src/private_gate.rs)及诊断副作用连接尚未证明，旧局部定理不覆盖它。中心纯核心、已抽取根和 Lean 均未修改。实际 Redis 回归检查重复拒绝不变更权威状态、其他租户仍拒绝、原健康观察恢复后保持同一实例路由；它不证明宿主健康持续可用，也不解释尚无具体诊断的实机 503。
 
-`19d31c0` 之后的原中心观察诊断候选在[状态观察](../sandbox-center/src/observation.rs)保留原传输与策略接受结果，并通过[有限输出](../sandbox-center/src/observation/diagnostics.rs)记录既有时间值和固定类别；每进程最多 64 次写入尝试，失败不重试。它不改变 `healthy_until`、节点权威提交、宿主调用次数或生命周期行为。该诊断副作用、原调度间隔及实际健康持续可用性仍未证明；纯核心、抽取根和 Lean 未修改，旧定理不能背书新增 Rust。对应测试仅核对原拒绝/旧期限过期分类、输出总量和故障输出端，不代替实机原因确认。
+`19d31c0` 之后的原中心观察诊断候选在[状态观察](../crates/center/server/src/observation.rs)保留原传输与策略接受结果，并通过[有限输出](../crates/center/server/src/observation/diagnostics.rs)记录既有时间值和固定类别；每进程最多 64 次写入尝试，失败不重试。它不改变 `healthy_until`、节点权威提交、宿主调用次数或生命周期行为。该诊断副作用、原调度间隔及实际健康持续可用性仍未证明；纯核心、抽取根和 Lean 未修改，旧定理不能背书新增 Rust。对应测试仅核对原拒绝/旧期限过期分类、输出总量和故障输出端，不代替实机原因确认。
 
-`d45f1e0` 之后的[中心后台调度](../sandbox-center/src/runtime.rs)将原健康/生命周期轮次的 I/O 耗时计入扫描间隔；单个原 Background 许可继续覆盖实际阻塞工作，慢轮次只立即进入下一轮，不积压错过的轮次。未放宽健康窗口、原请求期限、准入或节点接受条件。可推进时钟和工作屏障验证短/慢轮次及关闭时的实际任务所有权；调度公平性、长期可用性和真实 I/O 连接仍未证明，不能由旧纯核心定理推得。此修正未改纯核心、抽取根、Lean 或工具版本。
+`d45f1e0` 之后的[中心后台调度](../crates/center/server/src/runtime.rs)将原健康/生命周期轮次的 I/O 耗时计入扫描间隔；单个原 Background 许可继续覆盖实际阻塞工作，慢轮次只立即进入下一轮，不积压错过的轮次。未放宽健康窗口、原请求期限、准入或节点接受条件。可推进时钟和工作屏障验证短/慢轮次及关闭时的实际任务所有权；调度公平性、长期可用性和真实 I/O 连接仍未证明，不能由旧纯核心定理推得。此修正未改纯核心、抽取根、Lean 或工具版本。
 
 目标与模块顺序见[验证总览](formal-verification-design.md)，状态/故障及义务见其V0–V9详细计划，端口语义见[模块合同](module-contracts.md)。#292 复用原本地算法，新增纯中心决策、Redis 单块协调、宿主持久收件和两端网关；结果确认、逐实例保留位置及代次退休、原 SQLite 高级入口已有工程实现。唯一入口迁移代码已集成（#321），不因此认定#292的完整故障与晋升验收已通过。以下P1–P8按总览对应V0–V9，不是新代码已有证明；#101跟踪交付，实际证明批次须冻结同一组合提交。计划拆分未改变下文历史定理的适用版本。
 
@@ -2922,7 +2922,7 @@ SQLite 原子事务、Linux/pidfd/文件系统观察、Firecracker/jailer 及密
 | P7 系统组合 | 邻接前提、共同不变量、消息、独立恢复与实际组装精化 | 未交付组合定理 |
 | P8 容量/保密/完成性 | 中心预留覆盖节点潜在占用、安全保留/退休、双执行关系及条件推进 | 历史内部义务仍开放；新系统结论未证明 |
 
-[#334](https://github.com/VeriInfra-Lab/sandproof/issues/334) 的后续试验基线为 [#347](https://github.com/VeriInfra-Lab/sandproof/pull/347) 的 `74a863e564e6e4252b01933312699d93f2765152`。精确源码 Git blob：[model.rs](../sandbox-center-core/src/model.rs) 为 `8dd95d0be671d2fca695488c6e869d8128f69d4c`，[window.rs](../sandbox-center-core/src/window.rs) 为 `e403d417f5548afe33472a39ab46474f4978df97`，[decision.rs](../sandbox-center-core/src/decision.rs) 为 `68670cb926451457c7c8c6582de29275734c198e`，[validation.rs](../sandbox-center-core/src/validation.rs) 为 `ca4743d9e29286f50f6afe5640802ec6eca8c9f9`。五段校验仍共用原去重集合；借用查询改为原谓词的首个位置再取值，资源预留按原顺序累加且溢出仍返回 None，方法项回调改为调用同方法的闭包。条件、拒绝顺序和字段不变，工程回归不代替 Rust 语义等价定理。
+[#334](https://github.com/VeriInfra-Lab/sandproof/issues/334) 的后续试验基线为 [#347](https://github.com/VeriInfra-Lab/sandproof/pull/347) 的 `74a863e564e6e4252b01933312699d93f2765152`。精确源码 Git blob：[model.rs](../crates/center/core/src/model.rs) 为 `8dd95d0be671d2fca695488c6e869d8128f69d4c`，[window.rs](../crates/center/core/src/window.rs) 为 `e403d417f5548afe33472a39ab46474f4978df97`，[decision.rs](../crates/center/core/src/decision.rs) 为 `68670cb926451457c7c8c6582de29275734c198e`，[validation.rs](../crates/center/core/src/validation.rs) 为 `ca4743d9e29286f50f6afe5640802ec6eca8c9f9`。五段校验仍共用原去重集合；借用查询改为原谓词的首个位置再取值，资源预留按原顺序累加且溢出仍返回 None，方法项回调改为调用同方法的闭包。条件、拒绝顺序和字段不变，工程回归不代替 Rust 语义等价定理。
 
 固定 Charon 对真实 `CenterState::create` 调用及全部可达自有逻辑抽取成功，自有不透明函数为零；固定 Aeneas 已越过循环、`find`、`try_fold` 及高阶函数项障碍，目前在 `core::str::pattern` 的类型翻译处失败。实际 `lane` 可生成 Lean，但其标准库 NonZero 相关 trait 生成重复 `markerCopyInst` 字段，未通过 Lean 编译；完整单态化试验也未完成生成，未以手改产物获得通过。另在隔离 Rust 探针中，真实下标查找已完成抽取、未改生成文件的 Lean 编译及对独立 `List.findIdx?` 模型的对应、首个匹配和条件终止证明；首个位置再取值的通用模型引理也通过依赖审计。**探针不是产品的 `lane/create`，通用模型引理不等于真实标准库 position 已被证明；这些局部成果未接入正式证明验收。** 版本、生成清单、完整源码/产物指纹与命令归关联 PR/忽略的 artifacts。未升级工具、未扩大自有可信边界、未覆盖正式 LLBC/Lean；中心创建与标准库连接仍未闭合，不宣称完整证明验收通过。
 
@@ -2956,13 +2956,13 @@ SQLite 原子事务、Linux/pidfd/文件系统观察、Firecracker/jailer 及密
 
 按[蓝图](project-blueprint.md)与 [#123](https://github.com/VeriInfra-Lab/sandproof/issues/123)，整个模板构建与转换子系统采用工程测试，不做形式化证明：第三方构建器、Dockerfile 执行、OCI 获取/解包、镜像制备，以及自有构建编排、查询/别名/登记和发布胶水均排除。
 
-#311 在 `036e2b7` 之后调整[宿主缓存回执](../sandbox-server/src/linux/host_entry/cache.rs)：完整原校验产生的进程内记录与有限条目绑定，重复请求核对原描述、可信路径和实际文件身份；记录不序列化，恢复仍完整重算。`ff18f12` 之后增加同一宿主驱动到原节点摘要缓存的进程内记录交接，并在下载临时文件中保留全零数据的空洞；完整流摘要、逻辑长度、预算和原节点校验仍执行。上述应用/I/O 适配层只有工程回归，没有新增抽取或证明。既有定理适用提交、纯核心和正式 LLBC/Lean 未改变，不能用于背书这段新连接。后续核心组合仍须连接原已校验描述的准确使用、回执拒绝不授予执行资格、不抹除原实例责任及独立精确清理；模板排除边界不免除这些义务。
+#311 在 `036e2b7` 之后调整[宿主缓存回执](../crates/host/server/src/linux/host_entry/cache.rs)：完整原校验产生的进程内记录与有限条目绑定，重复请求核对原描述、可信路径和实际文件身份；记录不序列化，恢复仍完整重算。`ff18f12` 之后增加同一宿主驱动到原节点摘要缓存的进程内记录交接，并在下载临时文件中保留全零数据的空洞；完整流摘要、逻辑长度、预算和原节点校验仍执行。上述应用/I/O 适配层只有工程回归，没有新增抽取或证明。既有定理适用提交、纯核心和正式 LLBC/Lean 未改变，不能用于背书这段新连接。后续核心组合仍须连接原已校验描述的准确使用、回执拒绝不授予执行资格、不抹除原实例责任及独立精确清理；模板排除边界不免除这些义务。
 
 #311 在 `9a99ffb` 之后调整中心发布元数据的历史本地 owner 比较：已结算且完成原窗口确认退休的记录不再阻止同一全局租户获得新单调本地编号；活跃映射稳定、跨租户历史编号隔离及实例身份唯一性仍检查。该业务包络适配尚未抽取或证明，既有纯核心、LLBC/Lean 及定理适用版本不变；工程回归须分别核对退休前拒绝、退休后接受和跨租户复用拒绝，不能把已有核心定理当作新组合的证明。
 
 但核心**使用**模板绑定、资源形状记账、恢复匹配与实例精确清理仍在后续验证范围，不能借模板排除条款一起排除。部署前提是产物校验后不可变、交接前关闭写者、路径可信且无不合作写者；ctime 与摘要缓存本身不是这一前提的证明。不宣传用户镜像、供应链或整个沙箱平台都已形式化验证。
 
-#311 在 [TemplateBinding](../controller-service/src/templates.rs)增加可选 [guest 身份](../controller-service/src/templates/guest.rs)，扩展原 canonical digest、不可变登记和恢复比较的数据域。既有缺省描述保留原字节；新字段与原路径/owner 投影、SQLite 提交及中心 Redis 权威块的精确对应通过工程回归核对，尚未抽取或证明。后续连接义务包括独立 manifest/config pin、配置与 worker 版本/摘要一致性，以及被声明的产物确已安装在对应 rootfs 中；摘要相同不自行证明安装或源码到机器码对应。未改变纯核心、抽取规则、LLBC/Lean 或已有定理适用提交；历史结论不覆盖扩展后的模板输入及其服务连接。
+#311 在 [TemplateBinding](../crates/host/controller/service/src/templates.rs)增加可选 [guest 身份](../crates/host/controller/service/src/templates/guest.rs)，扩展原 canonical digest、不可变登记和恢复比较的数据域。既有缺省描述保留原字节；新字段与原路径/owner 投影、SQLite 提交及中心 Redis 权威块的精确对应通过工程回归核对，尚未抽取或证明。后续连接义务包括独立 manifest/config pin、配置与 worker 版本/摘要一致性，以及被声明的产物确已安装在对应 rootfs 中；摘要相同不自行证明安装或源码到机器码对应。未改变纯核心、抽取规则、LLBC/Lean 或已有定理适用提交；历史结论不覆盖扩展后的模板输入及其服务连接。
 
 ## 保留数学模型的完成性与剩余实现连接
 
@@ -2996,228 +2996,228 @@ SQLite 原子事务、Linux/pidfd/文件系统观察、Firecracker/jailer 及密
 
 ### SDK 压缩上传与大标准输入（#311，未证明）
 
-共享 gzip 算法移至[中性编码库](../sandbox-stream-codec/src/lib.rs)，原来宾路径只重导出同一实现，原 Go 对照及全部来宾 codec 回归保留。新增[网关解压连接](../sandbox-data-transport/src/gzip_upload.rs)仍须证明压缩/展开双计数、真实校验 EOF 与成功互斥、块副本背压、取消后真实工作退出及原请求/传输额度保持；不把自有解压调度整体列为外部正确假设。大输入的[原写锁分块](../sandbox-guest-service/src/command.rs)仍须证明同请求全部切片的身份/顺序、无交叉、有限驻留、取消可能交付前缀而不重放，以及原正文准入/期限的连接。配置版本 3 的命名和不可变产物绑定须单独测试。工程验收结果按[验收清单](testing-plan.md)绑定关联 PR 的精确提交，不表示这些义务已证明；已证明 Rust 纯核心、Lean、LLBC、工具版本与证明指纹未改，依赖锁只新增本地编码库，没有第三方版本变更，旧定理与旧实机结果不背书新组合。
+共享 gzip 算法移至[中性编码库](../crates/shared/stream-codec/src/lib.rs)，原来宾路径只重导出同一实现，原 Go 对照及全部来宾 codec 回归保留。新增[网关解压连接](../crates/shared/data-transport/src/gzip_upload.rs)仍须证明压缩/展开双计数、真实校验 EOF 与成功互斥、块副本背压、取消后真实工作退出及原请求/传输额度保持；不把自有解压调度整体列为外部正确假设。大输入的[原写锁分块](../crates/guest/service/src/command.rs)仍须证明同请求全部切片的身份/顺序、无交叉、有限驻留、取消可能交付前缀而不重放，以及原正文准入/期限的连接。配置版本 3 的命名和不可变产物绑定须单独测试。工程验收结果按[验收清单](testing-plan.md)绑定关联 PR 的精确提交，不表示这些义务已证明；已证明 Rust 纯核心、Lean、LLBC、工具版本与证明指纹未改，依赖锁只新增本地编码库，没有第三方版本变更，旧定理与旧实机结果不背书新组合。
 
 ### Rust 来宾服务的新增局部核心（#311，抽取试验通过，未证明）
 
 工程验收与本节证明范围独立：正式 Rust daemon、不可变模板安装和同提交 SDK/KVM 证据不使来宾代码获得历史控制器定理。使用 Rust 模板时，自有鉴权/初始化、参数与错误解释、PID/会话登记、输出结束、文件编排、预算及故障恢复仍是 #101 的待证业务义务；只对已登记的内核、运行库和薄适配采用其最小外部合同。现有 Go 模板的端点前提不能整体移用于 Rust 自有实现。工程版本和证据在 #311 记录，本节各条未证明结论继续保持。
 
-[Start 紧凑环境验证](../sandbox-guest-runtime/src/protocol/start_budget.rs)及原 schema 的环境表示类型参数尚未抽取或证明。预检只计数和保存必要上下文；原拥有数据的映射仍严格解码，需要返回不可执行标记时另由原始正文的有序 JSON 校验建立精确无重复条件。待证义务包括完整字符串/字段验证、计数在无重复条件下到合并后数量的下界、校验成功才允许返回拒绝标记、携原错误观察避免重复诊断、规范化副本释放后候选上下文及原始正文仍有效，以及完整协议错误先行到原账户/时限/cwd/变量名拒绝顺序的连接。分块键/转义字节存储、内部索引与 UTF-8 边界、借用归并、几何前缀不漏报、最早重复 token 起点及原 tokenizer 恢复全文到流式首错的对应均未证明。键集合、正文副本和分配器驻留仍独立计费，有限回归不证明全输入或整服务上界。已证明 Rust 纯核心、LLBC/Lean 未改，旧定理不覆盖该解码与服务接线。
+[Start 紧凑环境验证](../crates/guest/runtime/src/protocol/start_budget.rs)及原 schema 的环境表示类型参数尚未抽取或证明。预检只计数和保存必要上下文；原拥有数据的映射仍严格解码，需要返回不可执行标记时另由原始正文的有序 JSON 校验建立精确无重复条件。待证义务包括完整字符串/字段验证、计数在无重复条件下到合并后数量的下界、校验成功才允许返回拒绝标记、携原错误观察避免重复诊断、规范化副本释放后候选上下文及原始正文仍有效，以及完整协议错误先行到原账户/时限/cwd/变量名拒绝顺序的连接。分块键/转义字节存储、内部索引与 UTF-8 边界、借用归并、几何前缀不漏报、最早重复 token 起点及原 tokenizer 恢复全文到流式首错的对应均未证明。键集合、正文副本和分配器驻留仍独立计费，有限回归不证明全输入或整服务上界。已证明 Rust 纯核心、LLBC/Lean 未改，旧定理不覆盖该解码与服务接线。
 
-[共用 JSON 键表示](../sandbox-guest-runtime/src/file_protocol/request_json/key_arena.rs)在命令有序 JSON 校验中使用借用、短键内联、分块字符串偏移及超单块键独立拥有的存储；完整 UTF-8 的复制/长度不变式、跨表示的精确相等和全序、surrogate 解码对应，以及原诊断字段/位置/全文保持均待证明。布局检查和有限内存采样不构成分配器或整服务内存上界证明。
+[共用 JSON 键表示](../crates/guest/runtime/src/file_protocol/request_json/key_arena.rs)在命令有序 JSON 校验中使用借用、短键内联、分块字符串偏移及超单块键独立拥有的存储；完整 UTF-8 的复制/长度不变式、跨表示的精确相等和全序、surrogate 解码对应，以及原诊断字段/位置/全文保持均待证明。布局检查和有限内存采样不构成分配器或整服务内存上界证明。
 
-[环境合成的借用预检](../sandbox-guest-service/src/execution.rs)尚未抽取或证明。待证义务包括覆盖后唯一项与原 BTreeMap 合并结果对应、只对生效项计费、检查溢出、错误优先级及检查通过后才复制的对应；最终字节预算不等于结构分配或整服务内存预算。原已证明 Rust、LLBC/Lean 未改，旧定理不覆盖该优化，独立内存回归也不是分配上界证明。
+[环境合成的借用预检](../crates/guest/service/src/execution.rs)尚未抽取或证明。待证义务包括覆盖后唯一项与原 BTreeMap 合并结果对应、只对生效项计费、检查溢出、错误优先级及检查通过后才复制的对应；最终字节预算不等于结构分配或整服务内存预算。原已证明 Rust、LLBC/Lean 未改，旧定理不覆盖该优化，独立内存回归也不是分配上界证明。
 
-[Start 参数计数](../sandbox-guest-runtime/src/protocol/argument_count.rs)与正式解码接线尚未抽取或证明。完整 schema 下的计数与原参数数组长度对应、合法消息保持、超额标记不可执行、JSON/尾帧错误优先及原账户/执行期限检查顺序均属新增义务。独立进程的硬内存限制回归不构成通用分配上界；其他字段、运行库及整服务内存仍须另验。原已证明 Rust、LLBC/Lean 未改，旧定理不覆盖该优化。
+[Start 参数计数](../crates/guest/runtime/src/protocol/argument_count.rs)与正式解码接线尚未抽取或证明。完整 schema 下的计数与原参数数组长度对应、合法消息保持、超额标记不可执行、JSON/尾帧错误优先及原账户/执行期限检查顺序均属新增义务。独立进程的硬内存限制回归不构成通用分配上界；其他字段、运行库及整服务内存仍须另验。原已证明 Rust、LLBC/Lean 未改，旧定理不覆盖该优化。
 
-[服务任务观察](../sandbox-guest-service/src/task_accounting.rs)及显式 spawn 接线尚未抽取或证明。新增义务包括提交先计数、future/闭包及捕获对象析构后扣除、取消/排队/运行时退出中的守卫对应、同锁合计峰值，以及异常观察不可伪装精确计数。任务存活与最后响应字节、未知进程、调度器/库保留及实际内存之间仍需独立对应；本实现不是整体任务上界、内存界或清理证明。原已证明 Rust、LLBC/Lean 未改，旧定理不覆盖观察器及其生产接线。
+[服务任务观察](../crates/guest/service/src/task_accounting.rs)及显式 spawn 接线尚未抽取或证明。新增义务包括提交先计数、future/闭包及捕获对象析构后扣除、取消/排队/运行时退出中的守卫对应、同锁合计峰值，以及异常观察不可伪装精确计数。任务存活与最后响应字节、未知进程、调度器/库保留及实际内存之间仍需独立对应；本实现不是整体任务上界、内存界或清理证明。原已证明 Rust、LLBC/Lean 未改，旧定理不覆盖观察器及其生产接线。
 
-[请求池饱和响应](../sandbox-guest-service/src/admission_response.rs)及三个 HTTP 调用点增加固定 429、HEAD 抑制正文和原连接预算交付，已有共享样例及固定 SDK 定向测试，尚未抽取或证明。待证义务是饱和观察到无鉴权/正文/业务效果、静态回复到有界传输和原连接期限的对应；原已证明控制核心 Rust、LLBC/Lean 未改，旧定理不覆盖此改动。
+[请求池饱和响应](../crates/guest/service/src/admission_response.rs)及三个 HTTP 调用点增加固定 429、HEAD 抑制正文和原连接预算交付，已有共享样例及固定 SDK 定向测试，尚未抽取或证明。待证义务是饱和观察到无鉴权/正文/业务效果、静态回复到有界传输和原连接期限的对应；原已证明控制核心 Rust、LLBC/Lean 未改，旧定理不覆盖此改动。
 
-[持久 PID 单写容量拒绝](../sandbox-guest-service/src/command/registration.rs)新增独立的许可拒绝事实，并连接到同次 Start 的受控 EOS 响应，尚未抽取或证明。新增义务包括拒绝确实先于 PID 状态访问与用户放行、准备 worker 的独立取消/收尾、排队或运行中的写入不因等待者退出而提前归还名额，以及存储未知/Busy/期限错误不可伪装成容量拒绝；原响应期限和最后字节所有权仍须对应。屏障回归和 SDK 错误解析不是形式化证明，也不能据此认定历史 502 的具体根因。原已证明 Rust 核心、LLBC/Lean 和工具链未变，旧结论不覆盖新增错误分支及响应接线。
+[持久 PID 单写容量拒绝](../crates/guest/service/src/command/registration.rs)新增独立的许可拒绝事实，并连接到同次 Start 的受控 EOS 响应，尚未抽取或证明。新增义务包括拒绝确实先于 PID 状态访问与用户放行、准备 worker 的独立取消/收尾、排队或运行中的写入不因等待者退出而提前归还名额，以及存储未知/Busy/期限错误不可伪装成容量拒绝；原响应期限和最后字节所有权仍须对应。屏障回归和 SDK 错误解析不是形式化证明，也不能据此认定历史 502 的具体根因。原已证明 Rust 核心、LLBC/Lean 和工具链未变，旧结论不覆盖新增错误分支及响应接线。
 
-[sandproof-guest-core](../sandbox-guest-core/src/lib.rs) 新增命令订阅的身份/驻留/完成判定，以及单文件接收、短写、结束和失败计费。该版本的 Rust 定向测试、固定 SDK 协议样例及固定 Charon/Aeneas 抽取试验通过；未启动服务，未执行生成物的 Lean 编译或对应证明，历史控制核心定理不覆盖它。
+[sandproof-guest-core](../crates/guest/core/src/lib.rs) 新增命令订阅的身份/驻留/完成判定，以及单文件接收、短写、结束和失败计费。该版本的 Rust 定向测试、固定 SDK 协议样例及固定 Charon/Aeneas 抽取试验通过；未启动服务，未执行生成物的 Lean 编译或对应证明，历史控制核心定理不覆盖它。
 
 可用 `bash scripts/try-guest-extraction.sh` 重现：直接抽取两个类型的 14 个选定方法，包括初始化、输出/写入、结束与失败，产物及前后源码指纹放隔离 artifacts，不修改正式控制器生成物。[清单检查](../tools/check_guest_extraction.py)逐项核对实际方法名、局部性和透明函数体，拒绝空抽取、缺项及不透明自有依赖。当前还有一个标准库 `Option::is_some_and` 不透明依赖；它的外部定义模板未导入正式库，不能当成已成立的公理。试验通过只表示选定 Rust 主体能生成 Lean 表达。
 
 后续仍需证明驻留计数与实际缓冲/释放的连接、原进程/订阅身份、退出与 EOF/排空的先后、部分写入与失败结果，并落实标准库依赖的定义/连接；端口观察来源、公开 PID 歧义、真实分配、认证和协议/系统调用适配均不能整体假定正确。自有代码的实际证明纳入 #101，固定 envd 外部合同在现役模板被正式替换前仍保留。
 
-新 [Linux 进程适配](../sandbox-guest-runtime/src/process.rs)已把原 `CommandStream` 接到真实 wait、管道与消费确认，并实现单次私有 worker 放行及 pidfd 控制。该适配及 [worker](../sandbox-guest-runtime/src/worker.rs)只有组件测试，未抽取或证明；纯核心源码未变，原抽取试验不能背书异步与系统调用。待证连接包括：容量/公开身份先于放行、取消后的原进程责任、私有协议未知结果、真实 PID/创建证据与稳定句柄、stdin 部分效果、管道消费与实际分配/释放。内核、Tokio 与 exec 外部前提须逐项登记；自有状态和协议逻辑不能整体列为可信假设。
+新 [Linux 进程适配](../crates/guest/runtime/src/process.rs)已把原 `CommandStream` 接到真实 wait、管道与消费确认，并实现单次私有 worker 放行及 pidfd 控制。该适配及 [worker](../crates/guest/runtime/src/worker.rs)只有组件测试，未抽取或证明；纯核心源码未变，原抽取试验不能背书异步与系统调用。待证连接包括：容量/公开身份先于放行、取消后的原进程责任、私有协议未知结果、真实 PID/创建证据与稳定句柄、stdin 部分效果、管道消费与实际分配/释放。内核、Tokio 与 exec 外部前提须逐项登记；自有状态和协议逻辑不能整体列为可信假设。
 
-[gate 路径退休](../sandbox-guest-runtime/src/process.rs)新增已认证 READY 连接与 Unix socket 路径分离、首次放行前唯一删除尝试、执行 owner 在同步删除后重查原执行期限、原句柄在 unlink 后继续使用、成功删除后解除旧目录清理责任、删除失败仍由原 TempDir 承担最终清理的对应义务。同步文件系统调用的完成性、并发路径变更、崩溃时刻与清理回执尚未抽取或证明；删除不产生进程/请求容量 credit，Unknown 不变。有限 SIGSTOP/取消、真实 ENOTEMPTY 与进程强杀测试不代表故障文件系统、全部启动恢复或 E07。历史已证明纯核心与 Lean 未改。
+[gate 路径退休](../crates/guest/runtime/src/process.rs)新增已认证 READY 连接与 Unix socket 路径分离、首次放行前唯一删除尝试、执行 owner 在同步删除后重查原执行期限、原句柄在 unlink 后继续使用、成功删除后解除旧目录清理责任、删除失败仍由原 TempDir 承担最终清理的对应义务。同步文件系统调用的完成性、并发路径变更、崩溃时刻与清理回执尚未抽取或证明；删除不产生进程/请求容量 credit，Unknown 不变。有限 SIGSTOP/取消、真实 ENOTEMPTY 与进程强杀测试不代表故障文件系统、全部启动恢复或 E07。历史已证明纯核心与 Lean 未改。
 
-新增的[命令 JSON/Connect 编解码](../sandbox-guest-runtime/src/protocol.rs)已有固定 SDK 样例、畸形输入、有限的原 Go 响应编解码对照及真实进程组合测试，未抽取或证明。请求存在性/选择器、帧边界、字节保真、预算到实际分配、End 到真实观察及传输完成的连接均为 #101 后续义务；新增 List 借用元数据到有界 JSON、默认标量省略和 optional/oneof 存在性保持也未证明；Serde/base64/HTTP 库的使用不使自有适配逻辑自动成为可信前提。原纯核心和已证明控制器源码未变，旧证明不覆盖该新增模块。
+新增的[命令 JSON/Connect 编解码](../crates/guest/runtime/src/protocol.rs)已有固定 SDK 样例、畸形输入、有限的原 Go 响应编解码对照及真实进程组合测试，未抽取或证明。请求存在性/选择器、帧边界、字节保真、预算到实际分配、End 到真实观察及传输完成的连接均为 #101 后续义务；新增 List 借用元数据到有界 JSON、默认标量省略和 optional/oneof 存在性保持也未证明；Serde/base64/HTTP 库的使用不使自有适配逻辑自动成为可信前提。原纯核心和已证明控制器源码未变，旧证明不覆盖该新增模块。
 
-新增的[初始化、鉴权与 MMDS 组件](../sandbox-guest-service/src/lib.rs)只有会话及真实 HTTP/TCP 组件测试，未抽取或证明。#101 待证义务包括：元数据来源与实例绑定、令牌/defaults 原子发布、许可持有与实际派发的顺序、取消/超时的未知边界、重复初始化收敛、正文准入与实际资源释放。SHA-512、常量时间库、HTTP/异步库及内核是逐项外部前提，不覆盖自有头部判定、元数据解析、锁/预算与连接收尾。当前已通过共用来宾 HTTP 装配连接命令/文件接口，跨接口认证状态与实际派发的对应义务见下述装配段落；正式 daemon/config、不可变模板装配及选定 KVM 验收已有实现和测试证据，完整验收状态以测试清单和 #311 为准；这些工程进展不构成证明。原已证明 Rust 与纯核心源码未变，已有定理或抽取记录不能背书此模块。
+新增的[初始化、鉴权与 MMDS 组件](../crates/guest/service/src/lib.rs)只有会话及真实 HTTP/TCP 组件测试，未抽取或证明。#101 待证义务包括：元数据来源与实例绑定、令牌/defaults 原子发布、许可持有与实际派发的顺序、取消/超时的未知边界、重复初始化收敛、正文准入与实际资源释放。SHA-512、常量时间库、HTTP/异步库及内核是逐项外部前提，不覆盖自有头部判定、元数据解析、锁/预算与连接收尾。当前已通过共用来宾 HTTP 装配连接命令/文件接口，跨接口认证状态与实际派发的对应义务见下述装配段落；正式 daemon/config、不可变模板装配及选定 KVM 验收已有实现和测试证据，完整验收状态以测试清单和 #311 为准；这些工程进展不构成证明。原已证明 Rust 与纯核心源码未变，已有定理或抽取记录不能背书此模块。
 
-来宾[账户解析](../sandbox-guest-runtime/src/accounts.rs)、[授权上下文组合](../sandbox-guest-service/src/execution.rs)和 worker 的数值身份切换是新增自有逻辑，尚未抽取或证明。待证义务包括账户记录到数值身份、环境与身份的分离、原许可到真实派发、保存 ID/附加组设置次序、部分切换失败不得 exec、取消后实际阻塞工作与额度的对应。当前只增加组件验收入口，不把 Linux setresuid/setresgid、文件解析或线程池整段当作自有代码已正确的假设；外部内核合同和单线程 worker 前提须单列。纯核心和历史控制器 Rust 未改，旧定理仍不覆盖新代码。
+来宾[账户解析](../crates/guest/runtime/src/accounts.rs)、[授权上下文组合](../crates/guest/service/src/execution.rs)和 worker 的数值身份切换是新增自有逻辑，尚未抽取或证明。待证义务包括账户记录到数值身份、环境与身份的分离、原许可到真实派发、保存 ID/附加组设置次序、部分切换失败不得 exec、取消后实际阻塞工作与额度的对应。当前只增加组件验收入口，不把 Linux setresuid/setresgid、文件解析或线程池整段当作自有代码已正确的假设；外部内核合同和单线程 worker 前提须单列。纯核心和历史控制器 Rust 未改，旧定理仍不覆盖新代码。
 
-[启动包装](../sandbox-guest-runtime/src/launch_wrapper.rs)、原 worker 及[命令上下文](../sandbox-guest-service/src/execution.rs)新增可信 PATH 与请求环境分离、有效身份查找/相对命中规则、继承 nice 转换、有界脚本/argv 构造和缺失 process 原元数据保留的自有连接义务。READY 前准备、持久 claim 后唯一放行、同一 PID 贯穿 exec、取消查找后的真实 wait 及两次编码预算到实际驻留尚未抽取或证明。288 组 Go 构造对照不执行原 handler；Linux 真实 shell/工具、HTTP 与固定 SDK 证据分别记录，不证明完整 E03、系统调用竞态或整机资源上界。纯核心、历史已证明 Rust、LLBC/Lean 未改，旧结论不覆盖该候选。
+[启动包装](../crates/guest/runtime/src/launch_wrapper.rs)、原 worker 及[命令上下文](../crates/guest/service/src/execution.rs)新增可信 PATH 与请求环境分离、有效身份查找/相对命中规则、继承 nice 转换、有界脚本/argv 构造和缺失 process 原元数据保留的自有连接义务。READY 前准备、持久 claim 后唯一放行、同一 PID 贯穿 exec、取消查找后的真实 wait 及两次编码预算到实际驻留尚未抽取或证明。288 组 Go 构造对照不执行原 handler；Linux 真实 shell/工具、HTTP 与固定 SDK 证据分别记录，不证明完整 E03、系统调用竞态或整机资源上界。纯核心、历史已证明 Rust、LLBC/Lean 未改，旧结论不覆盖该候选。
 
-[工作目录检查](../sandbox-guest-runtime/src/process/preparation.rs)与[Start 拒绝发送](../sandbox-guest-service/src/command_requests/http/start.rs)的当前义务为父侧原阻塞准备的 ENOENT 到互斥观察、准备所有者到不可替换失败事实、原路径与原错误/期限到协商 EOS 的连接。此观察只在真实 Stat 失败后发布，取消/未知收尾不得复用旧事实；旧 worker 私有握手已不承担当前预检，成功 Stat 与后续 chdir 的竞态仍属明确边界。该检查、跨任务事实和响应所有权未抽取/证明，有限 Go 错误渲染不执行原 Stat/handler。纯核心和已证明 Rust/Lean 未改。
+[工作目录检查](../crates/guest/runtime/src/process/preparation.rs)与[Start 拒绝发送](../crates/guest/service/src/command_requests/http/start.rs)的当前义务为父侧原阻塞准备的 ENOENT 到互斥观察、准备所有者到不可替换失败事实、原路径与原错误/期限到协商 EOS 的连接。此观察只在真实 Stat 失败后发布，取消/未知收尾不得复用旧事实；旧 worker 私有握手已不承担当前预检，成功 Stat 与后续 chdir 的竞态仍属明确边界。该检查、跨任务事实和响应所有权未抽取/证明，有限 Go 错误渲染不执行原 Stat/handler。纯核心和已证明 Rust/Lean 未改。
 
-[原生启动分类](../sandbox-guest-runtime/src/worker.rs)和[回复连接](../sandbox-guest-service/src/command_requests/http/start/native.rs)新增完整原放行到原生阶段、正 errno 与内部协议故障区分、新握手拒绝旧 worker、原请求字段与失败事实不可替换及固定错误映射的自有义务。阶段标记、参数移动、已烧号后的真实收尾与 HTTP 最后字节责任均未抽取或证明。固定 Go 符号 errno 渲染及真实 Linux 有限故障分别报告，不证明所有 syscall 失败、完整启动序列或资源耗尽。新增显式管道分配还需证明：stdout→stderr→可选 stdin 的原失败阶段、父/子端及异步注册的所有权转移、未 spawn 分支的部分材料释放、准备观察与同次粗错误一致、原字段到 internal EOS 的连接及最后副本计费。实际 pipe2 失败与受控 Go 渲染分别验证，未证明完整启动故障优先级、Tokio/内核或整机预算。纯核心、历史已证明 Rust/Lean 未改，旧结论不覆盖新版准备与回复适配。
+[原生启动分类](../crates/guest/runtime/src/worker.rs)和[回复连接](../crates/guest/service/src/command_requests/http/start/native.rs)新增完整原放行到原生阶段、正 errno 与内部协议故障区分、新握手拒绝旧 worker、原请求字段与失败事实不可替换及固定错误映射的自有义务。阶段标记、参数移动、已烧号后的真实收尾与 HTTP 最后字节责任均未抽取或证明。固定 Go 符号 errno 渲染及真实 Linux 有限故障分别报告，不证明所有 syscall 失败、完整启动序列或资源耗尽。新增显式管道分配还需证明：stdout→stderr→可选 stdin 的原失败阶段、父/子端及异步注册的所有权转移、未 spawn 分支的部分材料释放、准备观察与同次粗错误一致、原字段到 internal EOS 的连接及最后副本计费。实际 pipe2 失败与受控 Go 渲染分别验证，未证明完整启动故障优先级、Tokio/内核或整机预算。纯核心、历史已证明 Rust/Lean 未改，旧结论不覆盖新版准备与回复适配。
 
-[PTY 准备错误](../sandbox-guest-runtime/src/pty.rs)新增原固定路径 open/解锁/窗口 ioctl 到互斥阶段和正 errno 的对应义务，包括避免 openpt 的 ENOSPC 归一化、失败时 master/slave 精确回收、原 owner 状态/粗错误核对，以及原 PTY 请求字段到有界 EOS 的连接。peer ioctl、复制/异步注册和 worker spawn 不借该事实分类；这些适配改动尚未抽取或证明，工程故障点与 Go 受控格式对照不能背书完整启动优先级或内核终端语义。纯核心、历史已证明 Rust/Lean 未改，旧结论不覆盖该新版运行适配。
+[PTY 准备错误](../crates/guest/runtime/src/pty.rs)新增原固定路径 open/解锁/窗口 ioctl 到互斥阶段和正 errno 的对应义务，包括避免 openpt 的 ENOSPC 归一化、失败时 master/slave 精确回收、原 owner 状态/粗错误核对，以及原 PTY 请求字段到有界 EOS 的连接。peer ioctl、复制/异步注册和 worker spawn 不借该事实分类；这些适配改动尚未抽取或证明，工程故障点与 Go 受控格式对照不能背书完整启动优先级或内核终端语义。纯核心、历史已证明 Rust/Lean 未改，旧结论不覆盖该新版运行适配。
 
-[Start NUL 校验连接](../sandbox-guest-runtime/src/worker.rs)新增原请求 NUL 保留到可信 worker、工作目录检查先于 NUL、环境校验先于 argv/cwd 转换、READY 前互斥拒绝事实及原准备所有者实际收尾的对应义务。准备观察经共享锁和状态检查进入有界错误发送器，不从粗 InvalidArgument 推导事实；锁失败/未知清理不生成诊断。原生 errno 和校验失败保持分离，raw 入口的早期拒绝仍在。固定 Go Cmd.Start 的实际校验与有限 HTTP 渲染对照、Linux 候选回归均属工程证据；这些改动尚未抽取或证明，历史纯核心和 Lean 未改。
+[Start NUL 校验连接](../crates/guest/runtime/src/worker.rs)新增原请求 NUL 保留到可信 worker、工作目录检查先于 NUL、环境校验先于 argv/cwd 转换、READY 前互斥拒绝事实及原准备所有者实际收尾的对应义务。准备观察经共享锁和状态检查进入有界错误发送器，不从粗 InvalidArgument 推导事实；锁失败/未知清理不生成诊断。原生 errno 和校验失败保持分离，raw 入口的早期拒绝仍在。固定 Go Cmd.Start 的实际校验与有限 HTTP 渲染对照、Linux 候选回归均属工程证据；这些改动尚未抽取或证明，历史纯核心和 Lean 未改。
 
-[Start 路径展开连接](../sandbox-guest-service/src/execution.rs)新增同一账户/初始化快照的原失败事实到 [Start 回复](../sandbox-guest-service/src/command_requests/http/start.rs) 的传递义务，以及三种观察互斥、与原组件错误匹配和旧粗错误接口保持的义务。纯组合、真实账户预检/拒绝顺序、未创建 worker/PID 及最后字节责任尚未抽取或证明；Go 原路径函数对照和 Linux 有限组件回归分别报告，不能代替完整 E03 或系统资源证明。纯核心、历史已证明 Rust/Lean 未改，旧结论不覆盖新增连接。
+[Start 路径展开连接](../crates/guest/service/src/execution.rs)新增同一账户/初始化快照的原失败事实到 [Start 回复](../crates/guest/service/src/command_requests/http/start.rs) 的传递义务，以及三种观察互斥、与原组件错误匹配和旧粗错误接口保持的义务。纯组合、真实账户预检/拒绝顺序、未创建 worker/PID 及最后字节责任尚未抽取或证明；Go 原路径函数对照和 Linux 有限组件回归分别报告，不能代替完整 E03 或系统资源证明。纯核心、历史已证明 Rust/Lean 未改，旧结论不覆盖新增连接。
 
-新增[命令所有权、执行期限与订阅](../sandbox-guest-service/src/command.rs)及 Linux 端口的独立控制句柄/失败排空路径尚未抽取或证明。#101 待证连接包括：初始订阅先于放行、授权到派发、原绝对期限与 pidfd、任务/请求取消的区分、未知结果不重执行、输出与终局顺序、慢订阅拒绝、实际持有块与字节/订阅/记录额度的共同释放、任务丢失后的未决责任和容量保留。只增加真实进程组件证据，未改变已证明控制器 Rust 或纯来宾核心，原抽取和定理不覆盖新异步编排；公开 PID/tag、持久 PID 身份和同会话终局保留已接入，仍是待证义务；终局缓存不跨服务重启持久化。
+新增[命令所有权、执行期限与订阅](../crates/guest/service/src/command.rs)及 Linux 端口的独立控制句柄/失败排空路径尚未抽取或证明。#101 待证连接包括：初始订阅先于放行、授权到派发、原绝对期限与 pidfd、任务/请求取消的区分、未知结果不重执行、输出与终局顺序、慢订阅拒绝、实际持有块与字节/订阅/记录额度的共同释放、任务丢失后的未决责任和容量保留。只增加真实进程组件证据，未改变已证明控制器 Rust 或纯来宾核心，原抽取和定理不覆盖新异步编排；公开 PID/tag、持久 PID 身份和同会话终局保留已接入，仍是待证义务；终局缓存不跨服务重启持久化。
 
-[准备对象](../sandbox-guest-runtime/src/process/preparation.rs)及[准备管理任务](../sandbox-guest-service/src/command/preparation/owner.rs)进一步接通取消、实际 wait 到原额度归还，以及原身份登记确认到执行所有权移交；只有组件测试，未抽取或证明。同步 spawn 到持有 child、借用握手取消、不可重复放行、期限/确认竞争、未知清理保留、任务丢失隔离和跨任务原额度移交都是新增自有义务，不能整体列为外部前提。Linux 进程句柄/wait、Tokio 取消和文件系统操作仍须逐项外部合同；测试中的正常目录回收不证明故障文件系统清理。原已证明 Rust 与纯核心未变，历史结论不覆盖这批编排。
+[准备对象](../crates/guest/runtime/src/process/preparation.rs)及[准备管理任务](../crates/guest/service/src/command/preparation/owner.rs)进一步接通取消、实际 wait 到原额度归还，以及原身份登记确认到执行所有权移交；只有组件测试，未抽取或证明。同步 spawn 到持有 child、借用握手取消、不可重复放行、期限/确认竞争、未知清理保留、任务丢失隔离和跨任务原额度移交都是新增自有义务，不能整体列为外部前提。Linux 进程句柄/wait、Tokio 取消和文件系统操作仍须逐项外部合同；测试中的正常目录回收不证明故障文件系统清理。原已证明 Rust 与纯核心未变，历史结论不覆盖这批编排。
 
 在 `e2384707754a8e9d1e0a14cfe50c974169635aed` 之后，阻塞准备的确定失败改为通过返回结果保留原命令记录，直到异步父任务处理或丢弃结果；失败通知和记录一起由结果拥有，消费或丢弃时保留先归还记录、后报告 Stopped 的原顺序。原错误、取消和未知责任到结果所有权及最后释放的对应尚未抽取或证明。单线程屏障回归验证该交接窗口，不能推出所有任务或整服务内存上界；纯核心、Lean、抽取和工具版本未改。
 
-[持久 PID 集](../sandbox-guest-runtime/src/pid_claims.rs)和[准备登记连接](../sandbox-guest-service/src/command/registration.rs)增加 VM 绑定/范围到固定图像、单写者锁、单调位图与真实 fsync、损坏/未知时拒绝、不可替换回执到原 gated child、阻塞任务取消和原容量/期限保持的自有义务，尚未抽取或证明。owner 已确认拒绝 PID 复用政策，不等于代码或端到端身份已经验证；目录来源/VM 绑定、首次制备、存储持久性和防有效快照回滚的外部边界仍须明确。新位图不恢复活跃进程，当前纯核心及已证明 Rust 未改，旧定理不覆盖这些文件操作和异步连接。
+[持久 PID 集](../crates/guest/runtime/src/pid_claims.rs)和[准备登记连接](../crates/guest/service/src/command/registration.rs)增加 VM 绑定/范围到固定图像、单写者锁、单调位图与真实 fsync、损坏/未知时拒绝、不可替换回执到原 gated child、阻塞任务取消和原容量/期限保持的自有义务，尚未抽取或证明。owner 已确认拒绝 PID 复用政策，不等于代码或端到端身份已经验证；目录来源/VM 绑定、首次制备、存储持久性和防有效快照回滚的外部边界仍须明确。新位图不恢复活跃进程，当前纯核心及已证明 Rust 未改，旧定理不覆盖这些文件操作和异步连接。
 
-[内存 PID 登记](../sandbox-guest-service/src/command/registry.rs)增加准备前登记预算、VM/会话与实际持久回执匹配、装表先于 exec、独立交接所有者不因丢回复失去原句柄、真实结束时钟到保留期限、迟到读取拒绝和原条目删除的自有义务。未知记录继续占额，登记/进程/外部订阅的额度分离及元数据编码到实际驻留也未抽取或证明；该组件的每请求鉴权由外层负责。4aadbf6120ea11de4e0a0d99ec46b8e02517ec3a 基线后新增确定性 tag 预约/查询与复用清理：同一表锁下唯一预约、取消释放、未知责任阻止复用、原保留时刻、原子替换旧终局和通知旧任务退出、迟到删除不影响新记录及 tag 元数据额外驻留，均属未抽取/未证明的自有义务；owner 批准行为不构成证明。CommandStatus 新增真实完成时刻，异步命令 owner 已改，原纯控制核心与已证明 Rust 未改；测试不使旧定理自动覆盖新代码。
+[内存 PID 登记](../crates/guest/service/src/command/registry.rs)增加准备前登记预算、VM/会话与实际持久回执匹配、装表先于 exec、独立交接所有者不因丢回复失去原句柄、真实结束时钟到保留期限、迟到读取拒绝和原条目删除的自有义务。未知记录继续占额，登记/进程/外部订阅的额度分离及元数据编码到实际驻留也未抽取或证明；该组件的每请求鉴权由外层负责。4aadbf6120ea11de4e0a0d99ec46b8e02517ec3a 基线后新增确定性 tag 预约/查询与复用清理：同一表锁下唯一预约、取消释放、未知责任阻止复用、原保留时刻、原子替换旧终局和通知旧任务退出、迟到删除不影响新记录及 tag 元数据额外驻留，均属未抽取/未证明的自有义务；owner 批准行为不构成证明。CommandStatus 新增真实完成时刻，异步命令 owner 已改，原纯控制核心与已证明 Rust 未改；测试不使旧定理自动覆盖新代码。
 
-[异步命令响应体](../sandbox-guest-service/src/command/body.rs)增加原订阅到 Connect 事件/终结顺序、Bytes 最后引用到请求/订阅/输出/记录额度释放、原响应期限与执行期限分离、取消后原进程责任、编码/滞后失败不补成功终局的自有义务，尚未抽取或证明。[keepalive 时钟](../sandbox-guest-service/src/command_clock.rs)与原帧释放时间回执进一步改变上述适配：Start/Data 重置、保活不重置、延迟轮询和周期跳过、同一最后所有者释放边界到异步时钟的对应尚未证明；有限原时间库及假时钟回归不证明完整 HTTP 时序或库/调度器实时性。Linux 执行结果新增 core_dumped，结束文本使用固定 Go 信号名；真实 wait 到字段及 wire 编码的对应同样未证明。异步 driver 与运行端口已改，已证明纯核心未变，旧结论不覆盖这些适配与传输所有权。
+[异步命令响应体](../crates/guest/service/src/command/body.rs)增加原订阅到 Connect 事件/终结顺序、Bytes 最后引用到请求/订阅/输出/记录额度释放、原响应期限与执行期限分离、取消后原进程责任、编码/滞后失败不补成功终局的自有义务，尚未抽取或证明。[keepalive 时钟](../crates/guest/service/src/command_clock.rs)与原帧释放时间回执进一步改变上述适配：Start/Data 重置、保活不重置、延迟轮询和周期跳过、同一最后所有者释放边界到异步时钟的对应尚未证明；有限原时间库及假时钟回归不证明完整 HTTP 时序或库/调度器实时性。Linux 执行结果新增 core_dumped，结束文本使用固定 Go 信号名；真实 wait 到字段及 wire 编码的对应同样未证明。异步 driver 与运行端口已改，已证明纯核心未变，旧结论不覆盖这些适配与传输所有权。
 
-在 b98a44c51dd1b0935553f92daa6c94f0fabd5756 基线后新增的 [keepalive 头选择](../sandbox-guest-service/src/command_keepalive.rs)尚未抽取或证明。首字段选择、字节/十进制 i64 解析、90 秒回退、显式 wrapping_mul 与 Go 有符号纳秒的对应，以及正周期/原构造器 panic 分类均是自有待证义务；有限 Go 对照不等于全输入等价证明。cf0e80a12181aac72ea017641e3e8e05bcefdd16 基线后，批准的有界正秒规则经 HTTP 选择、Ready、Start/Connect 分派接到原响应体；新增 parsed-i64 与乘法溢出的区分、效果前拒绝顺序、固定 invalid_argument EOS、原协商格式/期限/请求容量的保持、选定周期不可替换和覆盖组件显式值的自有义务，均未抽取或证明。瞬时时间可表示性、原帧释放到时钟、配置预算及完整运输资源界仍须分别验证。已证明控制器 Rust、纯来宾核心、抽取输入及 Lean 源码未改，原定理不覆盖新增组件。
+在 b98a44c51dd1b0935553f92daa6c94f0fabd5756 基线后新增的 [keepalive 头选择](../crates/guest/service/src/command_keepalive.rs)尚未抽取或证明。首字段选择、字节/十进制 i64 解析、90 秒回退、显式 wrapping_mul 与 Go 有符号纳秒的对应，以及正周期/原构造器 panic 分类均是自有待证义务；有限 Go 对照不等于全输入等价证明。cf0e80a12181aac72ea017641e3e8e05bcefdd16 基线后，批准的有界正秒规则经 HTTP 选择、Ready、Start/Connect 分派接到原响应体；新增 parsed-i64 与乘法溢出的区分、效果前拒绝顺序、固定 invalid_argument EOS、原协商格式/期限/请求容量的保持、选定周期不可替换和覆盖组件显式值的自有义务，均未抽取或证明。瞬时时间可表示性、原帧释放到时钟、配置预算及完整运输资源界仍须分别验证。已证明控制器 Rust、纯来宾核心、抽取输入及 Lean 源码未改，原定理不覆盖新增组件。
 
-[命令准备请求所有权](../sandbox-guest-service/src/command/preparation.rs)新增原请求期限到准备/登记接受的最早时刻、守卫到独立准备任务和持久登记票据、取消后真实收尾/阻塞任务退出、接受后移交至实际放行观察的连接义务。原授权/执行期限与后续进程记录责任保持，但准备 owner 和执行 driver 的本候选均未抽取或证明；真实进程有限检查不能证明服务重启、未知系统调用或完整 HTTP Start。已证明纯核心未改。
+[命令准备请求所有权](../crates/guest/service/src/command/preparation.rs)新增原请求期限到准备/登记接受的最早时刻、守卫到独立准备任务和持久登记票据、取消后真实收尾/阻塞任务退出、接受后移交至实际放行观察的连接义务。原授权/执行期限与后续进程记录责任保持，但准备 owner 和执行 driver 的本候选均未抽取或证明；真实进程有限检查不能证明服务重启、未知系统调用或完整 HTTP Start。已证明纯核心未改。
 
 准备 owner 在 359ced1c8edfa474057f518eb8aaf07654edf76d 之后进一步将同步 spawn 材料制备移入阻塞任务。新增待证义务包括：原记录预留对排队/运行任务数量的约束、原请求/授权在等待者丢失时仍随闭包保留、出队后原期限及撤回检查先于副作用、返回的原 child 到异步握手的唯一移交、返回值未被消费或 panic 时的停止请求与未知责任隔离。屏障及假时钟回归不证明 Tokio/内核取消或实际 RAM 上界；该新版编排未抽取或证明，旧工程回执和历史定理不能背书它。纯核心、既有 LLBC/Lean 及已证明 Rust 均未改变。在 59b13e9fbce0078a9231ab84a472ec80c1193154 之后，cwd Stat 又从 worker 移到原阻塞准备任务、先于 gate/管道/PTY 分配。此顺序、同次 ENOENT 观察到公开错误的连接、阻塞期间责任保持及预检后路径变化到实际 chdir 错误的对应均属未证明适配；不把成功 Stat 当作访问授权或无竞态保证。
 
-[共用 Connect 期限解析](../sandbox-guest-service/src/connect_timeout.rs)从文件请求组件提取，命令执行期限改为首值、空值及有符号整数的固定语义；同一非正 wire 值到 HTTP 立即到期和无执行期限的不同映射、原起点及派发前过期拒绝仍须连接证明。既有有限解析对照和新边界测试不证明完整命令 HTTP 生命周期；已证明纯核心未变。
+[共用 Connect 期限解析](../crates/guest/service/src/connect_timeout.rs)从文件请求组件提取，命令执行期限改为首值、空值及有符号整数的固定语义；同一非正 wire 值到 HTTP 立即到期和无执行期限的不同映射、原起点及派发前过期拒绝仍须连接证明。既有有限解析对照和新边界测试不证明完整命令 HTTP 生命周期；已证明纯核心未变。
 
-[Start 连接](../sandbox-guest-service/src/command_requests/start.rs)新增已解码请求/原授权/已选账户不可替换、默认账户阻塞工作到原期限和容量、纯上下文组合到原 worker、首帧/元数据准入先于子进程、持久 claim 与活跃记录先于接受、回复丢失后只管理原进程的自有义务。账户/环境组合和响应预算校验共享重构没有新增证明；有限组件回归不覆盖完整 HTTP 选择/错误、重启及整机压力。在 85d487ec34fcf144999b1064140350a1f8f9d48d 之后，原 tag 到准备前原子预约、本次 AlreadyExists 到有界公开回复、字面选择器到唯一原记录、终局 Connect 与存活控制的区分、每请求鉴权/期限及最后副本所有权均新增未证明连接义务；数字字符串不得转换成 PID。准备、登记和执行端口仍属未证明适配，纯核心及已证明 Rust 未改。
+[Start 连接](../crates/guest/service/src/command_requests/start.rs)新增已解码请求/原授权/已选账户不可替换、默认账户阻塞工作到原期限和容量、纯上下文组合到原 worker、首帧/元数据准入先于子进程、持久 claim 与活跃记录先于接受、回复丢失后只管理原进程的自有义务。账户/环境组合和响应预算校验共享重构没有新增证明；有限组件回归不覆盖完整 HTTP 选择/错误、重启及整机压力。在 85d487ec34fcf144999b1064140350a1f8f9d48d 之后，原 tag 到准备前原子预约、本次 AlreadyExists 到有界公开回复、字面选择器到唯一原记录、终局 Connect 与存活控制的区分、每请求鉴权/期限及最后副本所有权均新增未证明连接义务；数字字符串不得转换成 PID。准备、登记和执行端口仍属未证明适配，纯核心及已证明 Rust 未改。
 
 在 592433e3e538869a4a388e29851769569d3bdecb 基线后，Start 连接增加原登记预约的条数/元数据额度拒绝到有界 resource_exhausted EOS 的映射；原事实来源、粗错误匹配、准备前无效果、原期限及最后响应副本占额均属新增未证明连接义务。该适配尚未抽取或证明，纯来宾核心、已证明 Rust 与 Lean 未变；有限组件和 SDK 回归不证明全局容量、任意未知错误或完整 KVM 行为。
 
-[命令 HTTP 选择](../sandbox-guest-service/src/command_requests/http.rs)新增 Basic 预检到方法/媒体类型/压缩/版本/期限的顺序、第一字段与有界诊断、较早期限和协商格式保留、identity 解码前拒绝以及失败/Ready 到原容量的连接义务。命令和文件共用 MIME 选择主体，保留原文件 API；有限 Go 对照不证明完整协议、到期效果边界或公开错误映射。新增选择、共享解析重构及 SDK 路由迁移尚未抽取或证明，纯核心和已证明 Rust/Lean 未改。
+[命令 HTTP 选择](../crates/guest/service/src/command_requests/http.rs)新增 Basic 预检到方法/媒体类型/压缩/版本/期限的顺序、第一字段与有界诊断、较早期限和协商格式保留、identity 解码前拒绝以及失败/Ready 到原容量的连接义务。命令和文件共用 MIME 选择主体，保留原文件 API；有限 Go 对照不证明完整协议、到期效果边界或公开错误映射。新增选择、共享解析重构及 SDK 路由迁移尚未抽取或证明，纯核心和已证明 Rust/Lean 未改。
 
-[命令头错误回复](../sandbox-guest-service/src/command_requests/http/reply.rs)增加原选择观察到一元/流式固定错误的映射、原方法与 HEAD 的 405 空回复、协商 gzip 终结帧、原始和压缩载荷独立限额，以及编码失败/取消/最后字节引用到原请求容量和期限的连接义务。有限原 Go 字节对照及所有权测试不证明任意错误、完整命令协议或整机内存上界；这部分适配尚未抽取或证明，纯核心和已证明 Rust/Lean 未改。
+[命令头错误回复](../crates/guest/service/src/command_requests/http/reply.rs)增加原选择观察到一元/流式固定错误的映射、原方法与 HEAD 的 405 空回复、协商 gzip 终结帧、原始和压缩载荷独立限额，以及编码失败/取消/最后字节引用到原请求容量和期限的连接义务。有限原 Go 字节对照及所有权测试不证明任意错误、完整命令协议或整机内存上界；这部分适配尚未抽取或证明，纯核心和已证明 Rust/Lean 未改。
 
-[显式 Basic 账户回复](../sandbox-guest-service/src/command_requests/http/account.rs)新增有界缺失账户观察来源、原首值/方法不可替换、账户失败先于协议解释、外层 authn 与 handler 格式区分、MIME 规范化及动态头/正文引用到原容量的对应义务。共享 MIME 格式器仅开放 crate 内复用，新的 Connect 规范化及原预检/SDK 测试路由连接均未证明。有限 Go 原字节与本地所有权测试不涵盖 NSS 的任意故障、gRPC、默认账户、正式监听或整机上界；纯核心与已证明 Rust/Lean 未改。
+[显式 Basic 账户回复](../crates/guest/service/src/command_requests/http/account.rs)新增有界缺失账户观察来源、原首值/方法不可替换、账户失败先于协议解释、外层 authn 与 handler 格式区分、MIME 规范化及动态头/正文引用到原容量的对应义务。共享 MIME 格式器仅开放 crate 内复用，新的 Connect 规范化及原预检/SDK 测试路由连接均未证明。有限 Go 原字节与本地所有权测试不涵盖 NSS 的任意故障、gRPC、默认账户、正式监听或整机上界；纯核心与已证明 Rust/Lean 未改。
 
-[Start 默认账户回复](../sandbox-guest-service/src/command_requests/http/default_account.rs)新增原查询阶段与有界失败观察、Ready 到 Failure 的原格式保留、默认/显式账户响应区分，以及共享帧/压缩/有限发送器到原请求容量和期限的对应义务。缺失观察和未选格式不能产生公开用户名错误；有限 Go 对照不证明实际 gzip Start、系统账户或完整服务。新连接及共享错误编码重构尚未抽取或证明，纯核心和已证明 Rust/Lean 未改。
+[Start 默认账户回复](../crates/guest/service/src/command_requests/http/default_account.rs)新增原查询阶段与有界失败观察、Ready 到 Failure 的原格式保留、默认/显式账户响应区分，以及共享帧/压缩/有限发送器到原请求容量和期限的对应义务。缺失观察和未选格式不能产生公开用户名错误；有限 Go 对照不证明实际 gzip Start、系统账户或完整服务。新连接及共享错误编码重构尚未抽取或证明，纯核心和已证明 Rust/Lean 未改。
 
-[正常命令回复](../sandbox-guest-service/src/command_requests/http/response.rs)新增 Ready 到执行结果/订阅的原格式与请求责任保留、原帧到压缩/分块副本的责任和反压、每帧预算而非累计限额、编码取消至实际退出、原期限及不假造正常 EOS 的对应义务。共用错误帧编码器扩展到数据帧及一元 payload，成功头/实际长度和 SDK 路由迁移也未抽取或证明；固定 Go 有限头/解压 JSON 对照不证明 gzip 位流相同、任意内存峰值或完整协议。纯核心和已证明 Rust/Lean 未改。
+[正常命令回复](../crates/guest/service/src/command_requests/http/response.rs)新增 Ready 到执行结果/订阅的原格式与请求责任保留、原帧到压缩/分块副本的责任和反压、每帧预算而非累计限额、编码取消至实际退出、原期限及不假造正常 EOS 的对应义务。共用错误帧编码器扩展到数据帧及一元 payload，成功头/实际长度和 SDK 路由迁移也未抽取或证明；固定 Go 有限头/解压 JSON 对照不证明 gzip 位流相同、任意内存峰值或完整协议。纯核心和已证明 Rust/Lean 未改。
 
-[命令 token 回复](../sandbox-guest-service/src/command_requests/http/authorization.rs)新增原鉴权分类/方法不可替换、外层 API 拒绝先于协议解释、HEAD 预算、响应失败及字节副本到原名额/期限的连接义务。复用原 token 有界发送器，未改变 Session 政策；固定 Go 有限 HTTP 对照不证明初始化、完整路由或任意故障。这部分连接和 SDK 测试入口迁移尚未抽取或证明，纯核心和已证明 Rust/Lean 未改。
+[命令 token 回复](../crates/guest/service/src/command_requests/http/authorization.rs)新增原鉴权分类/方法不可替换、外层 API 拒绝先于协议解释、HEAD 预算、响应失败及字节副本到原名额/期限的连接义务。复用原 token 有界发送器，未改变 Session 政策；固定 Go 有限 HTTP 对照不证明初始化、完整路由或任意故障。这部分连接和 SDK 测试入口迁移尚未抽取或证明，纯核心和已证明 Rust/Lean 未改。
 
-[命令请求准入/PID/tag 分派](../sandbox-guest-service/src/command_requests.rs)增加原请求额度到 token/Basic/JSON 阻塞工作的所有权连接、取消/超时后实际闭包退出、单次解码和不可替换请求到原注册句柄、部分输入不重放、原响应期限与最后 Bytes 引用释放的自有义务，尚未抽取或证明。真实账户/进程适配沿用现有端口，不把其有限测试提升为 HTTP 路由、跨服务恢复、整机容量或 Go 双端证据；纯核心及已证明 Rust 未改，旧定理不覆盖新编排。
+[命令请求准入/PID/tag 分派](../crates/guest/service/src/command_requests.rs)增加原请求额度到 token/Basic/JSON 阻塞工作的所有权连接、取消/超时后实际闭包退出、单次解码和不可替换请求到原注册句柄、部分输入不重放、原响应期限与最后 Bytes 引用释放的自有义务，尚未抽取或证明。真实账户/进程适配沿用现有端口，不把其有限测试提升为 HTTP 路由、跨服务恢复、整机容量或 Go 双端证据；纯核心及已证明 Rust 未改，旧定理不覆盖新编排。
 
-[共用命令 HTTP 派发](../sandbox-guest-service/src/command_http.rs)新增精确路径到普通/保留控制池的连接、拒绝池别名、原鉴权/预检/选择顺序、不可替换 Ready 到同一执行资源、克隆共用内部编号及耗尽不回绕的自有义务。构造增加原持久存储不可变绑定与注册表/VM 的一致性、进程/准备预算及 worker 路径语法校验义务；配置快照不能代替当前文件完整性或实际 claim，原 claim 校验仍保留。唯一 Start 装配、可信 VM/会话及存储来源仍是调用前提，内部编号不代替永久 PID 集；共享账户/运行时也不能由控制请求名额独立推出控制延迟保证。原错误/期限/容量经各发送器保持、取消和回复失败不重放，以及 SDK 夹具迁移均尚未抽取或证明。在 85d487ec34fcf144999b1064140350a1f8f9d48d 之后，公开 HTTP 构造及 daemon 静态准备精确约束 30 秒保留、拒绝发生在 MMDS/PID 工作前的对应亦未证明。纯核心和已证明 Rust/Lean 未改，有限 Linux/SDK 检查不证明完整服务或整机压力上界。
+[共用命令 HTTP 派发](../crates/guest/service/src/command_http.rs)新增精确路径到普通/保留控制池的连接、拒绝池别名、原鉴权/预检/选择顺序、不可替换 Ready 到同一执行资源、克隆共用内部编号及耗尽不回绕的自有义务。构造增加原持久存储不可变绑定与注册表/VM 的一致性、进程/准备预算及 worker 路径语法校验义务；配置快照不能代替当前文件完整性或实际 claim，原 claim 校验仍保留。唯一 Start 装配、可信 VM/会话及存储来源仍是调用前提，内部编号不代替永久 PID 集；共享账户/运行时也不能由控制请求名额独立推出控制延迟保证。原错误/期限/容量经各发送器保持、取消和回复失败不重放，以及 SDK 夹具迁移均尚未抽取或证明。在 85d487ec34fcf144999b1064140350a1f8f9d48d 之后，公开 HTTP 构造及 daemon 静态准备精确约束 30 秒保留、拒绝发生在 MMDS/PID 工作前的对应亦未证明。纯核心和已证明 Rust/Lean 未改，有限 Linux/SDK 检查不证明完整服务或整机压力上界。
 
 在 `0357f4656fc090b14cc68659cb4b0d3a0df635af` 之后，正式 daemon 的控制阻塞执行器增加了总线程/栈额度守恒、原共享账户准入保持、单阻塞线程兼容、精确路由到任务作用域、Ready 跨任务恢复执行器，以及两个运行时共用退出等待预算的对应义务。新作用域只选择本 crate 的阻塞提交，不自动继承到异步后台任务；每个控制准备与一元回复路径是否完整使用该执行器仍须自有验证。任务计数、账户池及真实命令 HTTP 屏障回归属于工程证据，不证明一般调度活性、NSS/内核调用可中断、整机资源上界或 KVM 清理；纯核心、Lean、抽取与工具版本未改，旧证明不覆盖此实现。
 
-[PID/tag 操作拒绝](../sandbox-guest-service/src/command_requests/http/operation.rs)新增原选择器、实际表查询结果及参数检查顺序到有限错误观察的对应；原终局保留与存活控制的区别、未知不伪装 NotFound、超时不重用旧观察和派发失败不重放也须证明。已观察事实到固定类型/数值/枚举文本、Go JSON 转义、一元/流式错误格式、共用有限发送器和原错误/期限/容量到最后副本均尚未抽取或证明。受控原 Go 格式对照不执行原 getProcess/handleInput/SendSignal，真实 Linux 与 SDK 回归也不能代替完整 E03、任意并发或整机内存证明；纯核心和已证明 Rust/Lean 未改。
+[PID/tag 操作拒绝](../crates/guest/service/src/command_requests/http/operation.rs)新增原选择器、实际表查询结果及参数检查顺序到有限错误观察的对应；原终局保留与存活控制的区别、未知不伪装 NotFound、超时不重用旧观察和派发失败不重放也须证明。已观察事实到固定类型/数值/枚举文本、Go JSON 转义、一元/流式错误格式、共用有限发送器和原错误/期限/容量到最后副本均尚未抽取或证明。受控原 Go 格式对照不执行原 getProcess/handleInput/SendSignal，真实 Linux 与 SDK 回归也不能代替完整 E03、任意并发或整机内存证明；纯核心和已证明 Rust/Lean 未改。
 
-新增[通道失败观察](../sandbox-guest-service/src/command_requests/dispatch.rs)连接原句柄不可变 PTY 能力、同次实际拒绝与四种固定公开错误。能力不等于存活、模式正确的 ioctl/输入失败不误分类、原操作只执行一次、旧组件错误保持不变，以及一元格式/期限/预算/最后副本容量的对应尚未抽取或证明。有限 Go 受控格式、真实 Linux 命令和固定 SDK 用例不证明完整原 handler、并发、终端行为或 E03；纯核心和已证明 Rust/Lean 未改。
+新增[通道失败观察](../crates/guest/service/src/command_requests/dispatch.rs)连接原句柄不可变 PTY 能力、同次实际拒绝与四种固定公开错误。能力不等于存活、模式正确的 ioctl/输入失败不误分类、原操作只执行一次、旧组件错误保持不变，以及一元格式/期限/预算/最后副本容量的对应尚未抽取或证明。有限 Go 受控格式、真实 Linux 命令和固定 SDK 用例不证明完整原 handler、并发、终端行为或 E03；纯核心和已证明 Rust/Lean 未改。
 
-原独占输入锁下的[stdin 关闭观察](../sandbox-guest-service/src/command.rs)另增加启动时禁用标记到实际无句柄拒绝、缺失端口与同次失败的对应、关闭端口和真实 EPIPE 区分、完成竞争不误归因、旧粗粒度错误保持，以及有限事实跨 HTTP 发送的所有权义务。空写入、重复关闭、取消和资源失败须分别处理；这些新连接尚未抽取或证明，组件/SDK/受控 Go 格式对照不替代完整原服务对照。
+原独占输入锁下的[stdin 关闭观察](../crates/guest/service/src/command.rs)另增加启动时禁用标记到实际无句柄拒绝、缺失端口与同次失败的对应、关闭端口和真实 EPIPE 区分、完成竞争不误归因、旧粗粒度错误保持，以及有限事实跨 HTTP 发送的所有权义务。空写入、重复关闭、取消和资源失败须分别处理；这些新连接尚未抽取或证明，组件/SDK/受控 Go 格式对照不替代完整原服务对照。
 
-[原生输入失败连接](../sandbox-guest-service/src/command.rs)新增同一实际写入的正 errno、原错误/身份/通道到 [HTTP 回复](../sandbox-guest-service/src/command_requests/http/operation.rs) 的自有对应义务。旧粗错误保持、模式事实不覆盖原生事实、部分效果不重试，以及合成挂断/取消/完成不伪造 syscall 失败均未抽取或证明。固定 Go 错误格式、真实 os.Pipe 和 Linux 有限 stdin/PTY 组件分别报告，不证明所有输入故障、调度竞态或完整 E03。历史已证明 Rust、纯核心与 Lean 未改。
+[原生输入失败连接](../crates/guest/service/src/command.rs)新增同一实际写入的正 errno、原错误/身份/通道到 [HTTP 回复](../crates/guest/service/src/command_requests/http/operation.rs) 的自有对应义务。旧粗错误保持、模式事实不覆盖原生事实、部分效果不重试，以及合成挂断/取消/完成不伪造 syscall 失败均未抽取或证明。固定 Go 错误格式、真实 os.Pipe 和 Linux 有限 stdin/PTY 组件分别报告，不证明所有输入故障、调度竞态或完整 E03。历史已证明 Rust、纯核心与 Lean 未改。
 
-[原生信号失败连接](../sandbox-guest-service/src/command.rs)新增原 pidfd syscall 的正 errno 到 [固定错误回复](../sandbox-guest-service/src/command_requests/http/operation.rs) 的对应义务，包含 ESRCH 到 Go 进程已结束错误、原粗结果/期限核对及无再次查找或发送。新增 TERM/KILL 及执行期限先解除输出等待、真实主进程 wait 后关闭剩余输出的适配路径；它绕过普通 EOF 收尾而不伪造纯核心 EOF，旧 CommandStream 定理不覆盖此路径。信号失败仍触发取消、既有错误不被成功覆盖、已排队字节先于 End、登记终局/容量与真实收尾的对应均待证。[PTY 共享描述符](../sandbox-guest-runtime/src/pty.rs)的撤销、等待者唤醒、在途 FD 最后引用及 close/ioctl 竞争同样未抽取或证明。固定 Go 源码顺序核对及有限 pidfd/PTY 回归不代替 PID 复用、完整 Go 信号/输出调度或系统收尾证明。纯核心、历史已证明 Rust 和 Lean 未改，旧证明不能背书新版运行适配。
+[原生信号失败连接](../crates/guest/service/src/command.rs)新增原 pidfd syscall 的正 errno 到 [固定错误回复](../crates/guest/service/src/command_requests/http/operation.rs) 的对应义务，包含 ESRCH 到 Go 进程已结束错误、原粗结果/期限核对及无再次查找或发送。新增 TERM/KILL 及执行期限先解除输出等待、真实主进程 wait 后关闭剩余输出的适配路径；它绕过普通 EOF 收尾而不伪造纯核心 EOF，旧 CommandStream 定理不覆盖此路径。信号失败仍触发取消、既有错误不被成功覆盖、已排队字节先于 End、登记终局/容量与真实收尾的对应均待证。[PTY 共享描述符](../crates/guest/runtime/src/pty.rs)的撤销、等待者唤醒、在途 FD 最后引用及 close/ioctl 竞争同样未抽取或证明。固定 Go 源码顺序核对及有限 pidfd/PTY 回归不代替 PID 复用、完整 Go 信号/输出调度或系统收尾证明。纯核心、历史已证明 Rust 和 Lean 未改，旧证明不能背书新版运行适配。
 
-[原生窗口调整失败连接](../sandbox-guest-service/src/command.rs)新增同一终端 ioctl 正 errno、原粗错误和 [HTTP 回复](../sandbox-guest-service/src/command_requests/http/operation.rs) 的对应义务。实际 EINVAL 不被无 PTY 分类覆盖、挂断写入不推断 resize 失败、uint16 转换及无重试/新查询均未抽取或证明；有限真实挂断场景和受控 Go 格式对照不证明全部 ioctl 故障、调度或系统收尾。纯核心、历史已证明 Rust 与 Lean 未改。
+[原生窗口调整失败连接](../crates/guest/service/src/command.rs)新增同一终端 ioctl 正 errno、原粗错误和 [HTTP 回复](../crates/guest/service/src/command_requests/http/operation.rs) 的对应义务。实际 EINVAL 不被无 PTY 分类覆盖、挂断写入不推断 resize 失败、uint16 转换及无重试/新查询均未抽取或证明；有限真实挂断场景和受控 Go 格式对照不证明全部 ioctl 故障、调度或系统收尾。纯核心、历史已证明 Rust 与 Lean 未改。
 
-[来宾 HTTP 装配](../sandbox-guest-service/src/guest_http.rs)新增三个处理器共享同一认证状态的对象身份检查、路径到原处理器的唯一分派、原请求/控制池与回复所有权跨装配保持、初始化和轮换共同作用于各接口的对应义务。既有有界监听器到实际命令/文件处理器的连接、错误责任至连接结束、运输取消不推断进程停止也尚未抽取或证明；构造检查不证明调用方账户/VM/PID 配置可信。组件回环与静态检查不证明正式 daemon、任意并发、实时性或整机内存，纯核心与已证明 Rust/Lean 未改。
+[来宾 HTTP 装配](../crates/guest/service/src/guest_http.rs)新增三个处理器共享同一认证状态的对象身份检查、路径到原处理器的唯一分派、原请求/控制池与回复所有权跨装配保持、初始化和轮换共同作用于各接口的对应义务。既有有界监听器到实际命令/文件处理器的连接、错误责任至连接结束、运输取消不推断进程停止也尚未抽取或证明；构造检查不证明调用方账户/VM/PID 配置可信。组件回环与静态检查不证明正式 daemon、任意并发、实时性或整机内存，纯核心与已证明 Rust/Lean 未改。
 
-[命令空消息语义](../sandbox-guest-runtime/src/protocol.rs)修正完整零长度标准流帧到默认 protobuf 请求的连接，不放宽一元空 JSON、原输入预算或截断拒绝。[可选 EOS 校验](../sandbox-guest-runtime/src/protocol/end_stream.rs)另增加首消息优先、完整终结帧/EOF、独立载荷预算、encoding/json 字段/null/重复/折叠语义、Unicode 替换及有界副本、已知形状与 base64 校验而不应用客户端错误的对应义务；不保留任意元数据树的空间界和未知深度遍历也尚未证明。有限原 Go server-stream 对照不覆盖压缩、公开错误全文或完整协议证明；纯核心和已证明 Rust/Lean 未改。
+[命令空消息语义](../crates/guest/runtime/src/protocol.rs)修正完整零长度标准流帧到默认 protobuf 请求的连接，不放宽一元空 JSON、原输入预算或截断拒绝。[可选 EOS 校验](../crates/guest/runtime/src/protocol/end_stream.rs)另增加首消息优先、完整终结帧/EOF、独立载荷预算、encoding/json 字段/null/重复/折叠语义、Unicode 替换及有界副本、已知形状与 base64 校验而不应用客户端错误的对应义务；不保留任意元数据树的空间界和未知深度遍历也尚未证明。有限原 Go server-stream 对照不覆盖压缩、公开错误全文或完整协议证明；纯核心和已证明 Rust/Lean 未改。
 
-[帧失败观察与回复](../sandbox-guest-runtime/src/protocol/request_body.rs)新增原读取/解压/JSON 顺序到有限错误事实、消息数量与空标准消息/EOS 的区别、第二条标准消息解析前释放第一条字段、低层兼容错误与 HTTP 详细分类分离的对应义务。固定 scalar 到 Connect code/完整文本、原响应格式/期限和最后副本容量的连接尚未抽取或证明；7,568 组固定 Go 完整错误字节对照只覆盖选定帧错误，不覆盖任意 JSON/运输错误、实时性或整机内存。新增共用 HTTP 连接及共享解码重构不沿用旧定理背书，纯核心和已证明 Rust/Lean 未改。
+[帧失败观察与回复](../crates/guest/runtime/src/protocol/request_body.rs)新增原读取/解压/JSON 顺序到有限错误事实、消息数量与空标准消息/EOS 的区别、第二条标准消息解析前释放第一条字段、低层兼容错误与 HTTP 详细分类分离的对应义务。固定 scalar 到 Connect code/完整文本、原响应格式/期限和最后副本容量的连接尚未抽取或证明；7,568 组固定 Go 完整错误字节对照只覆盖选定帧错误，不覆盖任意 JSON/运输错误、实时性或整机内存。新增共用 HTTP 连接及共享解码重构不沿用旧定理背书，纯核心和已证明 Rust/Lean 未改。
 
-[命令 JSON 诊断与回复](../sandbox-guest-runtime/src/file_protocol/diagnosis/command.rs)新增共享词法器 peek 缓存、字段/列表/map/oneof 顺序、原位置/片段到 process 类型诊断、双解析器分歧不误报、跨命名空间拒绝的自有义务。有限已知递归、未知深度栈、map 键集合、bytes 校验临时空间及错误副本的界，原解码责任/期限到回复失败和最后副本均尚未抽取或证明。固定 Go 完整 HTTP 字节对照和 Linux 入口测试只覆盖选定输入，不证明完整协议、实时性或整机内存；文件共享词法及格式重构也不能沿用旧定理。纯核心和已证明 Rust/Lean 未改。
+[命令 JSON 诊断与回复](../crates/guest/runtime/src/file_protocol/diagnosis/command.rs)新增共享词法器 peek 缓存、字段/列表/map/oneof 顺序、原位置/片段到 process 类型诊断、双解析器分歧不误报、跨命名空间拒绝的自有义务。有限已知递归、未知深度栈、map 键集合、bytes 校验临时空间及错误副本的界，原解码责任/期限到回复失败和最后副本均尚未抽取或证明。固定 Go 完整 HTTP 字节对照和 Linux 入口测试只覆盖选定输入，不证明完整协议、实时性或整机内存；文件共享词法及格式重构也不能沿用旧定理。纯核心和已证明 Rust/Lean 未改。
 
-[EOS 错误诊断](../sandbox-guest-runtime/src/protocol/end_stream/diagnosis.rs)增加原全载荷语法扫描、普通类型错误保留与自定义 error/detail 失败优先级、有限 schema/折叠字段、base64 原始位置及固定 Go 字符引号到公开文本的对应义务。迭代栈、借用未知值、规范化及临时字段/base64 字符串空间，原 framing/解压顺序和未映射分歧到同一请求责任/期限的连接尚未抽取或证明。有限 Go 全文对照与 Linux 入口回归不证明完整 encoding/json、协议、实时性或整机内存；纯核心和已证明 Rust/Lean 未改。
+[EOS 错误诊断](../crates/guest/runtime/src/protocol/end_stream/diagnosis.rs)增加原全载荷语法扫描、普通类型错误保留与自定义 error/detail 失败优先级、有限 schema/折叠字段、base64 原始位置及固定 Go 字符引号到公开文本的对应义务。迭代栈、借用未知值、规范化及临时字段/base64 字符串空间，原 framing/解压顺序和未映射分歧到同一请求责任/期限的连接尚未抽取或证明。有限 Go 全文对照与 Linux 入口回归不证明完整 encoding/json、协议、实时性或整机内存；纯核心和已证明 Rust/Lean 未改。
 
-[命令请求 gzip](../sandbox-guest-runtime/src/protocol/request_body.rs)增加原协商到逐帧解压、wire-empty 与展开为空的区分、首消息/尾帧错误顺序、原始与展开预算、EOS 规范化及已解码请求同时驻留的对应义务。命令和文件抽取为同一[有界解压器](../sandbox-guest-service/src/request_gzip.rs)，各自错误分类、原授权/取消/绝对期限、实际 worker 退出及请求容量保留仍须分别证明；可信 expander 接口本身不提供分配上界证明。有限固定 Go 接受性/值对照不证明公开错误全文或整套协议，新增 Selected::decode 与 SDK 迁移尚未抽取或证明。后续[已知 gzip 回复](../sandbox-guest-service/src/command_requests/http/reply.rs)复用文件错误观察，增加实际阶段到固定文本、一元 identity/流式协商 EOS、未知故障不误映射、原错误/期限/容量到发送失败和最后副本的对应义务；有限完整错误字节测试不证明全部 codec 错误或正式端点。纯核心和已证明 Rust/Lean 未改。
+[命令请求 gzip](../crates/guest/runtime/src/protocol/request_body.rs)增加原协商到逐帧解压、wire-empty 与展开为空的区分、首消息/尾帧错误顺序、原始与展开预算、EOS 规范化及已解码请求同时驻留的对应义务。命令和文件抽取为同一[有界解压器](../crates/guest/service/src/request_gzip.rs)，各自错误分类、原授权/取消/绝对期限、实际 worker 退出及请求容量保留仍须分别证明；可信 expander 接口本身不提供分配上界证明。有限固定 Go 接受性/值对照不证明公开错误全文或整套协议，新增 Selected::decode 与 SDK 迁移尚未抽取或证明。后续[已知 gzip 回复](../crates/guest/service/src/command_requests/http/reply.rs)复用文件错误观察，增加实际阶段到固定文本、一元 identity/流式协商 EOS、未知故障不误映射、原错误/期限/容量到发送失败和最后副本的对应义务；有限完整错误字节测试不证明全部 codec 错误或正式端点。纯核心和已证明 Rust/Lean 未改。
 
-[命令请求 JSON](../sandbox-guest-runtime/src/protocol/request_json.rs)增加丢弃未知字段前的 Unicode/容器校验、null 与重复字段/oneof 的区分、环境键唯一性、精确 i32/uint32 归一化、未知枚举到实际拒绝、原始 bytes 长度/字母表到 padding 及尾位解码的自有义务。共用扫描器为命令选择非整数哨兵，文件选择原负整数哨兵；各已知类型拒绝与未知字段丢弃、原字节预算/按需副本上界的对应未抽取或证明。固定 Go Q 只比较有限解码结果/分类，不证明错误全文、鉴权或执行；纯核心与已证明 Rust 未改，旧结论不覆盖新解析逻辑。
+[命令请求 JSON](../crates/guest/runtime/src/protocol/request_json.rs)增加丢弃未知字段前的 Unicode/容器校验、null 与重复字段/oneof 的区分、环境键唯一性、精确 i32/uint32 归一化、未知枚举到实际拒绝、原始 bytes 长度/字母表到 padding 及尾位解码的自有义务。共用扫描器为命令选择非整数哨兵，文件选择原负整数哨兵；各已知类型拒绝与未知字段丢弃、原字节预算/按需副本上界的对应未抽取或证明。固定 Go Q 只比较有限解码结果/分类，不证明错误全文、鉴权或执行；纯核心与已证明 Rust 未改，旧结论不覆盖新解析逻辑。
 
-来宾 [PTY 内核端口](../sandbox-guest-runtime/src/pty.rs)、worker session/controlling terminal 设置、原身份 resize 和双输入通道连接只有工程测试，尚未抽取或证明。原纯来宾核心的 `OutputMode::Pty` 未改，但旧抽取不能证明新 master/slave FD 所有权、异步就绪与挂断判定、EIO/EOF 到真实 wait 的连接、取消部分效果或数值身份切换顺序。初始/更新尺寸的固定 uint16 转换和实际终端 line discipline 也须在 #101 区分自有判定与外部内核前提；组件及固定 SDK 回调通过不代表正式来宾服务或系统证明通过。
+来宾 [PTY 内核端口](../crates/guest/runtime/src/pty.rs)、worker session/controlling terminal 设置、原身份 resize 和双输入通道连接只有工程测试，尚未抽取或证明。原纯来宾核心的 `OutputMode::Pty` 未改，但旧抽取不能证明新 master/slave FD 所有权、异步就绪与挂断判定、EIO/EOF 到真实 wait 的连接、取消部分效果或数值身份切换顺序。初始/更新尺寸的固定 uint16 转换和实际终端 line discipline 也须在 #101 区分自有判定与外部内核前提；组件及固定 SDK 回调通过不代表正式来宾服务或系统证明通过。
 
-文件[一元编解码](../sandbox-guest-runtime/src/file_protocol.rs)及[授权路径解析](../sandbox-guest-service/src/files.rs)尚未抽取或证明。共享 JSON 解析/有界输出和 Basic/路径辅助函数供命令、文件两端复用，工程回归核对原命令行为；纯来宾核心未修改。字段缺省/精度、编码预算、账号选择、路径展开、授权快照到实际 I/O 的连接均须在 #101 后续证明；属性编码现改为原默认 protobuf JSON 的标量零值/空集合省略，同时保留 optional epoch/空链接和元数据空值，历史合成属性结果不能背书该新编码。原始生成消息和默认 Connect 的有限 HTTP 对照只验证选定属性，零值判定、有界序列化及存在性连接仍未抽取或证明。[文件请求 JSON](../sandbox-guest-runtime/src/file_protocol/request_json.rs)另增加未知字段丢弃前的字符串/深度校验、重复已知字段拒绝、借用数值词法到精确 uint32 的对应、扫描/解码临时空间与原输入预算的连接义务；尚未抽取或证明，有限 Go 请求对照只比较指定解码值与拒绝分类，裸指数词法到五种文件消息的等长兼容转换、按需正文副本、每段数字只扫描一次和原位置保持也是新增未证明义务；[JSON 诊断](../sandbox-guest-runtime/src/file_protocol/diagnosis.rs)及[拒绝编码](../sandbox-guest-service/src/file_rpc_response/rejection/json.rs)另增加原 token/字段顺序到首个失败、UTF-8/UTF-16/行列及原片段、双解码器分歧不误报、Debug 隐私、构建相关前缀及 Go 引号/JSON 转义到完整文本的自有义务；有界工作区、诊断副本、原错误/正文副本的容量及期限连接尚未抽取或证明。固定 SDK 与合成属性通过不证明真实文件操作、DAC、整个服务或系统正确。
+文件[一元编解码](../crates/guest/runtime/src/file_protocol.rs)及[授权路径解析](../crates/guest/service/src/files.rs)尚未抽取或证明。共享 JSON 解析/有界输出和 Basic/路径辅助函数供命令、文件两端复用，工程回归核对原命令行为；纯来宾核心未修改。字段缺省/精度、编码预算、账号选择、路径展开、授权快照到实际 I/O 的连接均须在 #101 后续证明；属性编码现改为原默认 protobuf JSON 的标量零值/空集合省略，同时保留 optional epoch/空链接和元数据空值，历史合成属性结果不能背书该新编码。原始生成消息和默认 Connect 的有限 HTTP 对照只验证选定属性，零值判定、有界序列化及存在性连接仍未抽取或证明。[文件请求 JSON](../crates/guest/runtime/src/file_protocol/request_json.rs)另增加未知字段丢弃前的字符串/深度校验、重复已知字段拒绝、借用数值词法到精确 uint32 的对应、扫描/解码临时空间与原输入预算的连接义务；尚未抽取或证明，有限 Go 请求对照只比较指定解码值与拒绝分类，裸指数词法到五种文件消息的等长兼容转换、按需正文副本、每段数字只扫描一次和原位置保持也是新增未证明义务；[JSON 诊断](../crates/guest/runtime/src/file_protocol/diagnosis.rs)及[拒绝编码](../crates/guest/service/src/file_rpc_response/rejection/json.rs)另增加原 token/字段顺序到首个失败、UTF-8/UTF-16/行列及原片段、双解码器分歧不误报、Debug 隐私、构建相关前缀及 Go 引号/JSON 转义到完整文本的自有义务；有界工作区、诊断副本、原错误/正文副本的容量及期限连接尚未抽取或证明。固定 SDK 与合成属性通过不证明真实文件操作、DAC、整个服务或系统正确。
 
-新增[真实一元文件端口](../sandbox-guest-runtime/src/filesystem/mod.rs)、账户显示反查及[阻塞文件所有权](../sandbox-guest-service/src/file_io.rs)只有工程回归与固定参考对照，尚未抽取或证明。链接解析与实际 inode/FD、Go 属性对应、遍历/暂存/结果预算、非原子副作用与错误、原授权到派发/完成、取消后容量及结果保留均是新增自有义务，不整体列为外部前提。一元请求编排新增准入到账户/路径/I/O 的同一责任、较早绝对期限、阻塞队列到期检查和返回结果/分类错误的保留义务；账户阻塞取消后原授权仍须有效，已经开始的操作不能因等待超时被解释为未发生。[一元响应](../sandbox-guest-service/src/file_rpc_response.rs)另增加有界 JSON 扩容、原结果到正文/副本/编码失败对象的同一容量、编码 worker 取消收尾和原有效期限的对应义务；与上传共用的 payload 分块源仍未证明。共享纯协议可移植测试及有限 Connect 传输对照不证明完整 protobuf/SDK/服务等价。[一元准入](../sandbox-guest-service/src/file_rpc_requests.rs)新增全头预算、鉴权锁等待、完整 framing 到有界收集、阻塞解码取消/到期、解析结果到文件责任及 Connect 毫秒期限的对应义务；纯 Go 解析投影不证明整个协议实现。[Basic 前置查询](../sandbox-guest-service/src/file_io/rpc/preflight.rs)新增显式/缺省查询顺序、同一账户与设置不可替换、文件槽位提前持有并贯通解码、取消查询保留授权，以及 Basic 临时解码缓冲清零的自有义务；原 Go BasicAuth 有限向量不证明 authn/账户/HTTP 中间件等价。[账户拒绝响应](../sandbox-guest-service/src/file_rpc_response/rejection.rs)另增加实际缺失观察到正确阶段/文本的对应、默认账户不重解析 Basic、与原成功响应共用有界编码及失败/字节副本所有权的义务；Go authn/Connect 原库 HTTP 对照只覆盖指定 JSON 失败，不证明账户来源或整套认证。[一元版本/超时拒绝](../sandbox-guest-service/src/file_rpc_requests/tests/headers.rs)新增第一字段选择、有效期限先收紧、版本错误优先于超时语法错误、Go 引号与 JSON 转义组合、有界诊断到原响应责任的自有义务；指定 HTTP 对照和 Linux 静态检查不是完整协议证明。前序账户/文件及头拒绝连接已有 #408/#409 Linux CI 证据。[共享一元 HTTP 编排](../sandbox-guest-service/src/file_rpc_http.rs)新增精确路径到唯一操作、准备/执行的不可替换交接、协议选择与 Basic 查询的拒绝顺序、共享池及返回失败/字节副本的责任、JSON charset 到实际回复头的对应义务；MIME 类型小写修正和有限原库对照不是完整解析或协议证明。新增编排及 SDK 迁移已有测试清单所列精确提交的 Linux CI 证据；后续候选分别验证，这些实现均尚无证明。系统调用、目录变更、xattr、线程池和序列化的实际连接另须最小外部合同。纯来宾核心和历史已证明 Rust 未改，旧定理不覆盖这些新增实现；组件对照也不证明 POSIX/ACL 隔离或整套部署系统。 Stat/MakeDir/Move 新增[失败观察](../sandbox-guest-runtime/src/filesystem/failure.rs)与[固定错误编码](../sandbox-guest-service/src/file_rpc_response/io.rs)：原 syscall 阶段/errno/路径到公开文本的对应、最多双路径预算、阻塞结果到原槽位和较早期限的保留、已发生部分效果不重放均是新增自有义务，尚未抽取或证明；受控 errno 格式向量与未执行的原 Go 方法对照不证明权限、磁盘满或所有文件竞争。ListDir 新增原组件路径解析/中间预算、循环诊断优先级、根 lstat 及条目消失/失败顺序、实际失败与已解析根的双路径对应、遍历错误丢弃已有结果、带角色上下文到有界错误编码的义务；指定文件替换交错与有限格式向量不证明全部文件系统并发，也不将这些自有逻辑移入外部假设。Remove 新增原失败阶段/errno、首次递归错误、读失败/最终删除优先级、原始路径逐层拼接和嵌套读取名称对应的义务；活动帧诊断预算、超限保留部分效果、固定 inode 重读与响应所有权连接均未抽取或证明。可移植格式测试及受控 Linux 故障点不证明完整 Go 竞争等价，旧定理不能背书新增删除实现。[一元 gzip 成功响应](../sandbox-guest-service/src/file_rpc_response/compression.rs)另新增精确第一字段协商到不可替换 Ready、原 JSON/压缩双预算、编码工作区到实际峰值、原 worker 取消/期限及字节副本到容量释放的义务；错误保持 identity、失败后不重放副作用和最终压缩长度到 HTTP 头的连接均未抽取或证明。有限原库 HTTP 对照不证明完整协议或压缩算法等价。[一元请求 gzip](../sandbox-guest-service/src/file_rpc_requests/compression.rs)新增原始 framing 完成到解压再到 JSON/派发的顺序、双载荷与块/工作区预算、空输入和拼接成员的完成判断、Header/Body 故障事实、实际读取/输出前取消及排队 worker 责任保留的义务；gzip 请求到响应编码的协商和 SDK 构造选项到实际压缩流的连接尚未抽取或证明。有限原库对照和合成客户端探针不证明完整端点等价。[一元 gzip 错误响应](../sandbox-guest-service/src/file_rpc_response/rejection/compression.rs)另增加真实 Header/Body 故障到受控公开诊断、零正文及未知/预算错误不误映射、同一原期限/容量到编码失败与最后副本释放的义务；有限原 Connect HTTP 错误对照和原 SDK 错误解析器探针不证明完整 gzip、文件端点或协议等价，新增映射尚未抽取或证明。[未知请求压缩拒绝](../sandbox-guest-service/src/file_rpc_requests/selection.rs)另有完整头预算到受控诊断副本、第一值与不规范化规则、有效超时先收紧及压缩/版本/超时/账户错误顺序、原字节到 Go 引号/JSON 和固定 501 的自有对应义务；迁移到 decode 后的原槽位/期限连接未抽取或证明，有限 HTTP 向量不证明其他协议或整个 handler 等价。一元 PathExpansion 接线另新增同次账户/默认上下文到准确诊断、Move 双路径先于文件派发、预算失败不误映射、原用户名到有界 Connect JSON 及原槽位/期限的义务；固定 permissions/Connect 的有限 HTTP 对照不证明账户来源、完整协议或整个服务相容，这些新增实现尚未抽取或证明。
+新增[真实一元文件端口](../crates/guest/runtime/src/filesystem/mod.rs)、账户显示反查及[阻塞文件所有权](../crates/guest/service/src/file_io.rs)只有工程回归与固定参考对照，尚未抽取或证明。链接解析与实际 inode/FD、Go 属性对应、遍历/暂存/结果预算、非原子副作用与错误、原授权到派发/完成、取消后容量及结果保留均是新增自有义务，不整体列为外部前提。一元请求编排新增准入到账户/路径/I/O 的同一责任、较早绝对期限、阻塞队列到期检查和返回结果/分类错误的保留义务；账户阻塞取消后原授权仍须有效，已经开始的操作不能因等待超时被解释为未发生。[一元响应](../crates/guest/service/src/file_rpc_response.rs)另增加有界 JSON 扩容、原结果到正文/副本/编码失败对象的同一容量、编码 worker 取消收尾和原有效期限的对应义务；与上传共用的 payload 分块源仍未证明。共享纯协议可移植测试及有限 Connect 传输对照不证明完整 protobuf/SDK/服务等价。[一元准入](../crates/guest/service/src/file_rpc_requests.rs)新增全头预算、鉴权锁等待、完整 framing 到有界收集、阻塞解码取消/到期、解析结果到文件责任及 Connect 毫秒期限的对应义务；纯 Go 解析投影不证明整个协议实现。[Basic 前置查询](../crates/guest/service/src/file_io/rpc/preflight.rs)新增显式/缺省查询顺序、同一账户与设置不可替换、文件槽位提前持有并贯通解码、取消查询保留授权，以及 Basic 临时解码缓冲清零的自有义务；原 Go BasicAuth 有限向量不证明 authn/账户/HTTP 中间件等价。[账户拒绝响应](../crates/guest/service/src/file_rpc_response/rejection.rs)另增加实际缺失观察到正确阶段/文本的对应、默认账户不重解析 Basic、与原成功响应共用有界编码及失败/字节副本所有权的义务；Go authn/Connect 原库 HTTP 对照只覆盖指定 JSON 失败，不证明账户来源或整套认证。[一元版本/超时拒绝](../crates/guest/service/src/file_rpc_requests/tests/headers.rs)新增第一字段选择、有效期限先收紧、版本错误优先于超时语法错误、Go 引号与 JSON 转义组合、有界诊断到原响应责任的自有义务；指定 HTTP 对照和 Linux 静态检查不是完整协议证明。前序账户/文件及头拒绝连接已有 #408/#409 Linux CI 证据。[共享一元 HTTP 编排](../crates/guest/service/src/file_rpc_http.rs)新增精确路径到唯一操作、准备/执行的不可替换交接、协议选择与 Basic 查询的拒绝顺序、共享池及返回失败/字节副本的责任、JSON charset 到实际回复头的对应义务；MIME 类型小写修正和有限原库对照不是完整解析或协议证明。新增编排及 SDK 迁移已有测试清单所列精确提交的 Linux CI 证据；后续候选分别验证，这些实现均尚无证明。系统调用、目录变更、xattr、线程池和序列化的实际连接另须最小外部合同。纯来宾核心和历史已证明 Rust 未改，旧定理不覆盖这些新增实现；组件对照也不证明 POSIX/ACL 隔离或整套部署系统。 Stat/MakeDir/Move 新增[失败观察](../crates/guest/runtime/src/filesystem/failure.rs)与[固定错误编码](../crates/guest/service/src/file_rpc_response/io.rs)：原 syscall 阶段/errno/路径到公开文本的对应、最多双路径预算、阻塞结果到原槽位和较早期限的保留、已发生部分效果不重放均是新增自有义务，尚未抽取或证明；受控 errno 格式向量与未执行的原 Go 方法对照不证明权限、磁盘满或所有文件竞争。ListDir 新增原组件路径解析/中间预算、循环诊断优先级、根 lstat 及条目消失/失败顺序、实际失败与已解析根的双路径对应、遍历错误丢弃已有结果、带角色上下文到有界错误编码的义务；指定文件替换交错与有限格式向量不证明全部文件系统并发，也不将这些自有逻辑移入外部假设。Remove 新增原失败阶段/errno、首次递归错误、读失败/最终删除优先级、原始路径逐层拼接和嵌套读取名称对应的义务；活动帧诊断预算、超限保留部分效果、固定 inode 重读与响应所有权连接均未抽取或证明。可移植格式测试及受控 Linux 故障点不证明完整 Go 竞争等价，旧定理不能背书新增删除实现。[一元 gzip 成功响应](../crates/guest/service/src/file_rpc_response/compression.rs)另新增精确第一字段协商到不可替换 Ready、原 JSON/压缩双预算、编码工作区到实际峰值、原 worker 取消/期限及字节副本到容量释放的义务；错误保持 identity、失败后不重放副作用和最终压缩长度到 HTTP 头的连接均未抽取或证明。有限原库 HTTP 对照不证明完整协议或压缩算法等价。[一元请求 gzip](../crates/guest/service/src/file_rpc_requests/compression.rs)新增原始 framing 完成到解压再到 JSON/派发的顺序、双载荷与块/工作区预算、空输入和拼接成员的完成判断、Header/Body 故障事实、实际读取/输出前取消及排队 worker 责任保留的义务；gzip 请求到响应编码的协商和 SDK 构造选项到实际压缩流的连接尚未抽取或证明。有限原库对照和合成客户端探针不证明完整端点等价。[一元 gzip 错误响应](../crates/guest/service/src/file_rpc_response/rejection/compression.rs)另增加真实 Header/Body 故障到受控公开诊断、零正文及未知/预算错误不误映射、同一原期限/容量到编码失败与最后副本释放的义务；有限原 Connect HTTP 错误对照和原 SDK 错误解析器探针不证明完整 gzip、文件端点或协议等价，新增映射尚未抽取或证明。[未知请求压缩拒绝](../crates/guest/service/src/file_rpc_requests/selection.rs)另有完整头预算到受控诊断副本、第一值与不规范化规则、有效超时先收紧及压缩/版本/超时/账户错误顺序、原字节到 Go 引号/JSON 和固定 501 的自有对应义务；迁移到 decode 后的原槽位/期限连接未抽取或证明，有限 HTTP 向量不证明其他协议或整个 handler 等价。一元 PathExpansion 接线另新增同次账户/默认上下文到准确诊断、Move 双路径先于文件派发、预算失败不误映射、原用户名到有界 Connect JSON 及原槽位/期限的义务；固定 permissions/Connect 的有限 HTTP 对照不证明账户来源、完整协议或整个服务相容，这些新增实现尚未抽取或证明。
 
-新增[流式文件 I/O](../sandbox-guest-runtime/src/filesystem/transfer.rs)和[传输所有权](../sandbox-guest-service/src/file_transfer.rs)已有单文件 Linux 组件及原 SDK 测试路由检查，未抽取或证明。原 `Transfer` 的输入/实际写入计费被接到真实 FD，但纯来宾核心源码未改，原抽取试验不覆盖这个连接。待证义务包括短写量到真实副作用、完整输入/元数据到成功、取消/期限与晚到回复、块释放到背压/容量、原授权到实际阻塞工作结束，以及打开后 FD 与可变路径的区别。xattr、内核读写、异步通道/取消和内存分配须逐项最小外部合同；历史控制器定理不能背书新增适配或整个 HTTP 服务。
+新增[流式文件 I/O](../crates/guest/runtime/src/filesystem/transfer.rs)和[传输所有权](../crates/guest/service/src/file_transfer.rs)已有单文件 Linux 组件及原 SDK 测试路由检查，未抽取或证明。原 `Transfer` 的输入/实际写入计费被接到真实 FD，但纯来宾核心源码未改，原抽取试验不覆盖这个连接。待证义务包括短写量到真实副作用、完整输入/元数据到成功、取消/期限与晚到回复、块释放到背压/容量、原授权到实际阻塞工作结束，以及打开后 FD 与可变路径的区别。xattr、内核读写、异步通道/取消和内存分配须逐项最小外部合同；历史控制器定理不能背书新增适配或整个 HTTP 服务。
 
-[HTTP 方法拒绝](../sandbox-guest-service/src/file_rpc_response/method.rs)新增显式账户前置工作到非 POST 判定、协议/正文拒绝顺序、空回复与 HEAD 头差异、原授权释放及双槽位/期限保留的连接义务，未抽取或证明。固定 Go HTTP 对照只检查有限方法与头组合，不背书正式 HTTP 服务器、其他媒体类型或完整服务；历史纯核心/文件编码证明不覆盖该分支。
+[HTTP 方法拒绝](../crates/guest/service/src/file_rpc_response/method.rs)新增显式账户前置工作到非 POST 判定、协议/正文拒绝顺序、空回复与 HEAD 头差异、原授权释放及双槽位/期限保留的连接义务，未抽取或证明。固定 Go HTTP 对照只检查有限方法与头组合，不背书正式 HTTP 服务器、其他媒体类型或完整服务；历史纯核心/文件编码证明不覆盖该分支。
 
-[一元令牌拒绝回执](../sandbox-guest-service/src/file_rpc_response/token.rs)新增实际 Session 拒绝到外层数字 401 JSON、HEAD 完整预算/正文抑制、原请求槽位/期限与最后字节副本及失败对象的连接义务。令牌接受谓词、受保护初始化及纯核心不变；重复头/初始化前严格拒绝不能用原 Go 已初始化首字段对照背书。回执和 Linux/SDK 组合尚未抽取或证明，不把固定消息或协议测试当作全鉴权证明。
+[一元令牌拒绝回执](../crates/guest/service/src/file_rpc_response/token.rs)新增实际 Session 拒绝到外层数字 401 JSON、HEAD 完整预算/正文抑制、原请求槽位/期限与最后字节副本及失败对象的连接义务。令牌接受谓词、受保护初始化及纯核心不变；重复头/初始化前严格拒绝不能用原 Go 已初始化首字段对照背书。回执和 Linux/SDK 组合尚未抽取或证明，不把固定消息或协议测试当作全鉴权证明。
 
-[正式来宾入口](../sandbox-guest-service/src/daemon.rs)新增配置字节上限到原组件预算、必需/未知/重复字段拒绝、当前有效 UID 与私有输入、独立普通/控制池、同一 VM/服务编号与 Session 到全部路由、一次启动期限、先装配后监听和传输停机边界的自有义务；[启动文件端口](../sandbox-guest-runtime/src/startup_files.rs)另新增原目录 FD 遍历、祖先/最终对象权限与身份、NOFOLLOW/NONBLOCK 和类型拒绝义务。入口及新增 Serde 解码尚未抽取或证明，构造/静态检查不证明机器资源足够、实际模板安装或全部后台工作已停止。Rustix/Linux、文件锁/持久存储、serde_json、MMDS 来源、MIME/TZif 材料、Tokio/Hyper 与可信 root/owner 仍须分别建立最小外部合同。线程栈乘法界不等同总 RSS 上界，worker 路径检查不等同二进制摘要见证。原已证明 Rust、LLBC/Lean 未改，旧定理不覆盖本次配置、文件和异步装配。
+[正式来宾入口](../crates/guest/service/src/daemon.rs)新增配置字节上限到原组件预算、必需/未知/重复字段拒绝、当前有效 UID 与私有输入、独立普通/控制池、同一 VM/服务编号与 Session 到全部路由、一次启动期限、先装配后监听和传输停机边界的自有义务；[启动文件端口](../crates/guest/runtime/src/startup_files.rs)另新增原目录 FD 遍历、祖先/最终对象权限与身份、NOFOLLOW/NONBLOCK 和类型拒绝义务。入口及新增 Serde 解码尚未抽取或证明，构造/静态检查不证明机器资源足够、实际模板安装或全部后台工作已停止。Rustix/Linux、文件锁/持久存储、serde_json、MMDS 来源、MIME/TZif 材料、Tokio/Hyper 与可信 root/owner 仍须分别建立最小外部合同。线程栈乘法界不等同总 RSS 上界，worker 路径检查不等同二进制摘要见证。原已证明 Rust、LLBC/Lean 未改，旧定理不覆盖本次配置、文件和异步装配。
 
-[持久服务会话](../sandbox-guest-runtime/src/pid_claims/session.rs)将原 PID 图像升级为 v2，并复用原写入/校验/同步/毒化路径。新增有界非零编号、跨重开单调性、未知或丢失结果不回收、耗尽不回绕、会话与 PID 共享毒化，以及旧格式拒绝而不重建的自有义务；上述新版 runtime 和启动分配连接尚未抽取或证明，旧位图测试或模型不背书新增计数字段。fsync、文件锁、存储不回滚和等待者取消仍为对应外部前提；软件故障点只提供测试证据。未修改原已证明 Rust 或 LLBC/Lean。
+[持久服务会话](../crates/guest/runtime/src/pid_claims/session.rs)将原 PID 图像升级为 v2，并复用原写入/校验/同步/毒化路径。新增有界非零编号、跨重开单调性、未知或丢失结果不回收、耗尽不回绕、会话与 PID 共享毒化，以及旧格式拒绝而不重建的自有义务；上述新版 runtime 和启动分配连接尚未抽取或证明，旧位图测试或模型不背书新增计数字段。fsync、文件锁、存储不回滚和等待者取消仍为对应外部前提；软件故障点只提供测试证据。未修改原已证明 Rust 或 LLBC/Lean。
 
-[worker 指纹](../sandbox-guest-runtime/src/artifact.rs)及配置 v2 增加期望版本/摘要的受信任来源、同一 FD 的固定缓冲/精确长度与摘要核对、原期限及先核对后读取 MMDS/状态的连接义务。版本常量复用到原 PID 格式头与 worker 握手断言，持久格式/握手字节未变；版本报告只标识编译接口，不证明源码出处或已安装字节。上述新增 runtime/service 代码尚未抽取或证明；SHA-256、文件系统观察、可信安装在服务生命周期内不变及随后按路径 exec 的关系仍是显式外部前提。有限增长/截断/取消测试不证明任意并发文件快照，旧纯核心及历史 LLBC/Lean 不背书该启动校验。
+[worker 指纹](../crates/guest/runtime/src/artifact.rs)及配置 v2 增加期望版本/摘要的受信任来源、同一 FD 的固定缓冲/精确长度与摘要核对、原期限及先核对后读取 MMDS/状态的连接义务。版本常量复用到原 PID 格式头与 worker 握手断言，持久格式/握手字节未变；版本报告只标识编译接口，不证明源码出处或已安装字节。上述新增 runtime/service 代码尚未抽取或证明；SHA-256、文件系统观察、可信安装在服务生命周期内不变及随后按路径 exec 的关系仍是显式外部前提。有限增长/截断/取消测试不证明任意并发文件快照，旧纯核心及历史 LLBC/Lean 不背书该启动校验。
 
 [来宾产物准备](../tools/prepare_guest.py)及[清单消费](../tools/guest_artifacts.py)增加精确 Git 归档/工具配方到实际构建、原输入锁到双二进制版本、同一文件观察/复制/同步到摘要、外部受保护 manifest pin 到后续消费，以及失败/超期/发布不确定的连接义务。实现和有限工具测试不构成源码到机器码对应证明，也不验证编译器、链接器、构建镜像、Python/Git、文件系统、原生库或完整内存/磁盘峰值。新工具尚未在真实 Linux 运行原 release 配方或连接受保护模板安装；构建替身不背书这些未执行项。未修改已证明 Rust、LLBC/Lean，旧定理不覆盖新 Python 适配或其模板组合。
 
 
 [模板 Rust 安装连接](../tools/template_guest.py)新增独立 profile pin 到安装副本、实际 daemon check 到再次指纹校验、已消费的新 VM 标记到只执行一次 initialize，以及候选状态/原暂存恢复到同一 TemplateBinding.guest 的连接义务。普通文件副本、实际 shell 控制流与故障替身测试不构成真实 daemon/BusyBox/文件系统持久化、镜像 ABI 或 KVM 证明。重命名及 sync 后不得因缺失 PID 文件重新制备是自有控制要求；内核/文件系统、可信新镜像、私有运行盘、MMDS 身份不变及来宾 root/旧盘回滚排除仍为外部前提。未修改已证明 Rust、抽取或 LLBC/Lean；这些 Python/boot 连接尚未证明。 [自助监督接线](../tools/template_build_guest.py)另增加受保护 profile 到原 SQLite 配置摘要、完整源码审计到运行材料子集、同一上传 inode/期限到候选拒绝、原候选恢复到相同 guest 身份的连接义务。SDK 异步取消/连接释放、普通文件读取线程及实际挂载/来宾启动仍属外部实现依赖；本地组件和回环实测不构成证明，也未修改已证明 Rust 或继承其结论。
 
-[正常启动状态装配](../sandbox-guest-service/src/startup.rs)新增可信 VM/模板 ID 的有界校验、域分离与长度分帧摘要、同绑定正常 open、未初始化 Session 与元数据身份钉住、令牌轮换不更换 PID 绑定，以及启动绝对期限/单名额/阻塞结果析构顺序义务；均尚未抽取或证明。元数据来源真实性和 VM ID 不复用、SHA-256、目录来源、原 PID 文件与 fsync、Tokio 排队/取消为显式外部连接前提。有限临时文件/故障点回归不证明服务已部署、有效旧盘回滚防护、启动可中断或整机内存上界。未修改已证明 Rust、LLBC/Lean，也不扩大原定理覆盖。
+[正常启动状态装配](../crates/guest/service/src/startup.rs)新增可信 VM/模板 ID 的有界校验、域分离与长度分帧摘要、同绑定正常 open、未初始化 Session 与元数据身份钉住、令牌轮换不更换 PID 绑定，以及启动绝对期限/单名额/阻塞结果析构顺序义务；均尚未抽取或证明。元数据来源真实性和 VM ID 不复用、SHA-256、目录来源、原 PID 文件与 fsync、Tokio 排队/取消为显式外部连接前提。有限临时文件/故障点回归不证明服务已部署、有效旧盘回滚防护、启动可中断或整机内存上界。未修改已证明 Rust、LLBC/Lean，也不扩大原定理覆盖。
 
-[有界 HTTP/1 监听](../sandbox-guest-service/src/listener.rs)新增接受连接到任务准入、解析头部前的容量限制、完成回收、原连接期限跨 keep-alive/正文/响应保持、关闭传输与实际工作责任分离、单连接异常隔离及停机排空的自有义务，尚未抽取或证明。Hyper/Tokio 的解析、计时、取消和实际 socket 行为仍须最小外部合同；缓冲参数、回环测试和连接峰值计数不证明整个服务的内存上界或部署正确。纯核心及历史已证明 Rust 未改，旧定理不覆盖此监听组件。
+[有界 HTTP/1 监听](../crates/guest/service/src/listener.rs)新增接受连接到任务准入、解析头部前的容量限制、完成回收、原连接期限跨 keep-alive/正文/响应保持、关闭传输与实际工作责任分离、单连接异常隔离及停机排空的自有义务，尚未抽取或证明。Hyper/Tokio 的解析、计时、取消和实际 socket 行为仍须最小外部合同；缓冲参数、回环测试和连接峰值计数不证明整个服务的内存上界或部署正确。纯核心及历史已证明 Rust 未改，旧定理不覆盖此监听组件。
 
 监听配置校验另增加固定 Hyper 两组头解析数组的计数乘法与合计字节可表示性、原字节缓冲上界检查；该自有拒绝逻辑及其与固定解析器存储布局的对应尚未抽取或证明。构造回归不执行极值分配，不证明分配可成功、全连接总量或整机 RSS。原已证明 Rust、LLBC 与 Lean 未改。
 
 #552 对上述未证明监听器增加正文提前放弃观察、响应禁止复用，以及写入结束后的有界原始输入清理。原 `buffer_bytes`/`header_timeout` 和绝对连接期限共同约束收尾，原连接名额持有到清理结束；这些是新增自有实现义务，不能仅靠信任 Hyper/Tokio 宣称成立。确定性连接测试和固定 SDK 经原生产网关处理器、真实 stdio relay、原 CommandHttp 的回归属于工程证据；受控授权来源和命名空间放置、未实跑的完整 VM/TLS/外部代理，以及任意网络故障分别保留为缺口。此次不修改已证明纯核心、锁文件、抽取物、Lean 或 Charon/Aeneas；原基线证明不覆盖新增收尾逻辑。
 
 
-[顺序批量编排](../sandbox-guest-service/src/file_transfer/batch.rs)和一次账户/defaults 快照解析另增加请求级授权、容量及期限共享、排他 part 借用、路径判重、累计正文/结果预算、失败后不可继续和正常结束证据的自有连接。实现已有 Linux 批量回归，尚未证明；单文件测试或原纯核心结论不覆盖该组合，HTTP/MIME 解析及正式服务仍是后续义务。
+[顺序批量编排](../crates/guest/service/src/file_transfer/batch.rs)和一次账户/defaults 快照解析另增加请求级授权、容量及期限共享、排他 part 借用、路径判重、累计正文/结果预算、失败后不可继续和正常结束证据的自有连接。实现已有 Linux 批量回归，尚未证明；单文件测试或原纯核心结论不覆盖该组合，HTTP/MIME 解析及正式服务仍是后续义务。
 
-[增量 multipart/MIME 解码](../sandbox-guest-runtime/src/multipart/mod.rs)已有本地可移植测试和固定 Go 标准库对照，未抽取或证明。新增义务包括跨块边界与字节前缀、原始/解码计费、UTF-8/续段参数、错误后不可复用以及有效结束到批次成功的连接。明确拒绝 Go 可误作 EOF 成功的 MIME 头截断，不能沿用纯 `Transfer` 或历史控制器定理覆盖解析器。其与 HTTP 传输、账户授权、实际文件副作用及请求总预算的组合见下项，尚未证明。
+[增量 multipart/MIME 解码](../crates/guest/runtime/src/multipart/mod.rs)已有本地可移植测试和固定 Go 标准库对照，未抽取或证明。新增义务包括跨块边界与字节前缀、原始/解码计费、UTF-8/续段参数、错误后不可复用以及有效结束到批次成功的连接。明确拒绝 Go 可误作 EOF 成功的 MIME 头截断，不能沿用纯 `Transfer` 或历史控制器定理覆盖解析器。其与 HTTP 传输、账户授权、实际文件副作用及请求总预算的组合见下项，尚未证明。
 
-[multipart 到上传批次的连接](../sandbox-guest-service/src/file_transfer/batch/multipart.rs)已实现，真实文件/固定 SDK 组合已有原提交 Linux 组件证据，后续候选仍须重跑。它增加原授权/容量/期限跨 parser、HTTP frame 和实际 I/O 的所有权链；End 与 HTTP EOF/长度的联合判据、QP 错误前缀、未知字段/尾部预算以及取消后的资源保留均是新的自有义务。该组合未抽取或证明，之前解码器/单文件/批次测试和 `Transfer` 抽取不能代为背书；HTTP 库的先行分配和响应序列化/发送仍须最小外部合同及独立计费。
+[multipart 到上传批次的连接](../crates/guest/service/src/file_transfer/batch/multipart.rs)已实现，真实文件/固定 SDK 组合已有原提交 Linux 组件证据，后续候选仍须重跑。它增加原授权/容量/期限跨 parser、HTTP frame 和实际 I/O 的所有权链；End 与 HTTP EOF/长度的联合判据、QP 错误前缀、未知字段/尾部预算以及取消后的资源保留均是新的自有义务。该组合未抽取或证明，之前解码器/单文件/批次测试和 `Transfer` 抽取不能代为背书；HTTP 库的先行分配和响应序列化/发送仍须最小外部合同及独立计费。
 
-[gzip 编解码组件](../sandbox-guest-runtime/src/gzip/mod.rs)新增头部预检、DEFLATE/CRC32 外部库连接、逐段结束与真实源 EOF、编码/展开预算及失败前缀义务。已有本地组件和固定 Go 对照，现已连接下述 HTTP/文件批次，未抽取或证明；`flate2`/`zlib-rs`/`crc32fast` 及调用者缓冲/期限/授权所有权仍须外部合同和组合连接。原纯来宾核心及历史已证明 Rust 未改变，旧定理不覆盖本模块或依赖实现。
+[gzip 编解码组件](../crates/guest/runtime/src/gzip/mod.rs)新增头部预检、DEFLATE/CRC32 外部库连接、逐段结束与真实源 EOF、编码/展开预算及失败前缀义务。已有本地组件和固定 Go 对照，现已连接下述 HTTP/文件批次，未抽取或证明；`flate2`/`zlib-rs`/`crc32fast` 及调用者缓冲/期限/授权所有权仍须外部合同和组合连接。原纯来宾核心及历史已证明 Rust 未改变，旧定理不覆盖本模块或依赖实现。
 
-[HTTP gzip worker](../sandbox-guest-service/src/upload_body/mod.rs)与[文件连接](../sandbox-guest-service/src/file_transfer/batch/gzip.rs)复用原批次，新增压缩头到文件打开的先后关系、压缩长度/展开预算、阻塞解压/实际文件两个任务的原授权守卫、Bytes 最后副本释放到下一读取、取消后的实际退出以及 raw/multipart 不同 metadata 完成点。共享 HTTP 帧校验重构和该所有权连接均未抽取/证明；可移植测试已有本地运行，Linux 授权/文件和合成压缩 POST＋固定 SDK 回读待验证，不能用组件测试或纯 `Transfer` 定理代替组合义务。
+[HTTP gzip worker](../crates/guest/service/src/upload_body/mod.rs)与[文件连接](../crates/guest/service/src/file_transfer/batch/gzip.rs)复用原批次，新增压缩头到文件打开的先后关系、压缩长度/展开预算、阻塞解压/实际文件两个任务的原授权守卫、Bytes 最后副本释放到下一读取、取消后的实际退出以及 raw/multipart 不同 metadata 完成点。共享 HTTP 帧校验重构和该所有权连接均未抽取/证明；可移植测试已有本地运行，Linux 授权/文件和合成压缩 POST＋固定 SDK 回读待验证，不能用组件测试或纯 `Transfer` 定理代替组合义务。
 
-[gzip 下载连接](../sandbox-guest-service/src/file_transfer/gzip_download.rs)和[阻塞编码连接](../sandbox-guest-service/src/upload_body/encode.rs)增加同一原授权/容量到实际 open/read/销毁、实际 EOF 而非初始长度、源缓冲与编解码预算、响应 Bytes 最后副本释放及错误不伪装成功的义务。与上传共用的 worker/取消重构及 FD 打开辅助也未抽取或证明。原纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不背书这些连接；可移植测试与 Linux 交叉检查不等于 Linux 组合或系统证明通过。
+[gzip 下载连接](../crates/guest/service/src/file_transfer/gzip_download.rs)和[阻塞编码连接](../crates/guest/service/src/upload_body/encode.rs)增加同一原授权/容量到实际 open/read/销毁、实际 EOF 而非初始长度、源缓冲与编解码预算、响应 Bytes 最后副本释放及错误不伪装成功的义务。与上传共用的 worker/取消重构及 FD 打开辅助也未抽取或证明。原纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不背书这些连接；可移植测试与 Linux 交叉检查不等于 Linux 组合或系统证明通过。
 
-[内容编码选择](../sandbox-guest-runtime/src/file_encoding/mod.rs)和[HTTP 字段连接](../sandbox-guest-service/src/file_encoding.rs)增加原字段字节/重复值、Go 浮点及排序、预算分配和条件回退/Vary 阶段义务，尚未抽取或证明。固定 Go 函数的有限对照是工程证据，不证明解析器对全部输入等价，也不证明请求鉴权/stat/open 顺序或完整 HTTP 服务。纯来宾核心、历史 Rust 与 LLBC/Lean 未改；所移植 Go 排序/浮点辅助和 Rust 十进制转换仍需对应及最小库合同。
+[内容编码选择](../crates/guest/runtime/src/file_encoding/mod.rs)和[HTTP 字段连接](../crates/guest/service/src/file_encoding.rs)增加原字段字节/重复值、Go 浮点及排序、预算分配和条件回退/Vary 阶段义务，尚未抽取或证明。固定 Go 函数的有限对照是工程证据，不证明解析器对全部输入等价，也不证明请求鉴权/stat/open 顺序或完整 HTTP 服务。纯来宾核心、历史 Rust 与 LLBC/Lean 未改；所移植 Go 排序/浮点辅助和 Rust 十进制转换仍需对应及最小库合同。
 
-[下载条件/范围](../sandbox-guest-runtime/src/file_download/mod.rs)与[响应计划](../sandbox-guest-service/src/file_download.rs)增加日期/时区转换、条件优先级、区间整数边界、MIME 线长、头变换和阶段执行义务，尚未抽取或证明。固定 Go 日期/ServeContent 的有限原函数对照只验证所列样例；计划中的文件区间不是已完成读取的证据，seek/read 错误、原授权/容量及响应发送的组合另由执行器承担，仍待完整验收。纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不背书该计划器或第三方 `time` 库。
+[下载条件/范围](../crates/guest/runtime/src/file_download/mod.rs)与[响应计划](../crates/guest/service/src/file_download.rs)增加日期/时区转换、条件优先级、区间整数边界、MIME 线长、头变换和阶段执行义务，尚未抽取或证明。固定 Go 日期/ServeContent 的有限原函数对照只验证所列样例；计划中的文件区间不是已完成读取的证据，seek/read 错误、原授权/容量及响应发送的组合另由执行器承担，仍待完整验收。纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不背书该计划器或第三方 `time` 库。
 
-[本地时区快照](../sandbox-guest-runtime/src/file_download/local_zone.rs)新增输入/块计数预检、不可变解析结果、历史首类型/同名缩写选择、忽略闰秒修正及 POSIX 延伸查询义务。第三方 `tz-rs 0.7.3` 的 TZif/规则解析与内存分配是新增外部实现边界，未抽取或证明；其更严格材料接受范围、真实时区来源和读取预算须在 daemon 装配时继续复核。固定 Go 原加载/查询/HTTP 日期的有限对照属于测试证据，不是任意时区文件等价或形式化证明。纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不背书该快照或新依赖。
+[本地时区快照](../crates/guest/runtime/src/file_download/local_zone.rs)新增输入/块计数预检、不可变解析结果、历史首类型/同名缩写选择、忽略闰秒修正及 POSIX 延伸查询义务。第三方 `tz-rs 0.7.3` 的 TZif/规则解析与内存分配是新增外部实现边界，未抽取或证明；其更严格材料接受范围、真实时区来源和读取预算须在 daemon 装配时继续复核。固定 Go 原加载/查询/HTTP 日期的有限对照属于测试证据，不是任意时区文件等价或形式化证明。纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不背书该快照或新依赖。
 
-[时区文件读取](../sandbox-guest-runtime/src/file_download/local_zone/file.rs)新增打开前配置/路径预算、普通 FD 来源、有限读取/EOF 探测、部分失败不发布与快照独立性义务；Unix open/fstat/read、内存分配、可信路径和模板来源为外部边界。原 `Limits` 校验提取为共享方法，原字节入口拒绝条件保持；适配器与该提取均未抽取/证明。有限文件和故障点测试不能证明并发改写一致性、系统调用可中断、来源真实性或总 RSS；旧定理不背书本实现。
+[时区文件读取](../crates/guest/runtime/src/file_download/local_zone/file.rs)新增打开前配置/路径预算、普通 FD 来源、有限读取/EOF 探测、部分失败不发布与快照独立性义务；Unix open/fstat/read、内存分配、可信路径和模板来源为外部边界。原 `Limits` 校验提取为共享方法，原字节入口拒绝条件保持；适配器与该提取均未抽取/证明。有限文件和故障点测试不能证明并发改写一致性、系统调用可中断、来源真实性或总 RSS；旧定理不背书本实现。
 
-[范围正文执行器](../sandbox-guest-service/src/file_download/stream.rs)、[Linux FD 连接](../sandbox-guest-service/src/file_transfer/identity_download.rs)及[共用阻塞正文任务](../sandbox-guest-service/src/owned_body.rs)新增条件提前结束、准备期/正文期 seek、按计划读取与短读错误、MIME 分段、HEAD 抑制、原期限及最后字节副本到容量释放的义务。共用任务从 gzip 所有权代码抽出，旧路径回归通过仅属工程证据；Linux mtime/同一 FD/原 AuthPermit 组合尚待实跑。这些模块未抽取或证明，不能用纯 `Transfer` 或原历史版本定理覆盖新增执行连接；纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改。
+[范围正文执行器](../crates/guest/service/src/file_download/stream.rs)、[Linux FD 连接](../crates/guest/service/src/file_transfer/identity_download.rs)及[共用阻塞正文任务](../crates/guest/service/src/owned_body.rs)新增条件提前结束、准备期/正文期 seek、按计划读取与短读错误、MIME 分段、HEAD 抑制、原期限及最后字节副本到容量释放的义务。共用任务从 gzip 所有权代码抽出，旧路径回归通过仅属工程证据；Linux mtime/同一 FD/原 AuthPermit 组合尚待实跑。这些模块未抽取或证明，不能用纯 `Transfer` 或原历史版本定理覆盖新增执行连接；纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改。
 
-[下载 MIME](../sandbox-guest-runtime/src/file_mime/mod.rs)新增不可变数据库来源/优先级、Unicode 查表、原始 filename 编码、512 字节签名顺序及配置计费义务；[identity 执行](../sandbox-guest-service/src/file_download/stream.rs)新增条件先于嗅探、忽略读取错误但保留前缀、回绕失败与阻塞取消期间原守卫保留的组合义务。有限固定 Go 对照及本地组件通过只属工程证据，Linux 固定路径/原 FD 和模板来源验证尚待实跑。这些模块未抽取或证明；现有 multipart 参数解析仅开放 crate 内复用，算法未改，纯来宾核心、历史已证明 Rust 与 LLBC/Lean 均未改，旧定理不覆盖新增路径。
+[下载 MIME](../crates/guest/runtime/src/file_mime/mod.rs)新增不可变数据库来源/优先级、Unicode 查表、原始 filename 编码、512 字节签名顺序及配置计费义务；[identity 执行](../crates/guest/service/src/file_download/stream.rs)新增条件先于嗅探、忽略读取错误但保留前缀、回绕失败与阻塞取消期间原守卫保留的组合义务。有限固定 Go 对照及本地组件通过只属工程证据，Linux 固定路径/原 FD 和模板来源验证尚待实跑。这些模块未抽取或证明；现有 multipart 参数解析仅开放 crate 内复用，算法未改，纯来宾核心、历史已证明 Rust 与 LLBC/Lean 均未改，旧定理不覆盖新增路径。
 
-[协商下载](../sandbox-guest-service/src/file_download/stream/negotiated.rs)与[Linux 延迟打开](../sandbox-guest-runtime/src/filesystem/transfer.rs)新增 stat/选择/open 拒绝顺序、旧 metadata 与后续路径变化、单 worker 身份及期限、Vary 阶段、准备期错误响应和 gzip HEAD 消费/发送时机义务。可移植有限故障对照不代表真实 Linux 或完整端点验收；这些新增及重构代码均未抽取或证明。纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖新的文件连接。
+[协商下载](../crates/guest/service/src/file_download/stream/negotiated.rs)与[Linux 延迟打开](../crates/guest/runtime/src/filesystem/transfer.rs)新增 stat/选择/open 拒绝顺序、旧 metadata 与后续路径变化、单 worker 身份及期限、Vary 阶段、准备期错误响应和 gzip HEAD 消费/发送时机义务。可移植有限故障对照不代表真实 Linux 或完整端点验收；这些新增及重构代码均未抽取或证明。纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖新的文件连接。
 
-[下载账户准入](../sandbox-guest-service/src/file_transfer/download.rs)新增账户查询前预留文件槽位、原授权/期限跨阻塞查询与下载 worker 移交、取消后真实退出才释放、账户耗时不退还和原查询路径到 MIME 选择的对应义务。账户/路径失败仍为显式组件错误；Linux 新连接与 SDK 迁移已交叉检查，执行待补。来宾适配未抽取或证明，纯核心、历史已证明 Rust 与 LLBC/Lean 未改，旧结论不覆盖新增组合。
+[下载账户准入](../crates/guest/service/src/file_transfer/download.rs)新增账户查询前预留文件槽位、原授权/期限跨阻塞查询与下载 worker 移交、取消后真实退出才释放、账户耗时不退还和原查询路径到 MIME 选择的对应义务。账户/路径失败仍为显式组件错误；Linux 新连接与 SDK 迁移已交叉检查，执行待补。来宾适配未抽取或证明，纯核心、历史已证明 Rust 与 LLBC/Lean 未改，旧结论不覆盖新增组合。
 
-[下载错误格式化](../sandbox-guest-service/src/file_download/stream/errors.rs)及结构化 Linux errno 新增操作阶段/状态对应、可信解析路径、Go JSON 转义与精确线长、初始范围失败前头部回退，以及错误正文继续持有原授权/容量的义务。有限原 Go 受控错误对照只属工程证据；Linux 真实 errno 与 NUL 适配回归尚待实跑。修改的来宾 runtime/service 均未抽取或证明，纯来宾核心、历史已证明 Rust 和 LLBC/Lean 未改，旧定理不覆盖新增错误响应。
+[下载错误格式化](../crates/guest/service/src/file_download/stream/errors.rs)及结构化 Linux errno 新增操作阶段/状态对应、可信解析路径、Go JSON 转义与精确线长、初始范围失败前头部回退，以及错误正文继续持有原授权/容量的义务。有限原 Go 受控错误对照只属工程证据；Linux 真实 errno 与 NUL 适配回归尚待实跑。修改的来宾 runtime/service 均未抽取或证明，纯来宾核心、历史已证明 Rust 和 LLBC/Lean 未改，旧定理不覆盖新增错误响应。
 
-[上传请求连接](../sandbox-guest-service/src/file_transfer/upload.rs)、[可移植头决策](../sandbox-guest-runtime/src/file_upload.rs)及账户池原期限/所有权重构新增编码预检与账户/metadata/类型的拒绝顺序、单次准入、阻塞查询取消后守卫保持和 raw 实际 EOF 的组合义务。共享 metadata 验证已替换真实写入中的相同校验，MIME 大小写辅助仅开放 crate 内复用；这些来宾实现均未抽取或证明。有限固定 Go 头部对照只属工程证据，Linux 文件/账户取消组合待实跑。纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不覆盖本候选的新增连接。
+[上传请求连接](../crates/guest/service/src/file_transfer/upload.rs)、[可移植头决策](../crates/guest/runtime/src/file_upload.rs)及账户池原期限/所有权重构新增编码预检与账户/metadata/类型的拒绝顺序、单次准入、阻塞查询取消后守卫保持和 raw 实际 EOF 的组合义务。共享 metadata 验证已替换真实写入中的相同校验，MIME 大小写辅助仅开放 crate 内复用；这些来宾实现均未抽取或证明。有限固定 Go 头部对照只属工程证据，Linux 文件/账户取消组合待实跑。纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不覆盖本候选的新增连接。
 
-[上传成功回执](../sandbox-guest-service/src/upload_response.rs)及原 BatchReply 的响应连接新增完成文件效果与响应交付的分离、原槽位/期限延续、最后字节副本释放、精确编码预算和 Go HTTP 成功头对应义务。下载错误转义/计数抽为共用内部函数，UploadResult 只迁移到可移植类型并保留旧路径重导出；原错误对照须一起重跑。这些来宾实现均未抽取或证明，固定 Go 回环 HTTP 只属有限工程证据；Linux 文件池/SDK 连接待实跑。纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖新回执连接。
+[上传成功回执](../crates/guest/service/src/upload_response.rs)及原 BatchReply 的响应连接新增完成文件效果与响应交付的分离、原槽位/期限延续、最后字节副本释放、精确编码预算和 Go HTTP 成功头对应义务。下载错误转义/计数抽为共用内部函数，UploadResult 只迁移到可移植类型并保留旧路径重导出；原错误对照须一起重跑。这些来宾实现均未抽取或证明，固定 Go 回环 HTTP 只属有限工程证据；Linux 文件池/SDK 连接待实跑。纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖新回执连接。
 
-[上传详细错误](../sandbox-guest-runtime/src/filesystem/transfer/upload.rs)及父目录准备重构新增实际操作阶段/路径/errno/xattr 名的准确记录、粗分类兼容、部分写入计数及失败后不重放的连接义务。原输入/预算拒绝仍独立，固定 processFile 的有限故障状态对照只属工程证据，Linux 真实路径与 FD 错误待实跑；文件 I/O 错误响应现接下述组件，其余拒绝映射仍待补。这些来宾模块未抽取或证明，纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不覆盖本候选。
+[上传详细错误](../crates/guest/runtime/src/filesystem/transfer/upload.rs)及父目录准备重构新增实际操作阶段/路径/errno/xattr 名的准确记录、粗分类兼容、部分写入计数及失败后不重放的连接义务。原输入/预算拒绝仍独立，固定 processFile 的有限故障状态对照只属工程证据，Linux 真实路径与 FD 错误待实跑；文件 I/O 错误响应现接下述组件，其余拒绝映射仍待补。这些来宾模块未抽取或证明，纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不覆盖本候选。
 
-[上传错误发送](../sandbox-guest-service/src/upload_response/errors.rs)及请求入口新增实际故障经原 worker/批次传递、阶段/errno/属性名与固定 JSON 对应、原声明长度诊断、编码上界与原槽位/期限延续的义务。错误发送失败不回滚文件，实际 I/O 与响应保留分别持有原责任；这些组合均未抽取或证明，原 Go 受控错误和 HTTP 对照只属工程证据，Linux 文件/SDK 连接待实跑。纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖本候选。
+[上传错误发送](../crates/guest/service/src/upload_response/errors.rs)及请求入口新增实际故障经原 worker/批次传递、阶段/errno/属性名与固定 JSON 对应、原声明长度诊断、编码上界与原槽位/期限延续的义务。错误发送失败不回滚文件，实际 I/O 与响应保留分别持有原责任；这些组合均未抽取或证明，原 Go 受控错误和 HTTP 对照只属工程证据，Linux 文件/SDK 连接待实跑。纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖本候选。
 
-[上传头拒绝](../sandbox-guest-service/src/upload_response/rejection.rs)及共享 metadata 详细验证新增首字段字节/键/偏移保留、单条校验优先于总量、先校验再分配、公开错误与原容量/期限连接的对应义务。旧粗分类入口保持，多个无效 metadata 键的 Go map 顺序不固定；有限原方法/错误表达式和 HTTP 对照不是全请求证明。Linux 连接/SDK 错误解析仍待实跑。纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，来宾适配仍未抽取或证明，旧定理不覆盖这些诊断及响应。
+[上传头拒绝](../crates/guest/service/src/upload_response/rejection.rs)及共享 metadata 详细验证新增首字段字节/键/偏移保留、单条校验优先于总量、先校验再分配、公开错误与原容量/期限连接的对应义务。旧粗分类入口保持，多个无效 metadata 键的 Go map 顺序不固定；有限原方法/错误表达式和 HTTP 对照不是全请求证明。Linux 连接/SDK 错误解析仍待实跑。纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，来宾适配仍未抽取或证明，旧定理不覆盖这些诊断及响应。
 
-[gzip 首头错误](../sandbox-guest-service/src/upload_response/gzip_header.rs)新增真实零字节 EOF 与截断/源/预算失败的区分、首头阶段到固定错误包装及原响应责任的连接义务。编码器及正文解码/校验算法未改变；这些来宾适配未抽取或证明，有限 Go 首头/HTTP 对照不证明完整 gzip 上传，Linux 请求/授权和 SDK 解析组合待实跑。纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不覆盖该新增错误分类。
+[gzip 首头错误](../crates/guest/service/src/upload_response/gzip_header.rs)新增真实零字节 EOF 与截断/源/预算失败的区分、首头阶段到固定错误包装及原响应责任的连接义务。编码器及正文解码/校验算法未改变；这些来宾适配未抽取或证明，有限 Go 首头/HTTP 对照不证明完整 gzip 上传，Linux 请求/授权和 SDK 解析组合待实跑。纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不覆盖该新增错误分类。
 
-[multipart 路径拒绝](../sandbox-guest-service/src/file_transfer/batch.rs)及错误响应新增完成路径的移动/顺序/排除规则、重复前预算与文件未打开、filename 闸门、两遍迭代编码预算及原响应责任的义务。有限原 resolvePath/CustomPart 与 HTTP 对照只属工程证据；路径展开使用注入观察，Linux 文件副作用/授权/SDK 组合待实跑。来宾适配未抽取或证明，纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不覆盖新增错误分类和发送。
+[multipart 路径拒绝](../crates/guest/service/src/file_transfer/batch.rs)及错误响应新增完成路径的移动/顺序/排除规则、重复前预算与文件未打开、filename 闸门、两遍迭代编码预算及原响应责任的义务。有限原 resolvePath/CustomPart 与 HTTP 对照只属工程证据；路径展开使用注入观察，Linux 文件副作用/授权/SDK 组合待实跑。来宾适配未抽取或证明，纯来宾核心、历史已证明 Rust 与 LLBC/Lean 未改，旧定理不覆盖新增错误分类和发送。
 
-[multipart 准备错误](../sandbox-guest-runtime/src/multipart/headers.rs)及原上传入口新增三种零正文读取拒绝的阶段分类、旧粗入口兼容、显式预算与不支持文本的独立处理、500 包装和原发送责任延续义务。MIME 参数/正文解析算法未改，固定标准库方法/HTTP 有限对照仅为工程证据，Linux 请求与 SDK 解析待实跑。来宾适配未抽取或证明；纯核心、历史已证明 Rust、LLBC/Lean 未改，旧结论不覆盖新增分类。
+[multipart 准备错误](../crates/guest/runtime/src/multipart/headers.rs)及原上传入口新增三种零正文读取拒绝的阶段分类、旧粗入口兼容、显式预算与不支持文本的独立处理、500 包装和原发送责任延续义务。MIME 参数/正文解析算法未改，固定标准库方法/HTTP 有限对照仅为工程证据，Linux 请求与 SDK 解析待实跑。来宾适配未抽取或证明；纯核心、历史已证明 Rust、LLBC/Lean 未改，旧结论不覆盖新增分类。
 
-[raw gzip 正文错误](../sandbox-guest-service/src/upload_response/gzip_read.rs)新增请求模式/编码共同限定的失败阶段、已交付解压前缀到写入效果、失败前不完成 metadata、已知诊断与资源/源错误分离以及原错误响应责任的对应义务。gzip 算法和纯核心未改；内存复制目标上的固定 Go 原方法/HTTP 对照只属工程证据，Linux 文件/metadata/SDK 组合待实跑。来宾适配未抽取或证明，历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖新连接。
+[raw gzip 正文错误](../crates/guest/service/src/upload_response/gzip_read.rs)新增请求模式/编码共同限定的失败阶段、已交付解压前缀到写入效果、失败前不完成 metadata、已知诊断与资源/源错误分离以及原错误响应责任的对应义务。gzip 算法和纯核心未改；内存复制目标上的固定 Go 原方法/HTTP 对照只属工程证据，Linux 文件/metadata/SDK 组合待实跑。来宾适配未抽取或证明，历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖新连接。
 
-[multipart framing 诊断](../sandbox-guest-runtime/src/multipart/framing.rs)和[错误发送](../sandbox-guest-service/src/upload_response/multipart_read.rs)新增读取阶段/换行观察、受行预算约束的错误字节、QP 优先级、两遍 Go Quote/JSON 计长、PartEnd 与当前前缀效果、粗入口兼容及原响应责任的对应义务。固定 Go 表/方法与内存观察对照只属工程证据，Linux 文件/metadata/SDK 组合待补。来宾适配未抽取或证明，纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖本候选。
+[multipart framing 诊断](../crates/guest/runtime/src/multipart/framing.rs)和[错误发送](../crates/guest/service/src/upload_response/multipart_read.rs)新增读取阶段/换行观察、受行预算约束的错误字节、QP 优先级、两遍 Go Quote/JSON 计长、PartEnd 与当前前缀效果、粗入口兼容及原响应责任的对应义务。固定 Go 表/方法与内存观察对照只属工程证据，Linux 文件/metadata/SDK 组合待补。来宾适配未抽取或证明，纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖本候选。
 
-[MIME 头观察](../sandbox-guest-runtime/src/multipart/header_error.rs)新增完整物理/逻辑行确定时机、原验证顺序/折叠/键规范化、诊断源字节预算、真实源失败后已有头验证与本地长度/预算/期限事实分离、当前 Part 未创建及旧粗入口分类迁移的对应义务。原 Go/内存文件观察/HTTP 对照仅为工程证据，Linux 文件/SDK 与原响应责任连接待实跑。来宾适配未抽取或证明；纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖新诊断。
+[MIME 头观察](../crates/guest/runtime/src/multipart/header_error.rs)新增完整物理/逻辑行确定时机、原验证顺序/折叠/键规范化、诊断源字节预算、真实源失败后已有头验证与本地长度/预算/期限事实分离、当前 Part 未创建及旧粗入口分类迁移的对应义务。原 Go/内存文件观察/HTTP 对照仅为工程证据，Linux 文件/SDK 与原响应责任连接待实跑。来宾适配未抽取或证明；纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖新诊断。
 
-[QP 诊断与前缀](../sandbox-guest-runtime/src/multipart/quoted_printable.rs)新增详细编码错误、固定物理行/后缀预算、源失败与本地检查事实分离、写入先于诊断、旧粗分类迁移及原响应责任的对应义务。新增固定源读窗口、物理行/折叠缩进/末尾 CR 游标、分段读取提交、最后片段终态和满行错误时机的对应义务。原满行缓冲对齐差异已通过保留实际读取事实消除并转为一致回归；相同源读取事实上的原方法对照不是通用精化关系或全端点证明。Linux 文件/metadata/SDK 连接待实跑；来宾适配未抽取或证明，纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖该行为。
+[QP 诊断与前缀](../crates/guest/runtime/src/multipart/quoted_printable.rs)新增详细编码错误、固定物理行/后缀预算、源失败与本地检查事实分离、写入先于诊断、旧粗分类迁移及原响应责任的对应义务。新增固定源读窗口、物理行/折叠缩进/末尾 CR 游标、分段读取提交、最后片段终态和满行错误时机的对应义务。原满行缓冲对齐差异已通过保留实际读取事实消除并转为一致回归；相同源读取事实上的原方法对照不是通用精化关系或全端点证明。Linux 文件/metadata/SDK 连接待实跑；来宾适配未抽取或证明，纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖该行为。
 
-[multipart 源失败阶段](../sandbox-guest-runtime/src/multipart/framing.rs)及 gzip 错误连接新增 Open/EOF/失败互斥、来源原因与阶段关联、失败后缓冲字节排出、歧义边界的完成点、近似边界最后字节才携带错误、QP/头/写入优先级和 MIME End 后严格排空的对应义务。原内容编码门控、忽略字段的粘滞错误包装、旧粗入口与原响应责任延续均须保留。固定 Go gzip/MIME/QP 与内存文件观察的有限对照只属工程证据；Linux 文件/metadata/SDK 组合待补。来宾适配未抽取或证明，纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧结论不能背书本候选。
+[multipart 源失败阶段](../crates/guest/runtime/src/multipart/framing.rs)及 gzip 错误连接新增 Open/EOF/失败互斥、来源原因与阶段关联、失败后缓冲字节排出、歧义边界的完成点、近似边界最后字节才携带错误、QP/头/写入优先级和 MIME End 后严格排空的对应义务。原内容编码门控、忽略字段的粘滞错误包装、旧粗入口与原响应责任延续均须保留。固定 Go gzip/MIME/QP 与内存文件观察的有限对照只属工程证据；Linux 文件/metadata/SDK 组合待补。来宾适配未抽取或证明，纯来宾核心、历史已证明 Rust、LLBC/Lean 未改，旧结论不能背书本候选。
 
-[忽略字段的 Close](../sandbox-guest-runtime/src/multipart/discard.rs)新增原始读取预留、事件分片与消费位置的对应、固定 QP 预读/物理行预算、编码错误后只丢弃已预读字节、Close 完成与原始 part/请求成功分离、下一 part 阶段及原授权/期限延续义务。有限对照使用 identity 受控读大小或 gzip 实际记录的读取序列，不是全网络分块等价或通用精化证明。Linux 文件/metadata/SDK 与取消组合待实跑；来宾适配未抽取或证明，纯核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖新路径。
+[忽略字段的 Close](../crates/guest/runtime/src/multipart/discard.rs)新增原始读取预留、事件分片与消费位置的对应、固定 QP 预读/物理行预算、编码错误后只丢弃已预读字节、Close 完成与原始 part/请求成功分离、下一 part 阶段及原授权/期限延续义务。有限对照使用 identity 受控读大小或 gzip 实际记录的读取序列，不是全网络分块等价或通用精化证明。Linux 文件/metadata/SDK 与取消组合待实跑；来宾适配未抽取或证明，纯核心、历史已证明 Rust、LLBC/Lean 未改，旧定理不覆盖新路径。
 
-[文件查询绑定](../sandbox-guest-runtime/src/file_query.rs)及[公开错误响应](../sandbox-guest-service/src/file_query.rs)新增完整原始查询/字段预算、部分 URL 解码与固定参数拒绝顺序、字节到文本边界、整数溢出顺序、Go Quote 两遍线长预算及错误字节保留原守卫/期限的对应义务。签名字段解析不构成授权；准入/鉴权已由 FileHttp 接入 GuestHttp 和正式 daemon，仍须证明该组合保持原身份与责任。固定 Go 原绑定函数、http.Error 对照及 Linux SDK 组合的精确工程证据在验收清单维护，不构成证明；来宾适配未抽取或证明，纯核心、历史已证明 Rust 与 LLBC/Lean 未改。
+[文件查询绑定](../crates/guest/runtime/src/file_query.rs)及[公开错误响应](../crates/guest/service/src/file_query.rs)新增完整原始查询/字段预算、部分 URL 解码与固定参数拒绝顺序、字节到文本边界、整数溢出顺序、Go Quote 两遍线长预算及错误字节保留原守卫/期限的对应义务。签名字段解析不构成授权；准入/鉴权已由 FileHttp 接入 GuestHttp 和正式 daemon，仍须证明该组合保持原身份与责任。固定 Go 原绑定函数、http.Error 对照及 Linux SDK 组合的精确工程证据在验收清单维护，不构成证明；来宾适配未抽取或证明，纯核心、历史已证明 Rust 与 LLBC/Lean 未改。
 
-[文件专用鉴权](../sandbox-guest-service/src/session/file_authorization.rs)新增私有原令牌与摘要/defaults 同次提交、候选失败清零、头/查询预算、令牌优先和签名参数表示、恒定时间比较及锁后时钟读取义务；SHA-256/base64 为外部密码原语，不因此证明原冒号拼接格式的元组唯一性。专用许可不能由调用方转换为通用命令授权，绑定的 query/操作和原绝对期限须经下载/上传入口一直移交到原账户/文件/响应所有权。会话可移植回归及固定 Go 对照只是工程证据，Linux 新组合待实跑。自有会话与鉴权逻辑未抽取或证明，纯核心、历史已证明 Rust 与 LLBC/Lean 未改；旧定理不覆盖本候选。
+[文件专用鉴权](../crates/guest/service/src/session/file_authorization.rs)新增私有原令牌与摘要/defaults 同次提交、候选失败清零、头/查询预算、令牌优先和签名参数表示、恒定时间比较及锁后时钟读取义务；SHA-256/base64 为外部密码原语，不因此证明原冒号拼接格式的元组唯一性。专用许可不能由调用方转换为通用命令授权，绑定的 query/操作和原绝对期限须经下载/上传入口一直移交到原账户/文件/响应所有权。会话可移植回归及固定 Go 对照只是工程证据，Linux 新组合待实跑。自有会话与鉴权逻辑未抽取或证明，纯核心、历史已证明 Rust 与 LLBC/Lean 未改；旧定理不覆盖本候选。
 
-[文件请求准入](../sandbox-guest-service/src/file_requests.rs)新增共享容量无等待队列、头/查询/鉴权顺序、准入时原期限、取消锁等待及分类拒绝的所有权义务。专用许可携带的原请求名额已连接上传/下载租约，须证明后台阻塞工作、结果和最后响应字节实际释放之前不会提前归还；拒绝编码失败/取消同样沿用原名额和期限。HEAD 早期拒绝新增完整编码预算先于抑制正文、原头部长度及空发送器直到 EOF/丢弃/期限的所有权义务；有限 Go HTTP 对照不构成全输入或传输组合证明。套接字与已解析头/URI/传输缓冲、正式拒绝策略及停止预留不在本组件的已实现预算内。可移植测试只是工程证据，Linux 账户/文件/SDK 连接待实跑；无新增抽取或证明，纯核心、历史已证明 Rust 与 LLBC/Lean 未改。
+[文件请求准入](../crates/guest/service/src/file_requests.rs)新增共享容量无等待队列、头/查询/鉴权顺序、准入时原期限、取消锁等待及分类拒绝的所有权义务。专用许可携带的原请求名额已连接上传/下载租约，须证明后台阻塞工作、结果和最后响应字节实际释放之前不会提前归还；拒绝编码失败/取消同样沿用原名额和期限。HEAD 早期拒绝新增完整编码预算先于抑制正文、原头部长度及空发送器直到 EOF/丢弃/期限的所有权义务；有限 Go HTTP 对照不构成全输入或传输组合证明。套接字与已解析头/URI/传输缓冲、正式拒绝策略及停止预留不在本组件的已实现预算内。可移植测试只是工程证据，Linux 账户/文件/SDK 连接待实跑；无新增抽取或证明，纯核心、历史已证明 Rust 与 LLBC/Lean 未改。
 
-[共用文件 HTTP 编排](../sandbox-guest-service/src/file_http.rs)新增准入到固定方法派发、可信未消费 Body 的 framing 长度、授权查询到 MIME/路径和上传/下载参数、未映射失败持续占额的组合义务。多范围响应在原 worker 按需生成 boundary，须区分自有 30 字节编码/生成阶段/错误处理与 getrandom/OS 熵的外部前提；取消/超时不能提前释放仍未返回的熵调用。组件及可移植检查不证明完整监听器、最终失败策略或端到端文件行为；Linux 新组合待实跑，无新增抽取/Lean 证明，纯核心和历史已证明 Rust 未改。
+[共用文件 HTTP 编排](../crates/guest/service/src/file_http.rs)新增准入到固定方法派发、可信未消费 Body 的 framing 长度、授权查询到 MIME/路径和上传/下载参数、未映射失败持续占额的组合义务。多范围响应在原 worker 按需生成 boundary，须区分自有 30 字节编码/生成阶段/错误处理与 getrandom/OS 熵的外部前提；取消/超时不能提前释放仍未返回的熵调用。组件及可移植检查不证明完整监听器、最终失败策略或端到端文件行为；Linux 新组合待实跑，无新增抽取/Lean 证明，纯核心和历史已证明 Rust 未改。
 
-[文件 HTTP 构造校验](../sandbox-guest-service/src/file_http.rs)及[一元文件构造校验](../sandbox-guest-service/src/file_rpc_http.rs)新增可信配置到可服务对象的对应义务。原头/编码/响应/gzip/MIME 校验抽为共用函数，须证明无请求/账户/文件效果、无请求相关分配、与原有效配置集合及 read-buffered 容量计算一致；早期配置拒绝不能背书真实资源峰值或系统可用性。这些来宾适配尚未抽取或证明；纯核心、历史已证明 Rust 和 Lean 未改，旧定理不覆盖新增装配连接。
+[文件 HTTP 构造校验](../crates/guest/service/src/file_http.rs)及[一元文件构造校验](../crates/guest/service/src/file_rpc_http.rs)新增可信配置到可服务对象的对应义务。原头/编码/响应/gzip/MIME 校验抽为共用函数，须证明无请求/账户/文件效果、无请求相关分配、与原有效配置集合及 read-buffered 容量计算一致；早期配置拒绝不能背书真实资源峰值或系统可用性。这些来宾适配尚未抽取或证明；纯核心、历史已证明 Rust 和 Lean 未改，旧定理不覆盖新增装配连接。
 
-[未知文件账号响应](../sandbox-guest-service/src/upload_response/account.rs)新增缺失账户分类与预算先于诊断分配、拒绝阶段、Go JSON/小响应头/HEAD 以及原容量/期限交付的自有义务。可移植有限 Go 对照不证明完整账户源或 POSIX 语义，Linux 请求/SDK 组合待实跑；这些适配未抽取或证明，历史已证明 Rust、纯核心及 LLBC/Lean 未改。
+[未知文件账号响应](../crates/guest/service/src/upload_response/account.rs)新增缺失账户分类与预算先于诊断分配、拒绝阶段、Go JSON/小响应头/HEAD 以及原容量/期限交付的自有义务。可移植有限 Go 对照不证明完整账户源或 POSIX 语义，Linux 请求/SDK 组合待实跑；这些适配未抽取或证明，历史已证明 Rust、纯核心及 LLBC/Lean 未改。
 
-[路径展开错误](../sandbox-guest-service/src/upload_response/path.rs)新增真实词法失败到原 HTTP 包装、原查询与默认路径区分、诊断分配预算、批次中先前副作用保留与更晚 part 不执行的自有连接义务。共享下载上下文错误发送器的重构有可移植回归；固定 Go 原函数有限对照不证明文件系统解析/竞态或全输入等价，Linux 请求/SDK 组合待实跑。未抽取或证明，历史已证明 Rust、纯核心及 LLBC/Lean 未改。
-文件[一元编解码](../sandbox-guest-runtime/src/file_protocol.rs)及[授权路径解析](../sandbox-guest-service/src/files.rs)尚未抽取或证明。共享 JSON 解析/有界输出和 Basic/路径辅助函数供命令、文件两端复用，工程回归核对原命令行为；纯来宾核心未修改。字段缺省/精度、编码预算、账号选择、路径展开、授权快照到实际 I/O 的连接均须在 #101 后续证明，固定 SDK 与合成属性通过不证明真实文件操作、DAC、整个服务或系统正确。
+[路径展开错误](../crates/guest/service/src/upload_response/path.rs)新增真实词法失败到原 HTTP 包装、原查询与默认路径区分、诊断分配预算、批次中先前副作用保留与更晚 part 不执行的自有连接义务。共享下载上下文错误发送器的重构有可移植回归；固定 Go 原函数有限对照不证明文件系统解析/竞态或全输入等价，Linux 请求/SDK 组合待实跑。未抽取或证明，历史已证明 Rust、纯核心及 LLBC/Lean 未改。
+文件[一元编解码](../crates/guest/runtime/src/file_protocol.rs)及[授权路径解析](../crates/guest/service/src/files.rs)尚未抽取或证明。共享 JSON 解析/有界输出和 Basic/路径辅助函数供命令、文件两端复用，工程回归核对原命令行为；纯来宾核心未修改。字段缺省/精度、编码预算、账号选择、路径展开、授权快照到实际 I/O 的连接均须在 #101 后续证明，固定 SDK 与合成属性通过不证明真实文件操作、DAC、整个服务或系统正确。
 
-新增[真实一元文件端口](../sandbox-guest-runtime/src/filesystem/mod.rs)、账户显示反查及[阻塞文件所有权](../sandbox-guest-service/src/file_io.rs)只有工程回归与固定参考对照，尚未抽取或证明。链接解析与实际 inode/FD、Go 属性对应、遍历/暂存/结果预算、非原子副作用与错误、原授权到派发/完成、取消后容量及结果保留均是新增自有义务，不整体列为外部前提。系统调用、目录变更、xattr、线程池和序列化的实际连接另须最小外部合同。纯来宾核心和历史已证明 Rust 未改，旧定理不覆盖这些新增实现；组件对照也不证明 POSIX/ACL 隔离或整套部署系统。
+新增[真实一元文件端口](../crates/guest/runtime/src/filesystem/mod.rs)、账户显示反查及[阻塞文件所有权](../crates/guest/service/src/file_io.rs)只有工程回归与固定参考对照，尚未抽取或证明。链接解析与实际 inode/FD、Go 属性对应、遍历/暂存/结果预算、非原子副作用与错误、原授权到派发/完成、取消后容量及结果保留均是新增自有义务，不整体列为外部前提。系统调用、目录变更、xattr、线程池和序列化的实际连接另须最小外部合同。纯来宾核心和历史已证明 Rust 未改，旧定理不覆盖这些新增实现；组件对照也不证明 POSIX/ACL 隔离或整套部署系统。
 
 ### 当前串行实现的模块交接
 
@@ -3225,13 +3225,13 @@ SQLite 原子事务、Linux/pidfd/文件系统观察、Firecracker/jailer 及密
 
 | 局部边界与实际入口 | 输入、输出及当前责任 | 后续对应证明需要连接的事实 |
 |---|---|---|
-| 准入与持久决定：[admission.rs](../controller-service/src/controller/admission.rs) 的 `admit_create_with_options` / `admit_template_create`；[transaction.rs](../controller-service/src/controller/transaction.rs) 的 `WorldTransaction` | 输入原用户、创建参数、模板绑定、可信时间和容量限制；接受时保存请求、资源计划、寿命、预算及工作记录，拒绝/提交未知分别返回错误。`commit_with` 在调用提交前使缓存失效，仅确认提交成功后发布候选状态 | 核对 SQL、检查点＋输入尾、核心状态与 outbox 的表示关系；拒绝不产生外部工作，不确定提交不允许使用候选缓存或创建替代身份。编号高水位与业务接受分别核对，不能要求拒绝时所有持久表逐字不变 |
-| 生命周期、寿命与撤销：[lifecycle.rs](../controller-service/src/application/coordinator/lifecycle.rs) 的 `create_locked` / `kill_locked` / `expire_due_report`；[admission.rs](../controller-service/src/controller/admission.rs) 的 `publish_running_at` / `set_lifetime` / `accept_expiry` | 创建接受后才绑定原物理位置、登记原凭据并执行；宿主就绪后采样运行起点。终止意图提交后撤销原数据通道，提交未知也保守撤销但不派发未确认动作；到期时重新读取时钟与寿命 | 原管理锁内持久决定、宿主派发、时间重读、撤销和返回结果的次序；接受之后的错误不能伪装成可安全重新创建的拒绝；终止后旧激活不得恢复 Running 或访问权限 |
-| 工作领取与回执：[controller/mod.rs](../controller-service/src/controller/mod.rs) 的 `dispatch_next_for` / `claim_next` / `complete`；[workflow.rs](../controller-service/src/workflow.rs) 的 `drain` | `claim_next` 从原 outbox 选择已提交且核心预检允许的动作，持久领取后调用宿主；传输失败保留未知。`complete` 接收绑定动作身份的宿主回执，核对证据、重复/冲突、当前终止状态并原子应用资源更新与回执 | 派发提交先于副作用；回执不能先于领取；同一回执重放不重复推进，旧激活回执不可复活终止实例。底层 `Journal::dispatch_next` 只是通用记录原语，正式核心连接以 `ControllerJournal` 的资格检查和 `complete` 为准 |
-| 恢复与失败隔离：[recovery.rs](../controller-service/src/application/coordinator/recovery.rs) 的 `recover_locked` / `matches_current_reclaim` / `bind_recovery_slots`；[controller/mod.rs](../controller-service/src/controller/mod.rs) 的 `matches_current_*` / `reconcile_observed` | 从原持久快照、未知动作、密封资源计划和精确宿主观察恢复；先核对当前操作/尝试/物理位置，再执行命令专属补偿或只读观察。单实例观察失败保留该实例未知，共享存储不可信则拒绝继续 | 恢复不重新派发未知 PrepareVm；可收敛的初始化/停止补偿只处理原身份，不等于任意重试安全；局部故障隔离不吞掉全局状态损坏。缺失绑定安装资格仍需原位置与前任身份核验，不是新建凭据的许可 |
-| 宿主判断、执行与证据：[decisions.rs](../sandbox-node/src/linux/decisions.rs)、[identity.rs](../sandbox-node/src/linux/identity.rs) 的 `validate_action` / `require_fence` / `require_slot`；[execution.rs](../sandbox-node/src/linux/execution.rs) 的 `execute`；[observation.rs](../sandbox-node/src/linux/observation.rs) 的 `observe_action` | 值判断比较动作字段、围栏、位置坐标、进程身份及结果形状；节点另读取当前占用、归属和现场证据。只读观察不启动/停止/清理 VM；执行和命令专属恢复使用原身份 | 纯布尔比较不是执行证书；必须证明现场读取、判断与使用的顺序，及自有见证构造如何满足 `HostEvidence::validates`。不能将整个 NodeHost、观察器或恢复器作为外部正确假设 |
-| 终局发布、清理与容量：[publication.rs](../controller-core/src/publication.rs) 的 `handle_publish_destroyed`；[workflow.rs](../controller-service/src/workflow.rs) 的 `finish_accepted_kill_v1` / `cleanup_destroyed_resources`；[host_slots.rs](../sandbox-node/src/host_slots.rs) 的 `release_host_slot`；[recovery.rs](../controller-service/src/application/coordinator/recovery.rs) 的 `release_reclaimed_slots` | 终止计划的可信停止/关闭回执满足核心前置条件后发布 Destroyed，随后继续物理清理。物理位置先持久记录 Releasing 和原退休清单，精确清理并观察确认后才可 Free；数据持有者未排空仍保留占用 | Destroyed、物理清理完成、位置 Free、逻辑退休及结果过期是不同事实。停止证据不能直接证明目录已删；未知不释放位置或预算，旧清理不能影响复用位置。已接受工作的收尾预留和真实字节边界仍需组合证明 |
-| 数据权限与在途持有者：[data_access.rs](../controller-service/src/application/coordinator/data_access.rs) 的 `data_permit` / `spawn_data_relay`；[data_credentials.rs](../controller-service/src/application/coordinator/data_credentials.rs)；当前[中心网关](../sandbox-center-service/src/gateway.rs)及共享传输 | 原管理锁内查可信凭据索引、核对归属/寿命/VM/代数并登记撤销、排空及宿主闸门；真正启动中继前再次核对。中心只使用同次已确认全局视图，转发不自行授予宿主权限或拼接命令；B8 历史基线不覆盖新网关 | 许可不是永久授权；旧许可在撤销、到期或身份改变后不能启动连接。自有闸门登记、子进程回收、字节/协议结束和持有者排空须单独连接，不把 EOF 或 HTTP 成功当作物理退出证据 |
+| 准入与持久决定：[admission.rs](../crates/host/controller/service/src/controller/admission.rs) 的 `admit_create_with_options` / `admit_template_create`；[transaction.rs](../crates/host/controller/service/src/controller/transaction.rs) 的 `WorldTransaction` | 输入原用户、创建参数、模板绑定、可信时间和容量限制；接受时保存请求、资源计划、寿命、预算及工作记录，拒绝/提交未知分别返回错误。`commit_with` 在调用提交前使缓存失效，仅确认提交成功后发布候选状态 | 核对 SQL、检查点＋输入尾、核心状态与 outbox 的表示关系；拒绝不产生外部工作，不确定提交不允许使用候选缓存或创建替代身份。编号高水位与业务接受分别核对，不能要求拒绝时所有持久表逐字不变 |
+| 生命周期、寿命与撤销：[lifecycle.rs](../crates/host/controller/service/src/application/coordinator/lifecycle.rs) 的 `create_locked` / `kill_locked` / `expire_due_report`；[admission.rs](../crates/host/controller/service/src/controller/admission.rs) 的 `publish_running_at` / `set_lifetime` / `accept_expiry` | 创建接受后才绑定原物理位置、登记原凭据并执行；宿主就绪后采样运行起点。终止意图提交后撤销原数据通道，提交未知也保守撤销但不派发未确认动作；到期时重新读取时钟与寿命 | 原管理锁内持久决定、宿主派发、时间重读、撤销和返回结果的次序；接受之后的错误不能伪装成可安全重新创建的拒绝；终止后旧激活不得恢复 Running 或访问权限 |
+| 工作领取与回执：[controller/mod.rs](../crates/host/controller/service/src/controller/mod.rs) 的 `dispatch_next_for` / `claim_next` / `complete`；[workflow.rs](../crates/host/controller/service/src/workflow.rs) 的 `drain` | `claim_next` 从原 outbox 选择已提交且核心预检允许的动作，持久领取后调用宿主；传输失败保留未知。`complete` 接收绑定动作身份的宿主回执，核对证据、重复/冲突、当前终止状态并原子应用资源更新与回执 | 派发提交先于副作用；回执不能先于领取；同一回执重放不重复推进，旧激活回执不可复活终止实例。底层 `Journal::dispatch_next` 只是通用记录原语，正式核心连接以 `ControllerJournal` 的资格检查和 `complete` 为准 |
+| 恢复与失败隔离：[recovery.rs](../crates/host/controller/service/src/application/coordinator/recovery.rs) 的 `recover_locked` / `matches_current_reclaim` / `bind_recovery_slots`；[controller/mod.rs](../crates/host/controller/service/src/controller/mod.rs) 的 `matches_current_*` / `reconcile_observed` | 从原持久快照、未知动作、密封资源计划和精确宿主观察恢复；先核对当前操作/尝试/物理位置，再执行命令专属补偿或只读观察。单实例观察失败保留该实例未知，共享存储不可信则拒绝继续 | 恢复不重新派发未知 PrepareVm；可收敛的初始化/停止补偿只处理原身份，不等于任意重试安全；局部故障隔离不吞掉全局状态损坏。缺失绑定安装资格仍需原位置与前任身份核验，不是新建凭据的许可 |
+| 宿主判断、执行与证据：[decisions.rs](../crates/host/node/src/linux/decisions.rs)、[identity.rs](../crates/host/node/src/linux/identity.rs) 的 `validate_action` / `require_fence` / `require_slot`；[execution.rs](../crates/host/node/src/linux/execution.rs) 的 `execute`；[observation.rs](../crates/host/node/src/linux/observation.rs) 的 `observe_action` | 值判断比较动作字段、围栏、位置坐标、进程身份及结果形状；节点另读取当前占用、归属和现场证据。只读观察不启动/停止/清理 VM；执行和命令专属恢复使用原身份 | 纯布尔比较不是执行证书；必须证明现场读取、判断与使用的顺序，及自有见证构造如何满足 `HostEvidence::validates`。不能将整个 NodeHost、观察器或恢复器作为外部正确假设 |
+| 终局发布、清理与容量：[publication.rs](../crates/host/controller/core/src/publication.rs) 的 `handle_publish_destroyed`；[workflow.rs](../crates/host/controller/service/src/workflow.rs) 的 `finish_accepted_kill_v1` / `cleanup_destroyed_resources`；[host_slots.rs](../crates/host/node/src/host_slots.rs) 的 `release_host_slot`；[recovery.rs](../crates/host/controller/service/src/application/coordinator/recovery.rs) 的 `release_reclaimed_slots` | 终止计划的可信停止/关闭回执满足核心前置条件后发布 Destroyed，随后继续物理清理。物理位置先持久记录 Releasing 和原退休清单，精确清理并观察确认后才可 Free；数据持有者未排空仍保留占用 | Destroyed、物理清理完成、位置 Free、逻辑退休及结果过期是不同事实。停止证据不能直接证明目录已删；未知不释放位置或预算，旧清理不能影响复用位置。已接受工作的收尾预留和真实字节边界仍需组合证明 |
+| 数据权限与在途持有者：[data_access.rs](../crates/host/controller/service/src/application/coordinator/data_access.rs) 的 `data_permit` / `spawn_data_relay`；[data_credentials.rs](../crates/host/controller/service/src/application/coordinator/data_credentials.rs)；当前[中心网关](../crates/center/service/src/gateway.rs)及共享传输 | 原管理锁内查可信凭据索引、核对归属/寿命/VM/代数并登记撤销、排空及宿主闸门；真正启动中继前再次核对。中心只使用同次已确认全局视图，转发不自行授予宿主权限或拼接命令；B8 历史基线不覆盖新网关 | 许可不是永久授权；旧许可在撤销、到期或身份改变后不能启动连接。自有闸门登记、子进程回收、字节/协议结束和持有者排空须单独连接，不把 EOF 或 HTTP 成功当作物理退出证据 |
 
 局部证明按上述责任建立前置条件、返回关系和后继状态关系，然后组合“创建已受理 → 结果未知 → 接受终止 → 精确停止/清理 → 发布终局”。组合必须包含工作调用资格、持久提交和物理观察之间的关系，不能只重新运行独立模型定理；模板构建/管理仍排除，但核心使用模板绑定与资源形状仍在范围内。有限执行安全对应不能直接推出无限轨迹的最终完成性；后者仍需要内部进度量、调度及外部响应条件。
 

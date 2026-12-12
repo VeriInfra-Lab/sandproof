@@ -7,5 +7,5 @@ publish = false
 [workspace]
 
 [dependencies]
-sandproof-internal = { path = "../../../../sandbox-internal" }
-sandproof-protocol = { path = "../../../../sandbox-protocol" }
+sandproof-internal = { path = "../../../../crates/shared/internal-rpc" }
+sandproof-protocol = { path = "../../../../crates/shared/protocol" }

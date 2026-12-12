@@ -14,6 +14,7 @@ from unittest import mock
 import native
 import support
 
+source_path = support.module('source_live_workspace_paths', support.ROOT / 'tools/workspace_paths.py').source_path
 ROOT = None
 
 
@@ -24,7 +25,7 @@ class NativeVerifierTests(unittest.TestCase):
         self.project = Path(self.temp.name)
         self.source = self.project / support.SOURCE
         self.source.parent.mkdir(parents=True)
-        self.original = (ROOT / support.SOURCE).read_text()
+        self.original = source_path(ROOT, support.SOURCE).read_text()
         self.source.write_text(self.original + '\n' + (native.HERE / 'native-tests.rs.in').read_text())
         self.log = self.project / 'synthetic-tool-regression.log'
 

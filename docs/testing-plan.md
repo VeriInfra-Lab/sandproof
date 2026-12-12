@@ -58,7 +58,7 @@
 
 E7 必须在恢复后制造只存在于最新 RAM 的变化，再丢失激活确认，才能排除“重载旧快照也能通过”的伪测试。E10 包含 load 返回后、VMM 仍运行的时段；E1 包含旧 slot 被另一个会话实际复用。观测 oracle 接受临时两库差异，检查最终事实、责任和禁止状态，不要求每瞬间强一致。RAM/文件见证使用明确屏障或描述允许捕获点；不能把应用的两个非原子写入强行要求为永远相等，从而误报协议错误。
 
-E8 的[原 journal/应用回归](../controller-service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs)
+E8 的[原 journal/应用回归](../crates/host/controller/service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs)
 区分第二次 Unload 的 Freeze 仍为 dispatched/OutcomeUnknown，以及原 Freeze 成功观察已保存两种情况。
 真实 SQLite 重开后，观察不可用不能代替成功、派发当前终止围栏或释放原恢复 backing/pin/额度；
 成功分支由受控提供方返回完整原 Freeze 观察，检查先保存该观察，再派发同一当前 Kill 的围栏和同源 Stop，
@@ -83,20 +83,20 @@ Stop 前 backing 责任保持。原应用恢复协调器另检查观察不可用
 | 场景 / 主要性质 | 已有入口或组件定位 | 需要单独核对的覆盖范围 |
 | -- | -- | -- |
 | E1 / G1、G2、G3、G5 | [生命周期入口](../tests/system/lifecycle_unload_scenario.py) `normal`；[物理与账本观察](../tests/system/lifecycle_unload_runtime.py) | RAM-only 见证、同一进程/文件继续；另一会话实际复用旧位置；每次恢复的首条命令可用，不能只检查 Running。 |
-| E2 / G2、G4、G5 | 生命周期入口的同键屏障并发、重放/owner 检查；[中心决定](../sandbox-center-core/tests/lifecycle.rs)、[Redis](../sandbox-center-store/tests/redis_ledger.rs) | 已有同键并发及异文拒绝代表；过期窗口、不同操作的并发重发和回包丢失组合仍须分别记录，同时核对实际实例和原操作结果。 |
+| E2 / G2、G4、G5 | 生命周期入口的同键屏障并发、重放/owner 检查；[中心决定](../crates/center/core/tests/lifecycle.rs)、[Redis](../crates/center/store/tests/redis_ledger.rs) | 已有同键并发及异文拒绝代表；过期窗口、不同操作的并发重发和回包丢失组合仍须分别记录，同时核对实际实例和原操作结果。 |
 | E3 / G1、G4 | `capture-freeze-receipt`、`capture-measurement-partial`；[捕获故障门](../tests/system/lifecycle_unload_capture_faults.py) | 冻结前后、Full 写入、克隆/摘要/同步是不同窗口；复制改为 CoW 后不能直接沿用旧复制中断证据。普通失败必须能继续原 VM。 |
 | E4 / G1、G4 | `capture-seal-receipt`；捕获故障门 | 文件完成、封存、SQLite 登记各自的前后窗口；目录存在不能代替恢复授权。 |
 | E5 / G3、G4 | `capture-stop-receipt`；生命周期物理观察 | 区分已经退出但回执丢失、仍运行、观察未知；Unloaded 与释放位置必须有原对象依据。 |
 | E6 / G1、G2、G4 | `restore-prepare-receipt`、`restore-prepare-destroy` | LoadPaused 与可能执行标记两侧分别检查；加载未知时不能重新分配另一个候选。 |
 | E7 / G1、G2、G4 | `restore-activation-loss`、`restore-candidate-exit` | 存活分支必须保留激活后新增 RAM；死亡分支明确 StateLost，不能重载旧来源假装恢复。 |
 | E8 / G2、G4、G6 | `restore-prepare-destroy`、`restore-activation-destroy`、`capture-freeze-receipt-destroy`；[公开竞争入口](../tests/system/sdk_lifecycle_races.py) | 激活前/实际激活后的 Destroy 是不同窗口；有限代表仍需独立实机验收，不完成全部 Destroy/到期竞争。 |
-| E9 / G2、G3、G4 | `normal` 的实际位置复用、`material-retirement-late-receipt`、`slot-reuse-late-stop-delete`；[精确材料回收](../sandbox-runtime/src/snapshot_material_retirement_tests.rs)、[进程身份观察](../sandbox-runtime/src/uid_retirement_tests.rs)、[迟到材料回执组合](../controller-service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/application.rs)、[复用观察器与回执门](../tests/system/lifecycle_late_material_receipt.py)、[原 Stop/Cleanup 迟到重放](../tests/system/lifecycle_late_host_actions.py) | 回执代表压住原删除后的结算；动作代表保存原 Destroy 的 StopVm/CleanupVm，在另一 owner 实际复用后重放并独立检查资源和 guest 连续性。入口已接、自测通过不表示实机已验收，也不覆盖任意 unlink、CleanupSlot 或完整 E9。 |
+| E9 / G2、G3、G4 | `normal` 的实际位置复用、`material-retirement-late-receipt`、`slot-reuse-late-stop-delete`；[精确材料回收](../crates/host/runtime/src/snapshot_material_retirement_tests.rs)、[进程身份观察](../crates/host/runtime/src/uid_retirement_tests.rs)、[迟到材料回执组合](../crates/host/controller/service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/application.rs)、[复用观察器与回执门](../tests/system/lifecycle_late_material_receipt.py)、[原 Stop/Cleanup 迟到重放](../tests/system/lifecycle_late_host_actions.py) | 回执代表压住原删除后的结算；动作代表保存原 Destroy 的 StopVm/CleanupVm，在另一 owner 实际复用后重放并独立检查资源和 guest 连续性。入口已接、自测通过不表示实机已验收，也不覆盖任意 unlink、CleanupSlot 或完整 E9。 |
 | E10 / G1、G3、G4 | `normal`、`material-retirement-restart`；[旧代回收观察](../tests/system/lifecycle_unload_retirement.py)、[源材料观察](../tests/system/lifecycle_unload_cow.py) | 顺序 A/B/C 回收不覆盖 reader 已接受、Load 返回、VMM 仍运行时的全部 GC 交错；分别观察 pin、文件与结算。 |
-| E11 / G1、G3、G4、G6 | [空间不足入口](../tests/system/host_enospc.py)、`capture-measurement-partial`；[Full 回收组件](../sandbox-runtime/src/snapshot_full_retirement_tests.rs) | 空间不足、短写、sync/rename/删除失败、提交未知需分别记录；保留原沙箱，并检查解除故障后的产品收尾。 |
+| E11 / G1、G3、G4、G6 | [空间不足入口](../tests/system/host_enospc.py)、`capture-measurement-partial`；[Full 回收组件](../crates/host/runtime/src/snapshot_full_retirement_tests.rs) | 空间不足、短写、sync/rename/删除失败、提交未知需分别记录；保留原沙箱，并检查解除故障后的产品收尾。 |
 | E12 / G1、G2、G3、G5 | `normal` 的两 owner/两会话/三代保存点；[同伴采样](../tests/system/lifecycle_peer_probe.py) | 两会话有限代表不等于长期容量或开放并发压力；记录逻辑额度、物理峰值和最后实际残留。 |
-| E13 / G4、G6 | `normal` 的双管理重启、捕获/恢复故障选择、`material-retirement-restart`；[解码后终止组件](../sandbox-center-service/tests/business_authority/lifecycle_decoded_resume.rs) | 实际 mTLS/JSON 解码后到原 Redis CAS 的有限交错是组件边界；一次双重启不覆盖中心/宿主各自持久化、发送和接收确认窗口的独立中断及消息乱序。 |
+| E13 / G4、G6 | `normal` 的双管理重启、捕获/恢复故障选择、`material-retirement-restart`；[解码后终止组件](../crates/center/service/tests/business_authority/lifecycle_decoded_resume.rs) | 实际 mTLS/JSON 解码后到原 Redis CAS 的有限交错是组件边界；一次双重启不覆盖中心/宿主各自持久化、发送和接收确认窗口的独立中断及消息乱序。 |
 | E14 / G1、G2、G4 | `normal` 的旧/新授权检查、`data-drain`、`command-disconnect`；[真实上传排空](../tests/system/lifecycle_unload_data_drain.py)、[命令订阅观察](../tests/system/lifecycle_command_disconnect.py) | 在途上传只有已写前缀见证，不表示完整上传成功；命令切片检查同一原 PID 的静默 Start 订阅关闭、relay 内核退出与恢复后重新订阅，不覆盖任意输出中断点；不承诺旧 TCP/vsock 连续或命令重放。 |
-| E15 / G3、G4、G6 | `restore-prepare-expiry`、`restored-running-expiry`；[到期观察](../tests/system/lifecycle_unload_expiry.py)、[生命周期与寿命组件](../sandbox-center-core/tests/lifecycle.rs) | 分别核对加载中到期和运行 backing 到期；实际结果绑定精确提交，回收中及其它交错仍须另跑。普通 Destroy 和寿命不重置不能代替到期验收。 |
+| E15 / G3、G4、G6 | `restore-prepare-expiry`、`restored-running-expiry`；[到期观察](../tests/system/lifecycle_unload_expiry.py)、[生命周期与寿命组件](../crates/center/core/tests/lifecycle.rs) | 分别核对加载中到期和运行 backing 到期；实际结果绑定精确提交，回收中及其它交错仍须另跑。普通 Destroy 和寿命不重置不能代替到期验收。 |
 | E16 / 实用性 | 生命周期入口的 `operation_timings`；同伴采样与既有 Harbor 入口 | 公共操作耗时不等于 freeze/capture/sync 等内部分段；冷/热缓存、规模、样本数和资源峰值分别报告，不从一题推出性能排名。 |
 
 E13 解码后终止组件使用原 `InternalClient`/`InternalServer`、独立登记的 mTLS peer、
@@ -112,7 +112,7 @@ Redis 账本后仍如此；同会话改 center/retention/node/version 的
 或 EOF；本入口不声称截住已部署父调用的同一次 CAS，也不代表真实 VM、独立服务重启
 故障、全部乱序、系统 E13 或形式证明完成。
 
-[普通恢复竞争组件](../sandbox-center-service/tests/business_authority/lifecycle_resume_races.rs)
+[普通恢复竞争组件](../crates/center/service/tests/business_authority/lifecycle_resume_races.rs)
 分别从原 `reconcile_once` 和公开查询应用方法进入，沿真实 Redis 保存路径处理同一
 Resume。既有受控 Host 先保留完整成功回复，原 Destroy 接受后才放行；查询必须明确
 返回 Conflict，后台不得完成旧恢复，完整终止状态与未完成 Destroy 责任保持，不能提前
@@ -121,7 +121,7 @@ Resume。既有受控 Host 先保留完整成功回复，原 Destroy 接受后�
 超时拒绝当成终止检查通过。没有新增生产控制点；Host 物理事实受控，没有执行外层
 HTTP、真实 VM 或中心进程重启，不能据此声称全部 E8/E13 或形式证明完成。
 
-[调和回复期限组件](../sandbox-center-service/tests/business_authority/lifecycle_ready.rs)
+[调和回复期限组件](../crates/center/service/tests/business_authority/lifecycle_ready.rs)
 复用原真实 Redis/应用夹具、200ms 回复期限和同一 Create 工作。持有一条已进入的
 Host 观察回复，同伴先由原 worker 提交 Running，再检查其公开查询；只在记录的剩余
 预算加采样时刻这一保守期限上界之后放行完整原 Ready。原扫描只完成同伴，原接受的
@@ -130,7 +130,7 @@ Host 观察回复，同伴先由原 worker 提交 Running，再检查其公开�
 没有推进业务时钟或制造 TTL 到期；Host 物理事实为受控输入，无 KVM/新 Lean 结论，
 也不能把该确定性分支直接认作任何旧计数失败的根因。
 
-[Unloaded 准备夹具](../sandbox-center-service/tests/business_authority/unload_setup.rs)
+[Unloaded 准备夹具](../crates/center/service/tests/business_authority/unload_setup.rs)
 仍走原公开 Unload 应用方法，不经过外层 HTTP 路由。正常 Ready 只调用一次；
 仅在返回 Busy 后，读取完整已确认
 CenterState 并断言与原 Running Create 状态相同，才允许用同一 session、完整请求及
@@ -162,7 +162,7 @@ E13 首次 Unload 的中心回执窗口使用同一入口的显式 `--scenario u
 分块编码仅补 HTTP framing，不能把丢失或截断的数据变成成功。SDK 错误类型必须结合原始
 RPC/传输错误判断，不能把所有 TimeoutException 都解释为真实等待超时。
 
-E13 的 [Destroy 终局提交回归](../sandbox-center-service/tests/business_authority/lifecycle_terminal_reply_loss.rs)
+E13 的 [Destroy 终局提交回归](../crates/center/service/tests/business_authority/lifecycle_terminal_reply_loss.rs)
 分别丢弃实际保存 `Cleaned` 和实际保存 Host 确认的 Redis 提交回包。两侧都要观察到
 中心状态未知且禁止继续派发，并用独立 Redis 读取核对原业务块。前者不能向 Host 发确认，
 显式对账后只补原 Destroy 的确认。后者对账后直接读回已确认终局，不能再发原动作。
@@ -240,7 +240,7 @@ Destroy 和原产品流程完成 Cleaned、物理释放及账本结算。故障�
 材料记录；退出本身不是释放位置或材料的凭据。该分支不认领正常两周期或任意故障后的
 状态可恢复性，不能关闭存活分支的原断言。
 
-E7 的 [迟到就绪回归](../sandbox-center-service/tests/business_authority/lifecycle_resume_races.rs)
+E7 的 [迟到就绪回归](../crates/center/service/tests/business_authority/lifecycle_resume_races.rs)
 使用真实 Redis 与原中心后台或查询入口。先保持同一 Resume 的旧就绪答复，再通过原
 查询把 `StateLost` 保存到仍是同一键和版本的 Resume；在旧答复的原期限内放行，
 核对旧就绪被拒、业务块字节及原额度保持、全文重放只返回原接受。已发布过 Running 的
@@ -305,13 +305,13 @@ Cleaned 与产品结算完成收尾，不用缺失记录或测试信号冒充成
 Destroy 的完整操作键。尝试记录只说明客户端进入了发送路径。回执未知时该次接受记录
 为 `null`，仍可从会话清单看到此前已核准的接受。失败后按已知身份保留现场。
 
-[HTTP/Redis 组件](../sandbox-center-service/tests/business_authority/lifecycle_window_replay.rs)
+[HTTP/Redis 组件](../crates/center/service/tests/business_authority/lifecycle_window_replay.rs)
 另覆盖确认/保留期限/准确关窗回执三个独立门、同一 owner 尚被保留的旧窗口请求、不同
 owner 的独立键域，以及原 Redis 权威重新打开后的拒绝前沿。其宿主终局证据是受控输入，
 不算真实 VM 退出或完整 E2 实机通过；观察器自测同样不代替实际运行。每个层次的执行提交、
 结果和未运行项分别在 issue/PR 记录。关窗与丢回包的组合仍需另验。
 
-[Resume 并发组件](../sandbox-center-service/tests/business_authority/lifecycle_resume_replay.rs)
+[Resume 并发组件](../crates/center/service/tests/business_authority/lifecycle_resume_replay.rs)
 从受控宿主 Unloaded 结果和真实 Redis 账本出发，屏障后将同一完整请求两次交给原公开
 HTTP 路由。正常对照核对两份相同的公开接受。故障对照让 Redis 实际提交，然后丢弃该
 次写的答复，两个请求都得到未知，原结果经耐久重确认后由同键原文读回。推进到无法
@@ -461,7 +461,7 @@ PID/start 回执及尚未记录的 Cleanup 回执；动作缺失、退出码不�
 来源、实际工作器/进程与持久记录，并完成各分支的公开结果和原产品回收。测试控制文件
 仅在原物理完成及产品 GC 后核对原身份退休；未知或失败保留原始证据。
 
-E4 的 [SQLite 登记回归](../controller-service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs)
+E4 的 [SQLite 登记回归](../crates/host/controller/service/src/controller/lifecycle_inbox/source_work/tests/end_pipeline.rs)
 在原 Seal 与捕获结束记录已入库后，对同一 `CommitSnapshot` 回执注入实际 SQLite 回滚或
 实际提交后的结果未知。重开须保留原材料和额度。回滚分支没有登记或普通 Stop，未取得
 确切观察时继续保持未知；已提交分支不再次观察。接续时只保留一份原回执历史，普通 Stop
@@ -480,7 +480,7 @@ E4 的 [SQLite 登记回归](../controller-service/src/controller/lifecycle_inbo
 拒绝→卸载该别名后恢复正常，原布局字节不被改写；mount ID 仅在当次 FD 上观察。
 探针或后续发布失败后保留原目录锚点/部分文件，不能自动清空后伪装为首次初始化。
 
-E11 的[回执目录同步对照](../sandbox-runtime/src/snapshot_completion.rs)分别覆盖材料完成
+E11 的[回执目录同步对照](../crates/host/runtime/src/snapshot_completion.rs)分别覆盖材料完成
 和原 Full API End。测试使用同一目录的 `O_PATH` 描述符，让原文件完成重命名、最后的
 目录 `fsync` 返回内核 `EBADF`。此时最终路径已有原字节，使用该描述符读取仍须失败。
 以正常描述符重开后，由原读取入口同步目录并读回同一 inode、相同字节。整个过程
@@ -494,7 +494,7 @@ E11 的[回执目录同步对照](../sandbox-runtime/src/snapshot_completion.rs)
 和原工作责任。源 stamp（含时间字段）按原判据检查，观察到合法变化时先分析裁定，
 不能为测试通过直接删除检查。
 
-E11 的[项目配额克隆对照](../sandbox-runtime/src/snapshot_store_tests.rs)在批准的私有
+E11 的[项目配额克隆对照](../crates/host/runtime/src/snapshot_store_tests.rs)在批准的私有
 reflink XFS 卷上运行。准备一个非稀疏的 2 MiB 来源和同一挂载上的两个空 store。
 用原配额工具分别读回项目标签、继承、硬限、实际用量及卷空闲。受限 store 采用
 1 MiB 项目硬限且留足 inode，健康 store 使用另一个能容纳完整克隆的项目。
@@ -513,7 +513,7 @@ cargo test -p sandbox-runtime --locked --lib \
 保留。原双路径的配额负例仍可独立运行。本对照只验证文件层克隆与保留责任，产品继续运行、
 数据库记账和最终回收须由各自实机场景取证。
 
-E11 的[清单短写对照](../sandbox-runtime/src/snapshot_store_tests.rs)以单独子进程运行
+E11 的[清单短写对照](../crates/host/runtime/src/snapshot_store_tests.rs)以单独子进程运行
 `actual_manifest_short_write_retains_stage_and_allows_healthy_publication`。原 XFS 三件
 材料可写入并克隆，同一子进程的 `RLIMIT_FSIZE=128` 与忽略 SIGXFSZ 只作用于该进程。
 原发布入口须留下清单的 128 字节前缀并返回 EFBIG，原 staging 和已测材料保持，旧键
@@ -545,7 +545,7 @@ B 接管且全部原使用结束后可以退休，不能以全部拒绝满足安
 private backing、位置或其它 pin 未决时拒绝退休。真实结束必须完整匹配原材料/代次，
 并检查原释放事实在后继 Unloaded 事务固定，不能由位置最新记录或当前终止证书补造。
 
-E11 的[提交结果丢失对照](../controller-service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/commit_reply_loss.rs)
+E11 的[提交结果丢失对照](../crates/host/controller/service/src/controller/lifecycle_inbox/source_work/tests/material_retirement/commit_reply_loss.rs)
 从原应用入口触发删除许可与结算的 `CommitUncertain`，分别重开已提交和已回滚的 SQLite。
 未收到确认删除许可时不调用删除端。重开后，有固定计划则继续同一计划，确认回滚且无
 计划后才重新询问。已结算不再次删除或退额，未结算时保留原占用并用同一计划重试。
@@ -559,7 +559,7 @@ work/plan 继续。核对错误身份不能删除后继或复用位置，后继�
 逐项核对源包、private backing、在途克隆和收尾的原预算；Retiring 未结算仍全额占用，
 回收受阻时按原容量拒绝后续工作。逻辑退额与共享物理块释放分别报告。
 
-E11 的[实际 unlink 失败对照](../sandbox-runtime/src/snapshot_material_retirement_tests.rs)
+E11 的[实际 unlink 失败对照](../crates/host/runtime/src/snapshot_material_retirement_tests.rs)
 用已批准 Linux 宿主的私有挂载命名空间，将原 Memory 文件绑定挂载到自身。原文件
 身份和已保存计划须继续匹配。真实退休先删除 State，在 Memory 的 unlink 返回
 `EBUSY` 后停止，保留原 Memory、Disk、原回执标记和另一键的材料。移除本用例的
@@ -635,7 +635,7 @@ S02/S11/S12 的命令输出验收采用持续流策略：超过旧累计上限�
 
 并发使用屏障和明确故障点，时间边界使用可推进时钟。基础检查不创建产品 VM，不访问付费模型或 E2B 云服务；命令见开发指南。功能测试不产生证明结论。
 
-串行边界诊断用[应用组件夹具](../controller-service/tests/application_lifecycle/contention.rs)：两位置完整配置、真实 SQLite、受控宿主与时钟。屏障将一次准备操作至少阻塞 25 ms，分别观察另一实例的正常/过期鉴权、续期和到期清理；比较新库与 12 次创建/销毁/维护后的检查点，输入尾上限固定 64，并核对实际裁剪。运行 `cargo test --locked -p sandproof-controller-service --features contention-diagnostics --test application_lifecycle contention:: -- --nocapture`，输出请求、锁等待/持有和受控工作执行耗时；基础检查也覆盖默认关闭及显式开启两种编译。数字不是实机宿主成本或吞吐承诺，不设置平台相关的性能通过阈值。慢操作的等待影响须如实记录，但不能据此取消安全锁；并发优化需另行决定。
+串行边界诊断用[应用组件夹具](../crates/host/controller/service/tests/application_lifecycle/contention.rs)：两位置完整配置、真实 SQLite、受控宿主与时钟。屏障将一次准备操作至少阻塞 25 ms，分别观察另一实例的正常/过期鉴权、续期和到期清理；比较新库与 12 次创建/销毁/维护后的检查点，输入尾上限固定 64，并核对实际裁剪。运行 `cargo test --locked -p sandproof-controller-service --features contention-diagnostics --test application_lifecycle contention:: -- --nocapture`，输出请求、锁等待/持有和受控工作执行耗时；基础检查也覆盖默认关闭及显式开启两种编译。数字不是实机宿主成本或吞吐承诺，不设置平台相关的性能通过阈值。慢操作的等待影响须如实记录，但不能据此取消安全锁；并发优化需另行决定。
 
 ### 持久化、身份与有界运行（历史组件流水）
 
@@ -699,13 +699,13 @@ KVM 继续使用可信外部监督器，候选同一提交离线构建 `sandproo
 
 ### 5.1 组件用例（DC01–DC11）
 
-最小真实创建／销毁的组件证据可通过[独立实机入口](../tests/system/internal_lifecycle_smoke.py)手动验收：普通用户以 `cargo build --release --locked -p sandproof-center-store --example kvm_lifecycle` 构建[组件装配](../sandbox-center-store/examples/kvm_lifecycle.rs)，配合同源码 `sandproof-host relay`；保护精确提交/固定产物后按 `--help` 提供批准配置。它沿用原独占、真实 Redis/mTLS/SQLite/VM 及精确资源审计，不下载镜像、不接付费模型、不改全局网络；仅为组件装配，不是另一生产入口或旧公开服务降级。
+最小真实创建／销毁的组件证据可通过[独立实机入口](../tests/system/internal_lifecycle_smoke.py)手动验收：普通用户以 `cargo build --release --locked -p sandproof-center-store --example kvm_lifecycle` 构建[组件装配](../crates/center/store/examples/kvm_lifecycle.rs)，配合同源码 `sandproof-host relay`；保护精确提交/固定产物后按 `--help` 提供批准配置。它沿用原独占、真实 Redis/mTLS/SQLite/VM 及精确资源审计，不下载镜像、不接付费模型、不改全局网络；仅为组件装配，不是另一生产入口或旧公开服务降级。
 
 正式 SDK、Harbor 与晋升必须使用唯一中心/宿主 `initialize|serve|audit --config` 入口及[共同角色夹具](../tests/system/_center_host_services.py)，不能用组件示例代替。合并运行池与构建池静态目录时，前缀别名不得遮蔽模板 ID；与目标 ID 同名时直接使用该 ID，指向另一模板时拒绝装配。故障明确作用于中心、某个宿主或 Redis，重启保持原受保护配置与账本；公开客户端只访问中心。全局实例与本地 VM 编号通过原已校验宿主收件审计映射，不解析编号后缀。只读中心审计须停止该中心并取得原写者租约；无法观察原请求是否提交时保留未知责任，不将缺记录猜成 Cleaned。成功要求同一 Ready/Cleaned 身份、正确寿命与额度、实际进程账号/目录/cgroup、原 VM PID/时钟/网络/磁盘以及最终残留核对。缺角色、故障组、两题或精确收尾不能通过，安装与结果绑定 issue/PR 精确提交，不仅凭源码关闭 #292。
 
-[发布 owner 退休回归](../sandbox-center-service/tests/business_authority/owner_retirement.rs)使用固定真实 Redis 与原验证证书，依次执行发布、终局确认和窗口确认退休，再为同一全局租户登记新本地编号；历史记录保持原样。退休前更换编号、退休后由另一全局租户复用旧编号均拒绝，原活跃编号和另一租户的新编号仍可使用。该组件不代替双模板顺序发布与原待结算候选的 KVM 恢复验收。
+[发布 owner 退休回归](../crates/center/service/tests/business_authority/owner_retirement.rs)使用固定真实 Redis 与原验证证书，依次执行发布、终局确认和窗口确认退休，再为同一全局租户登记新本地编号；历史记录保持原样。退休前更换编号、退休后由另一全局租户复用旧编号均拒绝，原活跃编号和另一租户的新编号仍可使用。该组件不代替双模板顺序发布与原待结算候选的 KVM 恢复验收。
 
-[宿主缓存 Linux 组件](../sandbox-server/src/linux/host_entry/cache/tests.rs)另用真实 inotify 观察验证：同一进程重复回执不重开/读取已封存产物，重启恢复则实际重新读取；不以耗时断言或替换 hash 函数代替该观察。替换 inode、符号链接、硬链接、属主/权限、可写父目录、截断和同 inode 内容变化均拒绝原回执，保留清单且不重新下载；正确字节的替换只能在重启完整重验后接受，坏字节重启仍拒绝。另沿原驱动和 SQLite 准入核对：正确的完整校验记录会传入节点提示，但节点校验失败时仍无物理动作和实例配置，同一原请求须经校验成功才可推进；错误修订、摘要或变化的产物不提供记录。原[节点文件回归](../sandbox-node/src/linux/publication_tests.rs)核对真实读取量、重启重算、内容变化拒绝和资源检查仍必需。[产物 HTTPS 组件](../sandbox-center/src/artifacts/tests.rs)通过真实 TLS 传输带中间非零数据及尾部空洞的镜像，回读核对完整字节、逻辑长度和物理占用，另拒绝错误零区域摘要、非空目标和非零起始偏移。沿原 root/Linux 隔离组件入口执行这些 ignored 用例，普通 CI 不取得宿主权限；它们不代替大镜像、真实模板构建或 KVM 验收。
+[宿主缓存 Linux 组件](../crates/host/server/src/linux/host_entry/cache/tests.rs)另用真实 inotify 观察验证：同一进程重复回执不重开/读取已封存产物，重启恢复则实际重新读取；不以耗时断言或替换 hash 函数代替该观察。替换 inode、符号链接、硬链接、属主/权限、可写父目录、截断和同 inode 内容变化均拒绝原回执，保留清单且不重新下载；正确字节的替换只能在重启完整重验后接受，坏字节重启仍拒绝。另沿原驱动和 SQLite 准入核对：正确的完整校验记录会传入节点提示，但节点校验失败时仍无物理动作和实例配置，同一原请求须经校验成功才可推进；错误修订、摘要或变化的产物不提供记录。原[节点文件回归](../crates/host/node/src/linux/publication_tests.rs)核对真实读取量、重启重算、内容变化拒绝和资源检查仍必需。[产物 HTTPS 组件](../crates/center/server/src/artifacts/tests.rs)通过真实 TLS 传输带中间非零数据及尾部空洞的镜像，回读核对完整字节、逻辑长度和物理占用，另拒绝错误零区域摘要、非空目标和非零起始偏移。沿原 root/Linux 隔离组件入口执行这些 ignored 用例，普通 CI 不取得宿主权限；它们不代替大镜像、真实模板构建或 KVM 验收。
 
 | 编号 | 注入/输入 | 必需结果 |
 |---|---|---|

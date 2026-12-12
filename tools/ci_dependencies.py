@@ -27,11 +27,26 @@ except ImportError:
     import ci_redis
 
 
-MEMBERS = ('controller-core', 'sandbox-protocol', 'controller-service',
-           'sandbox-runtime', 'sandbox-node', 'sandbox-api', 'sandbox-server', 'sandbox-data-transport',
-           'sandbox-internal', 'sandbox-center-store', 'sandbox-center-core', 'sandbox-host-service',
-           'sandbox-center-service', 'sandbox-center', 'sandbox-guest-core', 'sandbox-guest-runtime',
-           'sandbox-guest-service', 'sandbox-stream-codec')
+MEMBERS = (
+    'crates/center/server',
+    'crates/center/service',
+    'crates/center/core',
+    'crates/center/store',
+    'crates/host/server',
+    'crates/host/service',
+    'crates/host/controller/core',
+    'crates/host/controller/service',
+    'crates/host/node',
+    'crates/host/runtime',
+    'crates/guest/service',
+    'crates/guest/runtime',
+    'crates/guest/core',
+    'crates/shared/api',
+    'crates/shared/protocol',
+    'crates/shared/internal-rpc',
+    'crates/shared/data-transport',
+    'crates/shared/stream-codec',
+)
 PROJECTS = ('tests/compat', 'benchmarks')
 INPUT_PATHS = frozenset(('Cargo.toml', 'Cargo.lock', 'rust-toolchain.toml',
     'tools/ci_git.py', 'tools/ci_redis.py', *(member + '/Cargo.toml' for member in MEMBERS),
@@ -152,21 +167,21 @@ def validate_sources(files):
                 or root['workspace'].get('exclude') or root['workspace']['package']['rust-version'] != '1.97'):
             raise ValueError('unsupported Cargo workspace')
         # No alternate registries, Git transport, or paths outside this workspace.
-        def check_cargo(value):
+        def check_cargo(value, allowed_members):
             if isinstance(value, dict):
                 for key, item in value.items():
                     if key in ('git', 'registry', 'patch', 'replace'):
                         raise ValueError('unsupported Cargo dependency source')
-                    if key == 'path' and item not in {'../' + member for member in MEMBERS}:
+                    if key == 'path' and item not in allowed_members:
                         if not isinstance(item, str) or not re.fullmatch(r'src/[A-Za-z0-9_/-]+\.rs', item) or '..' in PurePosixPath(item).parts:
                             raise ValueError('Cargo path escapes restricted metadata workspace')
-                    check_cargo(item)
+                    check_cargo(item, allowed_members)
             elif isinstance(value, list):
                 for item in value:
-                    check_cargo(item)
+                    check_cargo(item, allowed_members)
         for path, value in parsed.items():
             if path.endswith('Cargo.toml'):
-                check_cargo(value)
+                check_cargo(value, {os.path.relpath(member, PurePosixPath(path).parent) for member in MEMBERS})
                 for target in value.get('test', []):
                     if (not isinstance(target, dict) or not isinstance(target.get('name'), str)
                             or not re.fullmatch(r'[A-Za-z0-9_-]+', target['name'])):

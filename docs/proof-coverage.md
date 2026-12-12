@@ -7,6 +7,8 @@
 
 本节是全仓证明适用状态与 v0.3 冻结期验证边界的**唯一当前总览**；下文所有历史章节均绑定各自记录的源码提交与输入，不得外推至最新 `main`。
 
+目录迁移（#1302）将 18 个 Rust crate 移入 `crates/{center,host,guest,shared}/`。下文的 135/135 审计结果适用于已登记的 `a4857167` 等提交。新目录布局仍待在证明机对迁移后的提交执行冷态 `qedup verify --full --pin`；历史冻结清单按各自登记的提交和原路径回放。
+
 ### 1. 基线快照（`main` `ad1fa8c7` / `integration` `fbc35657`）
 
 - **工程实测状态**：PR #1256 已通过 5/5 必需检查（`pr-title`、`pr-policy`、`harbor-inputs`、`sdk-contract`，以及 `msra` 受控 E2E `r18`：DK01–DK06 6/6 与 `polyglot-c-py` / `db-wal-recovery` 2/2 全部通过，官方 Go envd 门禁；未运行实验性 `rust_envd_acceptance`）。
