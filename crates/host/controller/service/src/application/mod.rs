@@ -22,8 +22,8 @@ pub use data_drain::DataLease;
 #[cfg(feature = "host-artifacts")]
 pub use host::{
     AbortUnlaunchedPermit, ControllerHost, DataRelay, HostBranchParentIdentity, HostCapacity,
-    HostSlots, LaunchConfiguration, LifecycleLaunchTarget, TemplateArtifacts, WorkEvidence,
-    WorkExecution, WorkRecovery,
+    HostSlots, LaunchConfiguration, LifecycleLaunchTarget, RestoreSdkAssignment, TemplateArtifacts,
+    WorkEvidence, WorkExecution, WorkRecovery,
 };
 #[cfg(feature = "durable")]
 pub use relay_child::{RelayReaper, TrackedRelayChild};
@@ -70,7 +70,7 @@ pub use models::*;
 #[cfg(all(feature = "durable", unix))]
 pub use crate::controller::{
     CheckpointHistoryRetirement, CheckpointPreparation, CheckpointPreparationDomain,
-    CheckpointPreparationStatus, RestoreSdkAssignment,
+    CheckpointPreparationStatus,
 };
 #[cfg(all(feature = "durable", unix))]
 pub use coordinator::checkpoint_preparation::{

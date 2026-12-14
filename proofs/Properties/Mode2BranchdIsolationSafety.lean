@@ -6,8 +6,8 @@ import Proofs.Units.GuestRuntime.BranchPath.Proof.BranchPath
 # Mode 2 `sandproof-branchd` Multi-Branch Isolation Composition (`BranchdIsolationSafety`)
 
 Composes the 14 `L3:KernelProved` theorems extracted directly from the Mode 2 zero-kernel-patch
-Btrfs + `sandproof-branchd` guest daemon (`sandbox-guest-service/src/branchd/{registry,http_plane}.rs`)
-and guest namespace path containment engine (`sandbox-guest-runtime/src/branch_ns.rs`):
+Btrfs + `sandproof-branchd` guest daemon (`crates/guest/service/src/branchd/{registry,http_plane}.rs`)
+and guest namespace path containment engine (`crates/guest/runtime/src/branch_ns.rs`):
 
 1. **Released-branch 401 & cross-branch token rejection (`BranchdAuth`, 9 theorems)**:
    - Once a branch is unregistered (`branch_active = false`), every HTTP route (`/health`, `/init`,
