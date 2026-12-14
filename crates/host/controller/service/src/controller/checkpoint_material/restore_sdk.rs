@@ -51,24 +51,7 @@ struct RouteBinding {
     branch: Option<BranchAccessSelector>,
 }
 
-/// A secret-bearing assignment for the protected native listener only.
-/// It has no Debug, serialization or public response projection.
-pub struct RestoreSdkAssignment {
-    port: BranchRelayPort,
-    credential: String,
-}
-
-impl RestoreSdkAssignment {
-    #[must_use]
-    pub const fn port(&self) -> BranchRelayPort {
-        self.port
-    }
-
-    #[must_use]
-    pub fn credential(&self) -> &str {
-        &self.credential
-    }
-}
+pub use crate::application::RestoreSdkAssignment;
 
 fn schema(connection: &Connection) -> Result<bool, JournalError> {
     exact_schema(connection, TABLE, SQL)
@@ -403,7 +386,7 @@ impl ControllerJournal {
             return Err(JournalError::Conflict);
         }
         self.committed_world.check_identity(connection)?;
-        Ok(RestoreSdkAssignment { port, credential })
+        Ok(RestoreSdkAssignment::new(port, credential))
     }
 
     /// Resolve a whole-VM installation through the exact committed batch row.
@@ -422,10 +405,10 @@ impl ControllerJournal {
             return Err(JournalError::Conflict);
         }
         self.committed_world.check_identity(connection)?;
-        Ok(Some(RestoreSdkAssignment {
-            port: branch.port(),
-            credential: branch.token().to_owned(),
-        }))
+        Ok(Some(RestoreSdkAssignment::new(
+            branch.port(),
+            branch.token().to_owned(),
+        )))
     }
 
     /// Select the confirmed replacement listener on this original lifecycle carrier.
@@ -479,7 +462,7 @@ impl ControllerJournal {
             return Err(JournalError::Conflict);
         }
         self.committed_world.check_identity(connection)?;
-        Ok(RestoreSdkAssignment { port, credential })
+        Ok(RestoreSdkAssignment::new(port, credential))
     }
 
     /// Persist exact old-source retirement while the caller holds the original
@@ -599,7 +582,7 @@ impl ControllerJournal {
             if !valid(&credential) || host_branch_port_held(&tx, original.carrier, port)? {
                 return Err(JournalError::CorruptStore);
             }
-            return Ok(Some(RestoreSdkAssignment { port, credential }));
+            return Ok(Some(RestoreSdkAssignment::new(port, credential)));
         }
         let Some((port, credential)) = allocate else {
             return Ok(None);
@@ -629,7 +612,7 @@ impl ControllerJournal {
             ],
         )?;
         tx.commit()?;
-        Ok(Some(RestoreSdkAssignment { port, credential }))
+        Ok(Some(RestoreSdkAssignment::new(port, credential)))
     }
 }
 

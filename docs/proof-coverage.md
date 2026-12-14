@@ -3,15 +3,15 @@
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
 <a id="current-status"></a>
-## 当前总览与最小验证内核基线（2026-12-08 · `main` `ad1fa8c7` / `v0.2-deltabox-functional`）
+## 当前总览与最小验证内核基线（2026-12-14 · `main` `1bf5aa9d` / `v1.0-certibox-verified`）
 
-本节是全仓证明适用状态与 v0.3 冻结期验证边界的**唯一当前总览**；下文所有历史章节均绑定各自记录的源码提交与输入，不得外推至最新 `main`。
+本节是全仓证明适用状态与核心验证边界的**唯一当前总览**；下文所有历史章节均绑定各自记录的源码提交与输入，不得外推至最新 `main`。
 
-目录迁移（#1302）将 18 个 Rust crate 移入 `crates/{center,host,guest,shared}/`。下文的 135/135 审计结果适用于已登记的 `a4857167` 等提交。新目录布局仍待在证明机对迁移后的提交执行冷态 `qedup verify --full --pin`；历史冻结清单按各自登记的提交和原路径回放。
+目录迁移（PR #1303，`integration` `f9a94eec`）将 18 个 Rust crate 移入 `crates/{center,host,guest,shared}/`。`ning` `slot-1` 已对迁移后的 `f9a94eec` 完成冷态 `qedup verify --full --pin`，确认 **135/135 `own_L3`**（**134/134 `eff_L3`**、`gaps: []`、0 `sorry`/0 `admit`/0 `native_decide`/0 未登记 `axiom`）在新目录布局下全部 `checked` 通过并重钉清单 `ab4173915ecb0c0a203442b370761a6708f1c1b997dc7a303eed079af5c9d55c`；历史冻结 `verification/*inputs.sha256` 清单仍按各自登记的提交和原路径回放。
 
-### 1. 基线快照（`main` `ad1fa8c7` / `integration` `fbc35657`）
+### 1. 基线快照（`main` `1bf5aa9d` / `v1.0-certibox-verified` · `integration` `f9a94eec`）
 
-- **工程实测状态**：PR #1256 已通过 5/5 必需检查（`pr-title`、`pr-policy`、`harbor-inputs`、`sdk-contract`，以及 `msra` 受控 E2E `r18`：DK01–DK06 6/6 与 `polyglot-c-py` / `db-wal-recovery` 2/2 全部通过，官方 Go envd 门禁；未运行实验性 `rust_envd_acceptance`）。
+- **工程实测状态**：PR #1300 已将 CertiBox v1.0（含 Stage 2 135/135 `own_L3` 证明与 PR #1292 性能优化）晋升至 `main`（`1bf5aa9d`，tag `v1.0-certibox-verified`），通过 5/5 必需检查（`pr-title`、`pr-policy`、`harbor-inputs`、`sdk-contract`，以及 `msra` 受控 KVM `E2E / terminal-bench-ci`：DK01–DK06 6/6 且 `exact_cleanup: passed`，`polyglot-c-py` / `db-wal-recovery` 2/2 全部通过，官方 Go envd 门禁；未运行实验性 `rust_envd_acceptance`）。此后 `integration` 合入了 PR #1301（E2E supervisor 空阻塞态 fail-closed 自愈）与 PR #1303（`crates/{center,host,guest,shared}/` 工作区重构，`f9a94eec`）。
 - **历史 Lean 资产洁净度**：全仓共有 816 份 `.lean` 与 964 份 `.lean.in`（6,422 条定理/引理），**0 `sorry`、0 `admit` 策略、0 活跃自定义 `axiom`**（仅 13 份未导入的 Aeneas `*_Template.lean` 保留原始模板占位）。历史 Open PR 的 18 个零 `sorry` 叶子证明分支（664 份唯一文件）已完整归档至远端分支 `archive/proof-vault-20261208`。
 - **历史 `.sha256` 清单漂移现状**：47 份顶层 `verification/*inputs.sha256` 中仅 **3 份匹配当前 `main`**（`acceptance-inputs`、`data-drain-inputs`、`first-chain-inputs`），**44 份因后续产品/DeltaBox 改动与宽工作区闭包而漂移**（其中 6 份零生产 Rust 漂移，9 份仅 1–2 个生产 `.rs` 变化；3 份清单仍引用已删除的 `controller-service/src/controller/internal_inbox/{validation.rs,tests/validation.rs}`）。在重新验收前，旧定理只适用于各自原登记提交，不自动背书当前 `main`。
 - **DeltaBox 与未验证外壳**：DeltaBox 整根检查点 / 热分支 / 历史 Fork 路径（约 3.9 万行 Rust）属于**已实测、未形式化验证的扩展层**，不宣称已在 Lean 证明。
@@ -82,7 +82,12 @@
   - 保行为微拆分 `sandbox-guest-service/src/branchd/{registry,http_plane}.rs` 与 `sandbox-guest-runtime/src/branch_ns.rs`（保留 `subtle::ConstantTimeEq`，0 外部公理；`clippy -D warnings` 0 警告；`branch_ns` 3/3、`branchd` 5/5 单测通过）；
   - 2 组新单元 + 1 份组合性质：`GuestService/BranchdAuth`（9 条）、`GuestRuntime/BranchPath`（5 条）、`Mode2BranchdIsolationSafety`（1 条，已接入 `SystemCompositionV9` 形成“Mode 1 崩溃恢复不丢数据 + Mode 2 多分支隔离”统一 `L3:KernelProved` 主定理）；
   - **最终全量冷态审计结论**：`ning` `slot-1` 对干净提交 `6500aa97f89bbcd9a7cf56329242861d226e2d49`（PR #1293 合入 `integration` `a485716741a8cb9bf67da1e4feabc4cdf437795e`）执行 `check-v03-core.sh`（5 核 crate 全绿）、`sandbox-runtime`/`sandproof-guest-runtime`/`sandproof-guest-service` clippy 与定向单测全绿、以及冷态 `qedup verify --full --pin --base origin/integration`：**全部单元 `checked` 通过、`gaps: []`、`bad units: []`**，冷态钉住清单 `031d6f6d9a96309b21593e000a92cf34736b3868e479bccc5341c3b427fd160c`（合入 `integration` `a4857167` 钉住清单 `e62ca232ad5e2b4aaa980ff23519b4389beb00839c360a463bd574ab7f95938d`）；`qedup bounds` 为 **135/135 `own_L3`**（**134/134 `eff_L3`**，0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`）。上述结果证明的是跨 7 个 Rust crate 的纯控制面、宿主校验、并发写排空与 `branchd` 隔离决策层；Linux 内核、Firecracker、Btrfs/namespace syscall、SHA-256/SHA-512 密码原语与 Redis/SQLite 存储仍作为 14 条显式 TCB 边界契约与 KVM E2E 验收前提。
-  - **实机 KVM 故障组回归**：`msra` 上对 `ba361097b1eb8b8fffd0f736f0186364a7c6e4c0`（PR #1297 接入 5000ms 默认 Redis 超时后）执行 `center_host_faults.py`：**DK01–DK06 6/6 全部 `pass` 且 `exact_cleanup: passed`**（`execution_manifest_sha256: b6ae34b62c3620007edfabd1e664b8e276f7e5ef4f2735c951d9e61dfea46589`）。
+  - **实机 KVM 故障组回归**：`msra` 上对 `ba361097b1eb8b8fffd0f736f0186364a7c6e4c0`（PR #1297 接入 5000ms 默认 Redis 超时后）执行 `center_host_faults.py`：**DK01–DK06 6/6 全部 `pass` 且 `exact_cleanup: passed`**（`execution_manifest_sha256: b6ae34b62c3620007edfabd1e664b8e276f7e5ef4f2735c951d9e61dfea46589`）；PR #1300 晋升 `main`（`1bf5aa9d` / `v1.0-certibox-verified`）时 `msra` `E2E / terminal-bench-ci` 同样 6/6 + 2/2 全部通过。
+
+#### 目录重构后冷态全量重钉与 `sandproof-node` Clippy 修复（PR #1303 · `integration` `f9a94eec`）
+
+- **冷态全量重钉（`f9a94eecc7924d4e975970955b0acfee50869b8a`）**：`ning` `slot-1`（`qedup` `b5d5e1e`）对合入 PR #1303 后的 `integration` HEAD 执行 `qedup sync` + `qedup verify --full --pin --base origin/main`：自动发现新路径 `crates/{center,host,guest,shared}/` 下的 7 个被抽 crate（`units: 667`、`props: 135`、`boundaries: 16`、`diags: []`、`gaps: []`），全量冷态审计 `passed`，重钉清单 `ab4173915ecb0c0a203442b370761a6708f1c1b997dc7a303eed079af5c9d55c`；`qedup bounds` 保持 **135/135 `own_L3`**（**134/134 `eff_L3`**，0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`）。
+- **`sandproof-node --lib` Clippy 特性门禁修复**：将纯 2 字段 `RestoreSdkAssignment` 移入 `crates/host/controller/service/src/application/host.rs`（`host-artifacts` 门禁下零新增 SQLite 依赖）并移除 `WorkRecovery::observe_checkpoint_lifecycle_activation` 上多余的 `#[cfg(feature = "durable")]`，同时更新 `proofs/Properties/Mode2BranchdIsolationSafety.lean` 注释中的 crate 路径；不修改任何已抽取的纯验证函数。`ning` 上 `cargo fmt --all -- --check`、`clippy --offline --locked -p sandproof-node --lib -- -D warnings`、`clippy --workspace --lib --offline --locked -- -D warnings` 与 `scripts/check-v03-core.sh` 全部通过。
 
 ---
 

@@ -47,6 +47,31 @@ pub enum LifecycleLaunchTarget {
     Resume(crate::capture::RestoreLaunchTarget),
 }
 
+/// A secret-bearing assignment for the protected native listener only.
+/// It has no Debug, serialization or public response projection.
+pub struct RestoreSdkAssignment {
+    port: BranchRelayPort,
+    credential: String,
+}
+
+impl RestoreSdkAssignment {
+    #[cfg(all(feature = "durable", unix))]
+    #[must_use]
+    pub(crate) const fn new(port: BranchRelayPort, credential: String) -> Self {
+        Self { port, credential }
+    }
+
+    #[must_use]
+    pub const fn port(&self) -> BranchRelayPort {
+        self.port
+    }
+
+    #[must_use]
+    pub fn credential(&self) -> &str {
+        &self.credential
+    }
+}
+
 /// Shared receipt evidence type; this grants neither execution nor observation.
 pub trait WorkEvidence {
     type Evidence: HostEvidence + Serialize + DeserializeOwned + PartialEq + Send;
@@ -276,11 +301,10 @@ pub trait WorkRecovery: WorkEvidence {
     }
 
     /// Observe the native activation through the exact installed checkpoint listener.
-    #[cfg(feature = "durable")]
     fn observe_checkpoint_lifecycle_activation(
         &self,
         _action: &WorkAction<core::EffectId>,
-        _assignment: &crate::controller::RestoreSdkAssignment,
+        _assignment: &RestoreSdkAssignment,
     ) -> Option<WorkReceipt<Self::Evidence>> {
         None
     }
