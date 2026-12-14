@@ -26,6 +26,7 @@ mod checkpoint;
 mod checkpoint_handoff;
 #[cfg(unix)]
 mod checkpoint_material;
+pub(crate) mod deltabox_guard;
 mod identity;
 mod internal_inbox;
 mod lifecycle_inbox;

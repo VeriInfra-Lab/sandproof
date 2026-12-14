@@ -80,7 +80,7 @@ pub enum RetirementReject {
     IdentityBarrierMissing,
 }
 
-fn terminal_ledger(key: OperationKey, ledger: &OperationLedgerRecord) -> bool {
+pub(crate) fn terminal_ledger(key: OperationKey, ledger: &OperationLedgerRecord) -> bool {
     if key.sandbox != ledger.sandbox || key.operation != ledger.operation.id {
         return false;
     }
@@ -1208,29 +1208,16 @@ fn check_effect_attempts(world: &World, sandbox: SandboxId) -> Result<(), Retire
     Ok(())
 }
 
-fn check_certificate(
-    record: &SandboxRecord,
-    request: &RetireRequest,
+pub(crate) fn check_terminal_record_cleanup(
+    controller_up: bool,
+    record: Option<&SandboxRecord>,
 ) -> Result<(), RetirementReject> {
-    let sandbox = request.sandbox;
-    let certificate = &request.quiescence;
-    if request.owner != record.owner
-        || request.epoch != record.epoch
-        || record
-            .current_operation
-            .is_none_or(|operation| operation.id != request.operation)
-        || certificate.sandbox != sandbox
-        || certificate.owner != record.owner
-        || certificate.epoch != record.epoch
-        || certificate.operation != request.operation
-        || certificate.workspace != record.workspace
-        || certificate.worker_drained != QuiescenceStatus::Confirmed
-        || certificate.data_connections_drained != QuiescenceStatus::Confirmed
-        || certificate.host_resources_reclaimed != QuiescenceStatus::Confirmed
-        || certificate.external_pins_released != QuiescenceStatus::Confirmed
-    {
-        return Err(RetirementReject::CertificateMismatch);
+    if !controller_up {
+        return Err(RetirementReject::ControllerDown);
     }
+    let Some(record) = record else {
+        return Err(RetirementReject::SandboxNotFound);
+    };
     if record.phase != Phase::Destroyed
         || !record.terminal
         || record.desired != Authority::Closed
@@ -1241,6 +1228,72 @@ fn check_certificate(
         return Err(RetirementReject::NotTerminal);
     }
     Ok(())
+}
+
+pub(crate) fn check_terminal_fence_closed(
+    released_execution_closed: bool,
+    observed_fence: Option<WorkerFence>,
+    expected_epoch: Epoch,
+    install_fence_succeeded: bool,
+) -> Result<(), RetirementReject> {
+    if !released_execution_closed
+        && (observed_fence
+            != Some(WorkerFence {
+                epoch: expected_epoch,
+                terminal: true,
+            })
+            || !install_fence_succeeded)
+    {
+        return Err(RetirementReject::NotTerminal);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_quiescence_certificate(
+    cert: &QuiescenceCertificate,
+    sandbox: SandboxId,
+    owner: TenantId,
+    epoch: Epoch,
+    operation: OperationId,
+    workspace: FsId,
+) -> Result<(), RetirementReject> {
+    if cert.sandbox != sandbox
+        || cert.owner != owner
+        || cert.epoch != epoch
+        || cert.operation != operation
+        || cert.workspace != workspace
+        || cert.worker_drained != QuiescenceStatus::Confirmed
+        || cert.data_connections_drained != QuiescenceStatus::Confirmed
+        || cert.host_resources_reclaimed != QuiescenceStatus::Confirmed
+        || cert.external_pins_released != QuiescenceStatus::Confirmed
+    {
+        return Err(RetirementReject::CertificateMismatch);
+    }
+    Ok(())
+}
+
+fn check_certificate(
+    record: &SandboxRecord,
+    request: &RetireRequest,
+) -> Result<(), RetirementReject> {
+    let sandbox = request.sandbox;
+    if request.owner != record.owner
+        || request.epoch != record.epoch
+        || record
+            .current_operation
+            .is_none_or(|operation| operation.id != request.operation)
+    {
+        return Err(RetirementReject::CertificateMismatch);
+    }
+    check_quiescence_certificate(
+        &request.quiescence,
+        sandbox,
+        record.owner,
+        record.epoch,
+        request.operation,
+        record.workspace,
+    )?;
+    check_terminal_record_cleanup(true, Some(record))
 }
 
 fn retain_operation_results(
@@ -1308,22 +1361,9 @@ pub fn validate_terminal_cleanup(
     world: &World,
     sandbox: SandboxId,
 ) -> Result<(), RetirementReject> {
-    if !world.controller_up {
-        return Err(RetirementReject::ControllerDown);
-    }
-    let record = world
-        .sandboxes
-        .get(&sandbox)
-        .ok_or(RetirementReject::SandboxNotFound)?;
-    if record.phase != Phase::Destroyed
-        || !record.terminal
-        || record.desired != Authority::Closed
-        || record.effective != Authority::Closed
-        || record.current_vm.is_some()
-        || record.net_slot.is_some()
-    {
-        return Err(RetirementReject::NotTerminal);
-    }
+    let record = world.sandboxes.get(&sandbox);
+    check_terminal_record_cleanup(world.controller_up, record)?;
+    let record = record.ok_or(RetirementReject::SandboxNotFound)?;
     check_ledgers(world, sandbox, record)?;
     let ids = owned_ids(world, sandbox);
     if !external_dependencies_closed(world, sandbox, record, &ids) {
@@ -1331,23 +1371,33 @@ pub fn validate_terminal_cleanup(
     }
     check_resources(world, sandbox, record, &ids)?;
     check_effects(world, sandbox, record)?;
-    if !crate::maintenance::released_execution::terminal_closed(world, sandbox)
-        && (world.worker_fences.get(&sandbox)
-            != Some(&WorkerFence {
+    let released_execution_closed =
+        crate::maintenance::released_execution::terminal_closed(world, sandbox);
+    let observed_fence = if released_execution_closed {
+        None
+    } else {
+        world.worker_fences.get(&sandbox).copied()
+    };
+    let install_fence_succeeded = !released_execution_closed
+        && observed_fence
+            == Some(WorkerFence {
                 epoch: record.epoch,
                 terminal: true,
             })
-            || !successful_command(
-                world,
-                &Command::InstallFence {
-                    sandbox,
-                    epoch: record.epoch,
-                    terminal: true,
-                },
-            ))
-    {
-        return Err(RetirementReject::NotTerminal);
-    }
+        && successful_command(
+            world,
+            &Command::InstallFence {
+                sandbox,
+                epoch: record.epoch,
+                terminal: true,
+            },
+        );
+    check_terminal_fence_closed(
+        released_execution_closed,
+        observed_fence,
+        record.epoch,
+        install_fence_succeeded,
+    )?;
 
     Ok(())
 }

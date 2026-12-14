@@ -1,6 +1,10 @@
 //! Synchronous protocol recording inside an already-open world transaction.
 //! Native facts and local termination remain the original controller's work.
 use super::super::checkpoint::{MaintenanceConfig, ReadConfigEffects, StandardConfigRead};
+use super::super::deltabox_guard::{
+    RecordingUnloadBranchAction, RecordingUnloadHookDecision, RecordingUnloadMaterialAction,
+    decide_recording_unload_hooks,
+};
 use super::super::transaction::WorldTransaction;
 use super::codec::{self, InboxLoadEffects, InboxSaveEffects, StandardInboxSave};
 use super::model::{Inbox, LifecycleWorkState, TerminalEncoding};
@@ -288,35 +292,108 @@ impl<D: RecordCodec> RecordTransaction for StandardRecord<'_, '_, D> {
     ) -> Result<(), JournalError> {
         // The original write is still tentative under the same world transaction.
         // Rejection drops the transaction before any new intent can be observed.
-        match unload_branch_scope(intent) {
-            Some((binding, source)) => unload_guards::branch_then_material(
-                || {
-                    if let Some(roster) = self.roster {
-                        super::save_frozen_branch_roster(&self.tx, intent, roster)
-                    } else {
-                        super::super::branching::check_parent_unload(&self.tx, binding, source)
+        let Some((binding, source)) = unload_branch_scope(intent) else {
+            let decision =
+                decide_recording_unload_hooks(false, self.roster.is_some(), false, false);
+            debug_assert_eq!(
+                decision,
+                RecordingUnloadHookDecision {
+                    branch: RecordingUnloadBranchAction::NoOp,
+                    material: RecordingUnloadMaterialAction::NoOp,
+                }
+            );
+            return Ok(());
+        };
+        let has_roster = self.roster.is_some();
+        let branching_registered = if has_roster {
+            false
+        } else {
+            any_sqlite_table_present(&self.tx, BRANCHING_TABLES)?
+        };
+        let branch_decision =
+            decide_recording_unload_hooks(true, has_roster, branching_registered, false);
+        unload_guards::branch_then_material(
+            || match branch_decision.branch {
+                RecordingUnloadBranchAction::NoOp => Ok(()),
+                RecordingUnloadBranchAction::SaveFrozenBranchRoster => {
+                    let Some(roster) = self.roster else {
+                        return Ok(());
+                    };
+                    super::save_frozen_branch_roster(&self.tx, intent, roster)
+                }
+                RecordingUnloadBranchAction::CheckParentUnload => {
+                    super::super::branching::check_parent_unload(&self.tx, binding, source)
+                }
+            },
+            || {
+                #[cfg(unix)]
+                let checkpoint_registered =
+                    any_sqlite_table_present(&self.tx, CHECKPOINT_MATERIAL_TABLES)?;
+                #[cfg(not(unix))]
+                let checkpoint_registered = false;
+                let material_decision = decide_recording_unload_hooks(
+                    true,
+                    has_roster,
+                    branching_registered,
+                    checkpoint_registered,
+                );
+                match material_decision.material {
+                    RecordingUnloadMaterialAction::NoOp => Ok(()),
+                    RecordingUnloadMaterialAction::CheckParentUnload => {
+                        #[cfg(unix)]
+                        {
+                            super::super::checkpoint_material::check_parent_unload(
+                                &self.tx, binding, source,
+                            )
+                        }
+                        #[cfg(not(unix))]
+                        {
+                            Ok(())
+                        }
                     }
-                },
-                || {
-                    #[cfg(unix)]
-                    {
-                        super::super::checkpoint_material::check_parent_unload(
-                            &self.tx, binding, source,
-                        )
-                    }
-                    #[cfg(not(unix))]
-                    {
-                        Ok(())
-                    }
-                },
-            ),
-            None => Ok(()),
-        }
+                }
+            },
+        )
     }
 
     fn commit(self) -> Result<(), JournalError> {
         self.tx.commit()
     }
+}
+
+pub(super) const BRANCHING_TABLES: &[&str] = &[
+    "controller_host_branch_config",
+    "controller_host_branch_batches",
+    "controller_host_branch_parent",
+    "controller_host_branch_execution",
+];
+
+#[cfg(unix)]
+const CHECKPOINT_MATERIAL_TABLES: &[&str] = &[
+    "host_checkpoint_material_config",
+    "host_checkpoint_material",
+    "host_checkpoint_material_parent",
+    "host_checkpoint_material_by_parent",
+    "host_checkpoint_material_reader",
+    "host_checkpoint_material_reader_target",
+    "host_checkpoint_material_retirement",
+];
+
+pub(super) fn any_sqlite_table_present(
+    connection: &rusqlite::Connection,
+    names: &[&str],
+) -> Result<bool, JournalError> {
+    for name in names {
+        let present: bool = connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name=?1)",
+            [name],
+            |row| row.get(0),
+        )?;
+        if present {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn unload_branch_scope(

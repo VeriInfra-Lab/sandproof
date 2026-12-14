@@ -58,6 +58,52 @@ pub(crate) fn reserve_allocation_numbers(
     Ok((sandbox_number, operation_number))
 }
 
+pub(crate) fn check_allocation_quotas(
+    platform_fits: bool,
+    tenant_fits: bool,
+) -> Result<(), DecisionError> {
+    if !platform_fits || !tenant_fits {
+        return Err(DecisionError::Capacity);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub(crate) fn check_node_candidate_ready(
+    required_matches: bool,
+    role_matches: bool,
+    accepting: bool,
+    healthy_until_ms: u64,
+    now_ms: u64,
+    protocol_matches: bool,
+    has_template: bool,
+) -> bool {
+    required_matches
+        && role_matches
+        && accepting
+        && healthy_until_ms > now_ms
+        && protocol_matches
+        && has_template
+}
+
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn check_node_candidate_eligible(
+    registered_ready: bool,
+    has_lane: bool,
+    fits_free: bool,
+    reserved_fits_limit: bool,
+) -> bool {
+    registered_ready && has_lane && fits_free && reserved_fits_limit
+}
+
+pub(crate) fn decide_select_node_empty_error(any_available: bool) -> DecisionError {
+    if any_available {
+        DecisionError::Capacity
+    } else {
+        DecisionError::Unavailable
+    }
+}
+
 /// Candidate fields from the ORIGINAL quota/lane/counter decision.
 /// No state is allocated until the complete business envelope commits.
 pub(crate) struct SessionAllocation {
@@ -81,20 +127,41 @@ impl CenterState {
             .iter()
             .filter_map(|node| {
                 let used = self.reserved(None, Some(&node.identity))?;
-                let registered_ready = required.is_none_or(|identity| identity == &node.identity)
-                    && node.role == role
-                    && node.mode == NodeMode::Accepting
+                let required_matches = required.is_none_or(|identity| identity == &node.identity);
+                let role_matches = node.role == role;
+                let accepting = node.mode == NodeMode::Accepting;
+                let protocol_matches = node.protocol_version == INTERNAL_PROTOCOL_VERSION;
+                let has_template = required_matches
+                    && role_matches
+                    && accepting
                     && node.healthy_until_ms > now_ms
-                    && node.protocol_version == INTERNAL_PROTOCOL_VERSION
+                    && protocol_matches
                     && node.templates.iter().any(|template| {
                         template.revision == create.template_revision
                             && template.digest == create.template_digest
                     });
+                let registered_ready = check_node_candidate_ready(
+                    required_matches,
+                    role_matches,
+                    accepting,
+                    node.healthy_until_ms,
+                    now_ms,
+                    protocol_matches,
+                    has_template,
+                );
                 available |= registered_ready;
-                (registered_ready
-                    && self.available_lane(&node.identity).is_some()
-                    && create.resources.fits(node.free)
-                    && used.checked_add(create.resources)?.fits(node.limit))
+                let has_lane = registered_ready && self.available_lane(&node.identity).is_some();
+                let fits_free = has_lane && create.resources.fits(node.free);
+                let reserved_fits_limit = fits_free
+                    && used
+                        .checked_add(create.resources)
+                        .is_some_and(|next| next.fits(node.limit));
+                check_node_candidate_eligible(
+                    registered_ready,
+                    has_lane,
+                    fits_free,
+                    reserved_fits_limit,
+                )
                 .then_some((node, ratio(used, node.limit)))
             })
             .collect::<Vec<_>>();
@@ -105,11 +172,7 @@ impl CenterState {
         });
         Ok(candidates
             .first()
-            .ok_or(if available {
-                DecisionError::Capacity
-            } else {
-                DecisionError::Unavailable
-            })?
+            .ok_or_else(|| decide_select_node_empty_error(available))?
             .0
             .identity
             .clone())
@@ -138,17 +201,16 @@ impl CenterState {
             .find(|budget| budget.tenant == *tenant)
             .ok_or(DecisionError::NotFound)?;
         let shape = create.resources;
-        if self
+        let platform_fits = self
             .reserved(None, None)
             .and_then(|used| used.checked_add(shape))
-            .is_none_or(|used| !used.fits(self.bounds.platform))
-            || self
+            .is_some_and(|used| used.fits(self.bounds.platform));
+        let tenant_fits = platform_fits
+            && self
                 .reserved(Some(tenant), None)
                 .and_then(|used| used.checked_add(shape))
-                .is_none_or(|used| !used.fits(budget.limit))
-        {
-            return Err(DecisionError::Capacity);
-        }
+                .is_some_and(|used| used.fits(budget.limit));
+        check_allocation_quotas(platform_fits, tenant_fits)?;
         let node = self.select_node(create, now_ms, role, required)?;
         let lane = self.available_lane(&node).ok_or(DecisionError::Capacity)?;
         let retention = RetentionBinding {

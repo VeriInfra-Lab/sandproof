@@ -346,8 +346,13 @@ impl ControllerJournal {
                 context,
                 row.phase != HostSlotPhase::Free,
             )?;
-            if let Some(backing) = backing {
-                super::checkpoint_material::save_exit::confirm(&tx, context, backing)?;
+        }
+        match super::deltabox_guard::decide_bounded_save_exit_hook(confirmed, backing.is_some()) {
+            super::deltabox_guard::BoundedSaveExitHookDecision::NoOp => {}
+            super::deltabox_guard::BoundedSaveExitHookDecision::ConfirmSaveExit => {
+                if let Some(backing) = backing {
+                    super::checkpoint_material::save_exit::confirm(&tx, context, backing)?;
+                }
             }
         }
         crashes.hit(CrashPoint::BeforeCommit)?;
