@@ -230,4 +230,180 @@ theorem reserve_allocation_numbers_monotone_and_safe_ok :
           have hOne : (1#u64 : Std.U64).val = 1 := rfl
           refine ⟨by omega, by omega, by omega⟩
 
+private lemma check_node_entry_valid_is_ok
+    (deployment_matches node_id_unique limit_positive : Bool)
+    (retention_slots max_sandboxes : Std.U16)
+    (templates_len : Std.Usize) (max_templates_per_node : Std.U16)
+    (templates_unique protocol_matches accepting reserved_fits_limit : Bool) :
+    ∃ b : Bool,
+      check_node_entry_valid deployment_matches node_id_unique limit_positive
+        retention_slots max_sandboxes templates_len max_templates_per_node
+        templates_unique protocol_matches accepting reserved_fits_limit = ok b := by
+  unfold check_node_entry_valid
+  simp only [lift, bind_tc_ok]
+  cases deployment_matches; · exact ⟨false, rfl⟩
+  cases node_id_unique; · exact ⟨false, rfl⟩
+  cases limit_positive; · exact ⟨false, rfl⟩
+  by_cases h1 : retention_slots != 0#u16
+  · rw [if_pos h1]
+    by_cases h2 : retention_slots <= max_sandboxes
+    · rw [if_pos h2]
+      by_cases h3 : templates_len <= core.convert.num.FromUsizeU16.from max_templates_per_node
+      · rw [if_pos h3]
+        cases templates_unique; · exact ⟨false, rfl⟩
+        cases protocol_matches
+        · cases accepting
+          · exact ⟨reserved_fits_limit, rfl⟩
+          · exact ⟨false, rfl⟩
+        · exact ⟨reserved_fits_limit, rfl⟩
+      · rw [if_neg h3]; exact ⟨false, rfl⟩
+    · rw [if_neg h2]; exact ⟨false, rfl⟩
+  · rw [if_neg h1]; exact ⟨false, rfl⟩
+
+@[qedup.proof of := CheckNodeEntryValidIff]
+theorem check_node_entry_valid_iff_ok : CheckNodeEntryValidIff := by
+  intro deployment_matches node_id_unique limit_positive retention_slots max_sandboxes
+    templates_len max_templates_per_node templates_unique protocol_matches accepting
+    reserved_fits_limit
+  unfold check_node_entry_valid
+  simp only [lift, bind_tc_ok]
+  have hCast := from_usize_u16_val max_templates_per_node
+  cases deployment_matches; · simp
+  cases node_id_unique; · simp
+  cases limit_positive; · simp
+  simp only [↓reduceIte]
+  by_cases hRet0 : retention_slots != 0#u16
+  · rw [if_pos hRet0]
+    by_cases hRetMax : retention_slots <= max_sandboxes
+    · rw [if_pos hRetMax]
+      by_cases hTplLen : templates_len <= core.convert.num.FromUsizeU16.from max_templates_per_node
+      · rw [if_pos hTplLen]
+        cases templates_unique
+        · simp
+        cases protocol_matches <;> cases accepting <;> cases reserved_fits_limit <;>
+          simp <;> scalar_tac
+      · rw [if_neg hTplLen]
+        simp only [ok.injEq, Bool.false_eq_true, false_iff, not_and]
+        intro _ _ _ _ _ hLe
+        scalar_tac
+    · rw [if_neg hRetMax]
+      simp only [ok.injEq, Bool.false_eq_true, false_iff, not_and]
+      intro _ _ _ _ hLe
+      scalar_tac
+  · rw [if_neg hRet0]
+    simp only [ok.injEq, Bool.false_eq_true, false_iff, not_and]
+    intro _ _ _ hPos
+    scalar_tac
+
+@[qedup.proof of := CheckNodeEntryValidFailClosed]
+theorem check_node_entry_valid_fail_closed_ok : CheckNodeEntryValidFailClosed := by
+  intro deployment_matches node_id_unique limit_positive retention_slots max_sandboxes
+    templates_len max_templates_per_node templates_unique protocol_matches accepting
+    reserved_fits_limit hBad
+  rcases check_node_entry_valid_is_ok deployment_matches node_id_unique limit_positive
+    retention_slots max_sandboxes templates_len max_templates_per_node
+    templates_unique protocol_matches accepting reserved_fits_limit with ⟨b, hb⟩
+  rw [hb]
+  cases b
+  · rfl
+  · exfalso
+    have hOk := (check_node_entry_valid_iff_ok deployment_matches node_id_unique limit_positive
+      retention_slots max_sandboxes templates_len max_templates_per_node
+      templates_unique protocol_matches accepting reserved_fits_limit).mp hb
+    rcases hOk with ⟨h1, h2, h3, h4, h5, h6, h7, h8, h9⟩
+    rcases hBad with h | h | h | h | h | h | h | ⟨hp, ha⟩ | h
+    · exact absurd h1 (by simp [h])
+    · exact absurd h2 (by simp [h])
+    · exact absurd h3 (by simp [h])
+    · omega
+    · omega
+    · omega
+    · exact absurd h7 (by simp [h])
+    · rcases h8 with h8a | h8b <;> simp_all
+    · exact absurd h9 (by simp [h])
+
+@[qedup.proof of := CheckTenantEntryValidIff]
+theorem check_tenant_entry_valid_iff_ok : CheckTenantEntryValidIff := by
+  intro limit_positive tenant_unique reserved_fits_limit
+  unfold check_tenant_entry_valid
+  cases limit_positive <;> cases tenant_unique <;> cases reserved_fits_limit <;> simp
+
+@[qedup.proof of := CheckStateValidityGatesIff]
+theorem check_state_validity_gates_iff_ok : CheckStateValidityGatesIff := by
+  intro bounds_ok lanes_ok nodes_ok tenants_ok platform_fits lifecycle_ok
+  unfold check_state_validity_gates
+  cases bounds_ok; · simp
+  cases lanes_ok; · simp
+  cases nodes_ok; · simp
+  cases tenants_ok; · simp
+  cases platform_fits <;> cases lifecycle_ok <;> simp
+
+@[qedup.proof of := CheckStateValidityGatesFailClosed]
+theorem check_state_validity_gates_fail_closed_ok : CheckStateValidityGatesFailClosed := by
+  intro bounds_ok lanes_ok nodes_ok tenants_ok platform_fits lifecycle_ok hBad
+  unfold check_state_validity_gates
+  rcases hBad with h | h | h | h | h | h
+  · simp [h]
+  · cases bounds_ok <;> simp [h]
+  · cases bounds_ok <;> cases lanes_ok <;> simp [h]
+  · cases bounds_ok <;> cases lanes_ok <;> cases nodes_ok <;> simp [h]
+  · cases bounds_ok <;> cases lanes_ok <;> cases nodes_ok <;> cases tenants_ok <;> simp [h]
+  · cases bounds_ok <;> cases lanes_ok <;> cases nodes_ok <;>
+      cases tenants_ok <;> cases platform_fits <;> simp [h]
+
+@[qedup.proof of := CheckAllocationQuotasEnforced]
+theorem check_allocation_quotas_enforced_ok : CheckAllocationQuotasEnforced := by
+  intro platform_fits tenant_fits
+  unfold check_allocation_quotas
+  cases platform_fits <;> cases tenant_fits <;> simp
+
+@[qedup.proof of := CheckNodeCandidateReadyIff]
+theorem check_node_candidate_ready_iff_ok : CheckNodeCandidateReadyIff := by
+  intro required_matches role_matches accepting healthy_until_ms now_ms
+    protocol_matches has_template
+  unfold check_node_candidate_ready
+  cases required_matches; · simp
+  cases role_matches; · simp
+  cases accepting; · simp
+  simp only [↓reduceIte]
+  by_cases hH : healthy_until_ms > now_ms
+  · rw [if_pos hH]
+    (cases protocol_matches <;> cases has_template <;> simp); scalar_tac
+  · rw [if_neg hH]
+    simp only [ok.injEq, Bool.false_eq_true, false_iff, not_and]
+    intro _ _ _ hLt
+    scalar_tac
+
+@[qedup.proof of := CheckNodeCandidateReadyRejectsStaleOrUnready]
+theorem check_node_candidate_ready_rejects_stale_or_unready_ok :
+    CheckNodeCandidateReadyRejectsStaleOrUnready := by
+  intro required_matches role_matches accepting healthy_until_ms now_ms
+    protocol_matches has_template hBad
+  unfold check_node_candidate_ready
+  rcases hBad with h | h | h | h | h | h
+  · simp [h]
+  · cases required_matches <;> simp [h]
+  · cases required_matches <;> cases role_matches <;> simp [h]
+  · have hNot : ¬(healthy_until_ms > now_ms) := by scalar_tac
+    cases required_matches <;> cases role_matches <;> cases accepting <;> simp [hNot]
+  · cases required_matches <;> cases role_matches <;> cases accepting <;>
+      by_cases hH : healthy_until_ms > now_ms <;> simp [h, hH]
+  · cases required_matches <;> cases role_matches <;> cases accepting <;>
+      by_cases hH : healthy_until_ms > now_ms <;> cases protocol_matches <;> simp [h, hH]
+
+@[qedup.proof of := CheckNodeCandidateEligibleIff]
+theorem check_node_candidate_eligible_iff_ok : CheckNodeCandidateEligibleIff := by
+  intro registered_ready has_lane fits_free reserved_fits_limit
+  unfold check_node_candidate_eligible
+  cases registered_ready; · simp
+  cases has_lane; · simp
+  cases fits_free <;> cases reserved_fits_limit <;> simp
+
+@[qedup.proof of := DecideSelectNodeEmptyErrorClassification]
+theorem decide_select_node_empty_error_classification_ok :
+    DecideSelectNodeEmptyErrorClassification := by
+  intro any_available
+  unfold decide_select_node_empty_error
+  cases any_available <;> simp
+
 end Proofs.Units.CenterCore.ValidityProof

@@ -191,19 +191,49 @@ pub(in crate::controller) fn record(
     validate_saved(session)?;
     #[cfg(not(unix))]
     let _ = release;
+    let has_release = release.is_some();
+    let has_incarnation = session.incarnation.is_some();
     #[cfg(unix)]
-    if let (Some(release), Some(incarnation)) = (release, session.incarnation) {
-        let destroy = &session
-            .last_entry()
-            .ok_or(JournalError::CorruptStore)?
-            .intent;
-        super::super::checkpoint_material::fenced_exit::record_retirement(
-            connection,
-            destroy,
-            local,
-            incarnation,
-            release,
-        )?;
+    let has_matching_fence =
+        if let (Some(release_witness), Some(incarnation)) = (release, session.incarnation) {
+            let destroy = &session
+                .last_entry()
+                .ok_or(JournalError::CorruptStore)?
+                .intent;
+            super::super::checkpoint_material::fenced_exit::needs_native_retirement(
+                connection,
+                destroy,
+                local,
+                incarnation,
+                release_witness,
+            )?
+        } else {
+            false
+        };
+    #[cfg(not(unix))]
+    let has_matching_fence = false;
+    match super::super::deltabox_guard::decide_native_retirement_hook(
+        has_release,
+        has_incarnation,
+        has_matching_fence,
+    ) {
+        super::super::deltabox_guard::NativeRetirementHookDecision::NoOp => {}
+        super::super::deltabox_guard::NativeRetirementHookDecision::RecordRetirement => {
+            #[cfg(unix)]
+            if let (Some(release), Some(incarnation)) = (release, session.incarnation) {
+                let destroy = &session
+                    .last_entry()
+                    .ok_or(JournalError::CorruptStore)?
+                    .intent;
+                super::super::checkpoint_material::fenced_exit::record_retirement(
+                    connection,
+                    destroy,
+                    local,
+                    incarnation,
+                    release,
+                )?;
+            }
+        }
     }
     codec::save(connection, &inbox)
 }
