@@ -4,7 +4,7 @@
 
 **CertiBox** is a formally verified, crash-resilient stateful sandbox system built in Rust and Lean 4. It is designed for long-running AI agent and stateful compute workloads that require safe suspension, fast restoration, and high-density branching without losing user state or violating isolation—even across control-plane crashes, request retries, and concurrent data-plane writes.
 
-> **Naming note:** Internal Cargo crates and repository paths retain the legacy `sandproof-*` identifier prefix to keep pinned formal-verification manifests stable.
+Rust package names are stable. The 18 workspace members are grouped under `crates/` by role.
 
 ---
 
@@ -82,12 +82,10 @@ Exact commit bindings, pinned `qedup` manifest hashes, and real-machine KVM E2E 
 | Directory | Role |
 |---|---|
 | `proofs/` | Active `qedup` v1.0 formal verification workspace (`Models/`, `Contracts/`, `Units/`, `Properties/`) covering 7 Rust crates |
-| `sandbox-center-core/`, `sandbox-center-store/` | Center pure decision core and authoritative Redis coordination |
-| `controller-core/`, `controller-service/` | Local host state machine, SQLite persistence, data draining, and lifecycle orchestration |
-| `sandbox-runtime/`, `sandbox-node/` | Firecracker microVM runtime, sparse `Merkle4M` snapshot store, UFFD/template restore, and anti-PID-reuse process control |
-| `sandbox-guest-core/`, `sandbox-guest-runtime/`, `sandbox-guest-service/` | Guest daemon (`branchd`), Btrfs/namespace containment, and token-authenticated branch plane |
-| `sandbox-protocol/`, `sandbox-internal/`, `sandbox-data-transport/`, `sandbox-stream-codec/` | Wire protocols, mTLS internal RPCs, and data-plane framing |
-| `sandbox-api/`, `sandbox-center-service/`, `sandbox-host-service/`, `sandbox-center/`, `sandbox-server/` | Public API shell, service wiring, and deployable binaries |
+| [Center](crates/center/) | `server` and `service` assemble the control plane, `core` owns lifecycle decisions, and `store` coordinates authoritative Redis state. |
+| [Host](crates/host/) | `server` and `service` wire host services. `controller/{core,service}` handle lifecycle decisions, SQLite persistence and data draining. `node` and `runtime` manage Firecracker, snapshots and restoration. |
+| [Guest](crates/guest/) | `core`, `runtime` and `service` implement the guest daemon, Btrfs/namespace containment and branch authentication. |
+| [Shared](crates/shared/) | `api`, `protocol`, `internal-rpc`, `data-transport` and `stream-codec` provide API types, mTLS RPC and data-plane framing. |
 | `scripts/`, `tools/`, `benchmarks/` | Local/CI checks, `qedup` proof workflows, and KVM/Terminal-Bench acceptance harnesses |
 | `docs/` | Architecture, module contracts, verification design, proof coverage, and testing plans |
 | `SandboxModel/`, `verification/` | Archived legacy Lean models and pre-`qedup` extraction tooling (frozen reference) |

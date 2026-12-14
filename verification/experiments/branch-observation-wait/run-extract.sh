@@ -9,7 +9,7 @@ output=$1
 test "${output#/}" != "$output"
 test -f "$SANDPROOF_BRANCH_WAIT_LOCK"
 src=verification/experiments/branch-observation-wait/extract.rs
-guard=controller-service/src/application/branching/observation_guard.rs
+guard=crates/host/controller/service/src/application/branching/observation_guard.rs
 c="$SANDPROOF_PROOF_TOOL_ROOT/aeneas/charon/bin/charon"
 a="$SANDPROOF_PROOF_TOOL_ROOT/aeneas/bin/aeneas"
 [[ $(git -C "$SANDPROOF_PROOF_TOOL_ROOT/aeneas" rev-parse HEAD) == 505b6ca35217e7be5c96c3e2f8045edfbdf47291 ]]

@@ -5,6 +5,7 @@ not Rust or proof evidence. Their hashes are consistent by construction, while
 actual repository admission retains its registered frozen inputs unchanged.
 """
 import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
@@ -74,6 +75,14 @@ class ProofInputPreflightTests(unittest.TestCase):
                 records.append(checksum+'  '+child+'\n')
             path.write_text(''.join(records))
             refreshed.add(name)
+        # The shared-field catalogue also pins manifests by content. Refresh
+        # those fixture manifests before sealing the catalogue's own parent.
+        catalogue = self.root / 'verification/experiments/shared-field-bindings/catalogue.json'
+        bindings = json.loads(catalogue.read_text())
+        for name in fixture_manifests.intersection(bindings['sources']):
+            refresh(name, set())
+            bindings['sources'][name] = hashlib.sha256((self.root / name).read_bytes()).hexdigest()
+        catalogue.write_text(json.dumps(bindings, ensure_ascii=False, indent=2) + '\n')
         for name in sorted(fixture_manifests):
             refresh(name,set())
         # Admission compares tracked native inputs and rejects untracked Rust.

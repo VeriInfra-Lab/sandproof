@@ -1,6 +1,6 @@
 // Fixed Go 1.26.8 upload header oracle; original mime.ParseMediaType and
 // fixed envd extraction/validation (f455fd58fa3f289e78ce1de690c35968d8d29322).
-// Apache-2.0: ../../sandbox-guest-runtime/src/file_encoding/E2B-LICENSE.
+// Apache-2.0: ../../crates/guest/runtime/src/file_encoding/E2B-LICENSE.
 package main
 
 import (
@@ -143,7 +143,7 @@ func processFile(r *http.Request, path string, part io.Reader, uid, gid int, met
 
 // pkg/xattr v0.4.12 xattr.go (e34e274d513734a021b7da0ad9f497859fadf639).
 // Original Error type/methods, type name changed only.
-// BSD license: ../../sandbox-guest-service/src/upload_response/XATTR-LICENSE.
+// BSD license: ../../crates/guest/service/src/upload_response/XATTR-LICENSE.
 // Error records an error and the operation, file path and attribute that caused it.
 type oracleXattrError struct {
 	Op   string
@@ -1136,7 +1136,7 @@ func linuxError(n int) error {
 }
 
 // Unchanged Go 1.26.8 syscall/zerrors_linux_amd64.go error table (only variable renamed).
-// Copyright 2009 The Go Authors. BSD license: ../../sandbox-guest-runtime/src/multipart/GO-LICENSE.
+// Copyright 2009 The Go Authors. BSD license: ../../crates/guest/runtime/src/multipart/GO-LICENSE.
 var linuxErrors = [...]string{
 	1:   "operation not permitted",
 	2:   "no such file or directory",

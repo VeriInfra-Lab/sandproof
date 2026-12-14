@@ -28,7 +28,7 @@ class RecordReplySourceMigration(unittest.TestCase):
 
         def changed(path):
             content = read(path)
-            if path == ROOT/support.MODEL:
+            if path == support.source_path(ROOT, support.MODEL):
                 return content.replace(b'recorded.matches(intent)', b'recorded.terminal', 1)
             return content
 
@@ -44,7 +44,7 @@ class RecordReplySourceMigration(unittest.TestCase):
             for name in (support.MODEL, support.SERVER):
                 destination = project/name
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(ROOT/name, destination)
+                shutil.copy2(support.source_path(ROOT, name), destination)
             current = (project/support.MODEL).read_bytes()
             for variant in support.CASES:
                 (project/support.MODEL).write_bytes(current)

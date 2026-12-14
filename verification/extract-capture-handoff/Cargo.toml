@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-sandbox-controller-core = { path = "../../controller-core" }
+sandbox-controller-core = { path = "../../crates/host/controller/core" }
 
 [profile.dev]
 overflow-checks = true

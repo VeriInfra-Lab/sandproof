@@ -58,7 +58,7 @@ else: raise AssertionError(mode)
         service.chmod(0o500)
         self.manifest['artifacts']['service'] = artifacts.fingerprint(service, artifacts.BINARY_LIMIT)
         write_once(self.release / 'manifest.json', self.manifest)
-        self.config = json.loads((ROOT / 'sandbox-guest-service/src/daemon/tests/configuration.json').read_bytes())
+        self.config = json.loads((ROOT / 'crates/guest/service/src/daemon/tests/configuration.json').read_bytes())
         self.config['listen'] = '0.0.0.0:49983'
         self.config['paths'].update(worker=guest.PLATFORM + '/' + artifacts.BINARIES['worker'],
                                     pid_directory=guest.PLATFORM + '/state',

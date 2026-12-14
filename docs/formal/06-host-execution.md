@@ -6,7 +6,7 @@
 
 ## 1. 实现范围
 
-对应 [sandbox-node](../../sandbox-node/src/linux.rs)、[sandbox-runtime](../../sandbox-runtime/README.md)。通用 `sandbox-node/src/linux/execution.rs` 的 `PrepareVm` 仍明确拒绝 snapshot source；恢复由 `linux/restore.rs` 的 `restore_action` 消费原恢复工作及激活许可，调用 Runtime 的 `load_paused_snapshot` / `activate_loaded_snapshot`。不能将历史 Freeze/Seal/Commit 命令或模型记为这些新连接已证明。本阶段使用固定 Firecracker/jailer 1.16.1，原身份/围栏/受保护目录及清理继续复用；已有有限实机范围见覆盖记录，新增 CoW 路径仍须相应工程验收与实现对应。
+对应 [sandbox-node](../../crates/host/node/src/linux.rs)、[sandbox-runtime](../../crates/host/runtime/README.md)。通用 `sandbox-node/src/linux/execution.rs` 的 `PrepareVm` 仍明确拒绝 snapshot source；恢复由 `linux/restore.rs` 的 `restore_action` 消费原恢复工作及激活许可，调用 Runtime 的 `load_paused_snapshot` / `activate_loaded_snapshot`。不能将历史 Freeze/Seal/Commit 命令或模型记为这些新连接已证明。本阶段使用固定 Firecracker/jailer 1.16.1，原身份/围栏/受保护目录及清理继续复用；已有有限实机范围见覆盖记录，新增 CoW 路径仍须相应工程验收与实现对应。
 
 新增外部接口合同仅为[依赖登记 S-C1–6](dependencies.md#第一阶段新增依赖合同)。选择哪个 manifest、原 VM 是否允许停止、何时激活和哪些文件允许删除属于自有业务。外部工具可返回错误但留下部分效果。
 

@@ -19,6 +19,7 @@ spec = importlib.util.spec_from_file_location(
     'inbox_lookup_module_acceptance', ROOT / LOOKUP / 'module_acceptance.py')
 acceptance = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(acceptance)
+LIVE_MODEL = acceptance.workspace_name(ROOT, acceptance.MODEL)
 
 
 class InboxLookupModuleAcceptanceTests(unittest.TestCase):
@@ -68,7 +69,7 @@ class InboxLookupModuleAcceptanceTests(unittest.TestCase):
         self.assertEqual(plan['checks'], [])
 
     def test_real_rust_input_and_tool_rules_must_expand(self):
-        changed = [acceptance.MODEL, 'tools/acceptance_receipts.py']
+        changed = [LIVE_MODEL, 'tools/acceptance_receipts.py']
         plan = acceptance.select(changed)
         self.assertEqual(plan['status'], 'review-required')
         self.assertEqual(plan['shared_inputs'], changed)
@@ -172,14 +173,34 @@ class InboxLookupModuleAcceptanceTests(unittest.TestCase):
             self.assertEqual([call.args[1:] for call in driver.call_args_list], [
                 ('formal-correct', '--variant', 'correct'), ('formal-key-only', '--variant', 'key-only')])
 
+    def test_moved_model_reads_current_bytes_for_the_historical_inventory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            current = 'crates/host/controller/service/src/controller/lifecycle_inbox/model.rs'
+            model = root / current
+            model.parent.mkdir(parents=True)
+            model.write_text('reviewed fixture')
+            (root / LOOKUP).mkdir(parents=True)
+            acceptance.write_json(root / LOOKUP / 'inventory.json', {'audits': {}})
+            with patch.object(acceptance, 'selected_registered_impact') as select:
+                acceptance.registered_impact([current], root=root)
+                select.assert_called_once_with({current}, root)
+                self.assertIsNone(acceptance.registered_impact([acceptance.MODEL], root=root))
+                self.assertIsNone(acceptance.registered_impact([current, acceptance.MODEL], root=root))
+                hashes = acceptance.checked_proof_inputs([current], {current}, set(), root, None)
+                self.assertEqual(hashes[acceptance.MODEL], acceptance.sha(model))
+                model.unlink()
+                self.assertIsNone(acceptance.registered_impact([current], root=root))
+                select.assert_called_once()
+
     def test_business_rust_plan_retains_both_crate_checks_and_source_bindings(self):
-        plan = acceptance.registered_impact([acceptance.MODEL], root=ROOT)
+        plan = acceptance.registered_impact([LIVE_MODEL], root=ROOT)
         self.assertEqual(plan['unmapped'], [])
         self.assertIn(str(LOOKUP / 'inventory.json'), plan['registered_rust_inputs'])
         self.assertIn('controller::lifecycle_inbox::tests::', plan['related_rust_checks'][0])
         self.assertIn('clippy', plan['related_rust_checks'][1])
         self.assertIn('inbox-admission-correct', {row['name'] for row in plan['required_jobs']})
-        self.assertIsNone(acceptance.registered_impact([acceptance.MODEL, 'tools/acceptance_receipts.py'], root=ROOT))
+        self.assertIsNone(acceptance.registered_impact([LIVE_MODEL, 'tools/acceptance_receipts.py'], root=ROOT))
 
     def test_source_digest_refresh_cannot_replace_any_other_input_or_rule(self):
         before = {'variants': [{'production_inputs': {acceptance.MODEL: 'a' * 64, 'other': 'b' * 64},

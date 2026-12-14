@@ -6,7 +6,7 @@
 
 ## 1. 实际差距与所有权
 
-[当前生命周期协议](../../sandbox-protocol/src/lifecycle.rs)已表达 Create/Renew/Unload/Resume/Destroy。正式收件、查询与原 SQLite 映射已连接；Resume 已沿原收件、`admit_lifecycle_resume` 与后台 `advance_recorded_lifecycle_resume` 接入。沿 [sandbox-host-service](../../sandbox-host-service/src/lib.rs) 连接 V4/V5；协议接受不等于 VM 动作成功，完整收件与恢复调用对应仍未闭合。
+[当前生命周期协议](../../crates/shared/protocol/src/lifecycle.rs)已表达 Create/Renew/Unload/Resume/Destroy。正式收件、查询与原 SQLite 映射已连接；Resume 已沿原收件、`admit_lifecycle_resume` 与后台 `advance_recorded_lifecycle_resume` 接入。沿 [sandbox-host-service](../../crates/host/service/src/lib.rs) 连接 V4/V5；协议接受不等于 VM 动作成功，完整收件与恢复调用对应仍未闭合。
 
 规范化消息至少绑定 deployment、认证中心/固定节点、owner、session、operation key、全文输入、期望版本、源/目标运行代及 capture。外部用户不指定宿主路径/PID、manifest 成功标志或任意命令；当前模板/配置来源仍受原合同约束。
 
@@ -31,7 +31,7 @@ V0 提供数值/JSON/TLS 结果基础；V1/V2 提供当前授权意图和耐久�
 
 ## 4. 当前字段合同与证明边界
 
-[真实字段和同步校验](../../sandbox-protocol/src/lifecycle.rs)的协议常量为 4，正式生命周期路由、持久收件及后台已经接线；不维护另一旧协议产品路径。数字格式标记不代表证明模块 V3 已完成。字段校验成功不能作为已接受、已捕获或已恢复的回复。请求、manifest、carrier 已有真实生成体及局部定理；当前源码重新绑定与事务/网络调用对应仍须验收。
+[真实字段和同步校验](../../crates/shared/protocol/src/lifecycle.rs)的协议常量为 4，正式生命周期路由、持久收件及后台已经接线；不维护另一旧协议产品路径。数字格式标记不代表证明模块 V3 已完成。字段校验成功不能作为已接受、已捕获或已恢复的回复。请求、manifest、carrier 已有真实生成体及局部定理；当前源码重新绑定与事务/网络调用对应仍须验收。
 
 | 字段/接口 | 准确表示与检查 | 不能从中推出 |
 |---|---|---|
@@ -45,13 +45,13 @@ V0 提供数值/JSON/TLS 结果基础；V1/V2 提供当前授权意图和耐久�
 
 请求的纯校验按版本、完整节点、deployment、期望类别和操作形状依次拒绝。Resume 允许废弃尝试留下的编号空洞，不要求目标恰好加一。原键查找/全文重放必须在当前阶段、窗口和资源检查之前处理；本库不读取账本，不用类型代替这项控制流。
 
-[SnapshotManifest](../../sandbox-protocol/src/lifecycle/manifest.rs)保存原 CaptureBinding、受保护配置指纹和完整文件记录。CaptureBinding 是原已接受捕获的操作/会话/源代/capture；后来的 Resume 具有自己的键，不能覆盖来源 capture 的原键。ContentDigest 是完整 32 字节 SHA-256 值，不与旧 core 的数值 ManifestDigest 转换；构造值不计算哈希或签发验证收据。
+[SnapshotManifest](../../crates/shared/protocol/src/lifecycle/manifest.rs)保存原 CaptureBinding、受保护配置指纹和完整文件记录。CaptureBinding 是原已接受捕获的操作/会话/源代/capture；后来的 Resume 具有自己的键，不能覆盖来源 capture 的原键。ContentDigest 是完整 32 字节 SHA-256 值，不与旧 core 的数值 ManifestDigest 转换；构造值不计算哈希或签发验证收据。
 
 文件按 state、memory、设备 profile 的全部可写盘顺序保存。每盘同时匹配原 drive_id，固定内部文件名为 state.bin、memory.bin、disk-N.img；profile 明确登记 drive_id 到原 jail 相对路径，不能仅靠数组位置选择来源。重复 drive/路径、缺少或额外文件、路径不符、零长度及总长度溢出拒绝。实际第一 runtime 的映射为 rootfs → rootfs.ext4 → disk-0.img，恢复复制到新 jail 的私有盘；不允许 VM 写回 bundle。
 
 最多 16 个可写盘是本接口的有限预算，不是 Firecracker 的通用上限或兼容性保证。snapshot_format 和工具/CPU/设备/镜像配置摘要须与原受保护 profile 比较；即使两个任意 profile 相同，也不能据此声明 VMM 兼容。实际文件白名单、原句柄/长度/内容摘要、冻结截面、同步发布及恢复资格分别由 V6/V5 提供，不能让 manifest 自己的字段批准自己。
 
-字节适配位于 [lifecycle](../../sandbox-internal/src/lifecycle.rs)：先检查原始字节预算，再调用固定 serde_json，最后调用上述真实守卫；原 JSON 错误及行列保留。输出复用已有 encode_bounded，不使用普通 to_vec 参考冒充服务器 Writer。该接线仍需本批实际生成体/库条件与正式验收；尚未宣称完整 serde、异步外壳或新端点已证明。实际证据与剩余条件只在覆盖记录和本批 PR 维护。
+字节适配位于 [lifecycle](../../crates/shared/internal-rpc/src/lifecycle.rs)：先检查原始字节预算，再调用固定 serde_json，最后调用上述真实守卫；原 JSON 错误及行列保留。输出复用已有 encode_bounded，不使用普通 to_vec 参考冒充服务器 Writer。该接线仍需本批实际生成体/库条件与正式验收；尚未宣称完整 serde、异步外壳或新端点已证明。实际证据与剩余条件只在覆盖记录和本批 PR 维护。
 
 ## 5. 同步核心与证明入口的连接
 
@@ -106,10 +106,10 @@ record 成功本身不保证后态通过完整校验。已有 capture frontier �
 业务前提，不能把未解的 V3 保持命题交给外部提供者，也不能收窄公共请求合同。
 
 
-当前中心 [Resume 构造](../../sandbox-center-core/src/lifecycle/resume.rs)从同一前项已保存的 Unloaded
+当前中心 [Resume 构造](../../crates/center/core/src/lifecycle/resume.rs)从同一前项已保存的 Unloaded
 事实取得 source／capture／digest，再用 source.checked_next() 构造目标；公开 Resume submission
 没有让调用者指定这些字段，也没有在这条路径独立预留运行代高水位。全局 operation_highwater
-是另一编号域。纯决定在克隆中构造后态；原 [authority](../../sandbox-center-store/src/authority.rs)
+是另一编号域。纯决定在克隆中构造后态；原 [authority](../../crates/center/store/src/authority.rs)
 在决定成功后提交同一封套，存储错误／未知提交会阻止继续使用旧 observed 视图，仍须由
 V1/V2 的实际值／耐久定理连接。当前 producer 的相邻目标策略与宿主较窄支持域可相容，
 不能据源码审查声称恢复调用链已证，或把公共请求合同改成必须加一。协议合法的空洞请求
@@ -134,7 +134,7 @@ Manifest 的任意已解码文件列表校验，与原文件白名单、实际�
 
 ## 7. Create 身份映射的同步边界
 
-[原收件实现](../../controller-service/src/controller/lifecycle_inbox.rs)的 `owner_for`
+[原收件实现](../../crates/host/controller/service/src/controller/lifecycle_inbox.rs)的 `owner_for`
 按首次完整外部 owner 匹配返回原映射；没有映射时，取完整 World owner 与原高水位的
 最大值并受检加一，耗尽返回 IdentifierExhausted。显式循环保留首次匹配和受检计数，
 不把表唯一性或 ID 非零添加为调用前提。

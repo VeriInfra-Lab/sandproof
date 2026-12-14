@@ -6,7 +6,7 @@
 
 ## 1. 从旧核心到新合同
 
-对应 [controller-core](../../controller-core/src/lib.rs)。原 Pause/Resume 核心已接入多代检查点、服务恢复准入和专用宿主动作；普通 Pause 的补偿保留原 Pausing、VM 和责任，失败继续沿原计划推进。正式链路及有限故障代表已有工程验收，准确版本与范围见[覆盖记录](../proof-coverage.md#current-status)；整体实现对应与全部故障交错证明仍未完成。旧逻辑 manifest 计数不能代替真实材料摘要，保留材料的局部性质也不单独证明失败后已恢复服务。
+对应 [controller-core](../../crates/host/controller/core/src/lib.rs)。原 Pause/Resume 核心已接入多代检查点、服务恢复准入和专用宿主动作；普通 Pause 的补偿保留原 Pausing、VM 和责任，失败继续沿原计划推进。正式链路及有限故障代表已有工程验收，准确版本与范围见[覆盖记录](../proof-coverage.md#current-status)；整体实现对应与全部故障交错证明仍未完成。旧逻辑 manifest 计数不能代替真实材料摘要，保留材料的局部性质也不单独证明失败后已恢复服务。
 
 本模块拥有逻辑 `Session`、`Operation`、`Capture`、运行资格、预留和逻辑工作；V5 提供持久性，V6 提供物理效果。不把持久记录和真实 VMM 状态定义为同一对象。
 
@@ -46,8 +46,8 @@
 
 ### 普通暂停登记与 Stop 的函数边界
 
-实际 [worker 入口](../../controller-core/src/worker.rs) 唯一转发到
-[`worker::pause_stop::record`](../../controller-core/src/worker/pause_stop.rs)，
+实际 [worker 入口](../../crates/host/controller/core/src/worker.rs) 唯一转发到
+[`worker::pause_stop::record`](../../crates/host/controller/core/src/worker/pause_stop.rs)，
 不复制一套业务算法。函数正常返回时，`CommitSnapshot`、`StopVm` 由这条路径处理，
 其它命令返回 `None`，继续原 worker 分派。机器对应目标是 `record`、`execute`、
 `commit_snapshot`、`stop_vm` 的真实生成体及其实际依赖；外层唯一转发和未改路径

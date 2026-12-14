@@ -6,7 +6,7 @@
 
 ## 1. 输入输出与范围
 
-对应 [sandbox-api](../../sandbox-api/src/lib.rs) 与 [sandbox-center-service](../../sandbox-center-service/src/lib.rs) 的正式中心入口。本阶段重点是 create/unload/resume/destroy、请求窗口和授权结果查询。完整 get/list 投影、分页与所有兼容端点后置；原功能/检查不删除。
+对应 [sandbox-api](../../crates/shared/api/src/lib.rs) 与 [sandbox-center-service](../../crates/center/service/src/lib.rs) 的正式中心入口。本阶段重点是 create/unload/resume/destroy、请求窗口和授权结果查询。完整 get/list 投影、分页与所有兼容端点后置；原功能/检查不删除。
 
 公开路径/schema 和键规则以[模块合同](../module-contracts.md#身份请求和结果)为准。客户端第一次发操作前已有键，owner 从鉴权派生，规范化输入含种类、完整参数、会话和期望版本；不能事后生成内部 ID 冒充客户端可重试身份。
 

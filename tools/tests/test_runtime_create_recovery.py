@@ -125,7 +125,7 @@ class RuntimeCreateRecoveryTests(unittest.TestCase):
                 terminal_result(center,host,self.identity)
 
     def test_current_versions_match_the_shared_production_constants(self):
-        source = (Path(__file__).resolve().parents[2] / 'sandbox-protocol/src/internal.rs').read_text()
+        source = (Path(__file__).resolve().parents[2] / 'crates/shared/protocol/src/internal.rs').read_text()
         actual = {}
         for field, name in (('internal_protocol', 'INTERNAL_PROTOCOL_VERSION'),
                             ('center_store', 'CENTER_STORE_FORMAT_VERSION'),
@@ -135,7 +135,7 @@ class RuntimeCreateRecoveryTests(unittest.TestCase):
             actual[field] = int(values[0])
         self.assertEqual(CURRENT_VERSIONS, dict(internal_protocol=2, center_store=11, host_store=24))
         self.assertEqual(actual, CURRENT_VERSIONS)
-        lifecycle = (Path(__file__).resolve().parents[2] / 'sandbox-protocol/src/lifecycle.rs').read_text()
+        lifecycle = (Path(__file__).resolve().parents[2] / 'crates/shared/protocol/src/lifecycle.rs').read_text()
         versions = re.findall(r'^pub const PROTOCOL_VERSION: u16 = (\d+);$', lifecycle, re.MULTILINE)
         self.assertEqual(versions, [str(LIFECYCLE_PROTOCOL_VERSION)])
 

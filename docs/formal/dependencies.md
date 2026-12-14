@@ -11,7 +11,7 @@
 
 ### 当前中心身份的薄连接
 
-[`CenterPeerRegistration::context_for_verified_peer`](../../sandbox-internal/src/lifecycle/peer.rs)只实例化既有 A9/B4：输入必须是原 `ProtectedServer` 在链、用途、时间、角色 pin 和 ALPN 检查后交给 `ProtectedHttp::respond` 的那个 `CertificatePin`。受保护配置将最多两个轮换 pin 绑定到同一 `CenterIdentity` 和完整本地 `NodeIdentity`；未登记 pin 拒绝，不能从 HTTP 头、正文或任意证书字节创建这个认证事实。
+[`CenterPeerRegistration::context_for_verified_peer`](../../crates/shared/internal-rpc/src/lifecycle/peer.rs)只实例化既有 A9/B4：输入必须是原 `ProtectedServer` 在链、用途、时间、角色 pin 和 ALPN 检查后交给 `ProtectedHttp::respond` 的那个 `CertificatePin`。受保护配置将最多两个轮换 pin 绑定到同一 `CenterIdentity` 和完整本地 `NodeIdentity`；未登记 pin 拒绝，不能从 HTTP 头、正文或任意证书字节创建这个认证事实。
 
 输出 `AuthenticatedCenterContext` 不可反序列化，但公开工厂是明确的可信装配接缝，Rust 类型本身不证明调用者无法伪造。配置/pin 来源与调用绑定仍须在正式服务接线时核对；已有摘要值测试只检查映射，不证明 TLS 握手。`AcceptedLifecycleIntent::validate` 的中心全文、部署、原请求节点和接受版本检查属于自有同步判断，不将其整体列为 B4。持久接受、授权、原对象选择、材料完整、退出、清理和发布仍由各业务模块证明。
 
@@ -162,9 +162,9 @@ A_safe允许恶意来宾/坏请求/断网/资源不足，但依赖宿主隔离�
 
 | 编号与实际使用点 | 可依赖的机械保证 | 使用方仍须证明或绑定 |
 |---|---|---|
-| B1 后台任务与许可：[HostLifecycle](../../sandbox-host-service/src/lib.rs)、[status_admission](../../sandbox-host-service/src/status_admission.rs) | 使用原 work/status 池；许可与回调交给同一任务，许可不复制、至多释放一次；排队/运行的后台工作继续持额，丢弃等待方不提前释放。普通入口领取失败不提交；健康查询先有一个 status 预留，再排队取得原 work 许可；排队取消归还已取得预留，取得后两张许可随同一后台工作持有。排队公平及任务最终获调度仅在版本和调度前提成立时使用 | 池初始容量、全局共享关系、实际回调与完整参数/结果绑定；回调业务定理及峰值预算。领取失败与 JoinError 均可能映射 Busy，但后者允许已有部分业务效果；不把状态等待队列合同当业务总能启用或总能结束 |
+| B1 后台任务与许可：[HostLifecycle](../../crates/host/service/src/lib.rs)、[status_admission](../../crates/host/service/src/status_admission.rs) | 使用原 work/status 池；许可与回调交给同一任务，许可不复制、至多释放一次；排队/运行的后台工作继续持额，丢弃等待方不提前释放。普通入口领取失败不提交；健康查询先有一个 status 预留，再排队取得原 work 许可；排队取消归还已取得预留，取得后两张许可随同一后台工作持有。排队公平及任务最终获调度仅在版本和调度前提成立时使用 | 池初始容量、全局共享关系、实际回调与完整参数/结果绑定；回调业务定理及峰值预算。领取失败与 JoinError 均可能映射 Busy，但后者允许已有部分业务效果；不把状态等待队列合同当业务总能启用或总能结束 |
 | B2 锁、共享对象和快照的薄接线 | 原锁互斥保护同一对象；获取/释放、共享句柄身份、被保护快照与读写回写按登记事件对应；中毒、错误、等待取消及可能阻塞不被抹去 | 哪些字段受该锁保护、快照是否足以作决定、在锁下调用哪个真实核心、回写顺序与共同不变量；跨锁顺序、重入、跨 await 持锁和无环等待不自动由互斥保证 |
-| B3 网关任务、撤销信号与流驱动：[until_revoked](../../sandbox-data-transport/src/revocation.rs)、[drain](../../sandbox-host-service/src/data_gateway/drain.rs) | 原信号/连接/租约身份不串线；已撤销或权限方已关闭时优先结束本次等待，不 poll 工作；后续撤销按实际 select/poll 观察中止该 future；字节、结束、错误和句柄按库合同传递；body 与 relay 的独立持有、Drop 通知按登记接线发生 | 撤销权限和生效点、已授权完整绑定、已写字节及预算、终局分类、真实退出/排空证据、Unknown 保持及释放许可。撤销到被观察前可能已有 I/O；Drop 通知不提供 relay 退出或全部排空证明，未确认退出时保留未知 |
+| B3 网关任务、撤销信号与流驱动：[until_revoked](../../crates/shared/data-transport/src/revocation.rs)、[drain](../../crates/host/service/src/data_gateway/drain.rs) | 原信号/连接/租约身份不串线；已撤销或权限方已关闭时优先结束本次等待，不 poll 工作；后续撤销按实际 select/poll 观察中止该 future；字节、结束、错误和句柄按库合同传递；body 与 relay 的独立持有、Drop 通知按登记接线发生 | 撤销权限和生效点、已授权完整绑定、已写字节及预算、终局分类、真实退出/排空证据、Unknown 保持及释放许可。撤销到被观察前可能已有 I/O；Drop 通知不提供 relay 退出或全部排空证明，未确认退出时保留未知 |
 | B4 外部调用的薄参数/结果接线 | 固定 API/调用目标接收给定的原完整参数与稳定句柄；给定码的封装、成功值与错误如实传递，部分效果和未知不被抹去，修改范围及借用/所有权按合同传递 | 选择哪个对象、命令、SQL/Lua 文本和参数；错误/未知的业务解释及是否重试、提交、发布、确认或释放。动态外壳不包含自有鉴权、恢复或结果判断；有状态回调的次数/顺序/状态必须显式保留 |
 
 B1 和 B3 的 `until_revoked` 已有下面的逐符号范围和条件模型；B2、B3 的其它操作及 B4 是获准登记的类别，只有补齐实际符号、合同和依据的使用点才能引用，不能把整类直接当作已验证适配。以上不是整文件/整个服务的可信白名单。每批列出实际函数及不可抽取语句，固定摘要，删去与本批无关的保证；有业务判断的同一函数先拆出真实同步核心。B1–B4 的源码审查、确定性测试和错误对照核对真实接线；若未形成机器精化，最终结论明确以该绑定符合合同为条件，不能声称所有 Rust 已获证明。接口签名仍含不支持类型时改用具体值/句柄/结果边界并重新预检；无法以窄接口和合理重构接通则报告阻断，不自动扩大工具开发。
@@ -364,8 +364,8 @@ V3 自有 save_using 仍真实执行 validate -> encode -> bytes.len 对 reserve
 
 | 引擎/代码 | 外部合同与部署核对 | 自有待证连接 |
 |---|---|---|
-| Redis 7.2.16，[store](../../sandbox-center-store/src/store.rs)/[writer](../../sandbox-center-store/src/writer.rs) | 专用受保护IPv4回环端点、ACL、单有效写者和进程租约；冻结AOF always、noeviction、禁止截断加载及重写配置；恢复/错误语义按[中心持久化合同](../module-contracts.md#中心持久化与恢复) | READ/CAS、完整字节/修订、耐久确认、写围栏/reaffirm、缓存/outbox/确认/退休（V2），不能把整个RedisLedger当外部原语 |
-| SQLite，[journal](../../controller-service/src/journal.rs)/[transaction](../../controller-service/src/controller/transaction.rs) | 候选锁定的rusqlite/libsqlite3版本，WAL＋synchronous FULL、文件系统同步合同、排他控制租约 | 同事务保存身份/输入/计划/额度/寿命/outbox；未知提交/缓存/检查点连续尾/退休（V5）；VM不在SQL事务中 |
+| Redis 7.2.16，[store](../../crates/center/store/src/store.rs)/[writer](../../crates/center/store/src/writer.rs) | 专用受保护IPv4回环端点、ACL、单有效写者和进程租约；冻结AOF always、noeviction、禁止截断加载及重写配置；恢复/错误语义按[中心持久化合同](../module-contracts.md#中心持久化与恢复) | READ/CAS、完整字节/修订、耐久确认、写围栏/reaffirm、缓存/outbox/确认/退休（V2），不能把整个RedisLedger当外部原语 |
+| SQLite，[journal](../../crates/host/controller/service/src/journal.rs)/[transaction](../../crates/host/controller/service/src/controller/transaction.rs) | 候选锁定的rusqlite/libsqlite3版本，WAL＋synchronous FULL、文件系统同步合同、排他控制租约 | 同事务保存身份/输入/计划/额度/寿命/outbox；未知提交/缓存/检查点连续尾/退休（V5）；VM不在SQL事务中 |
 
 Redis 脚本原子执行指不被其他请求插入，不保证任意多写脚本报错后回滚；当前实际脚本把检查放在唯一HSET之前，需V2证明这一事实。读成功只构造Observed；Committed要经过实际CAS与健康/耐久确认。未知写围栏不能靠再次读到旧记录解除，reaffirm须提交原完整payload的新修订后再派发。[Redis脚本](https://redis.io/docs/latest/develop/programmability/eval-intro/)、[Redis持久化](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)
 
@@ -424,11 +424,11 @@ SQLite可恢复到提交前/后不等于外部效果未发生。同步承诺受�
 
 | 依赖 | 固定/检查来源 | 精确前提及自有责任 |
 |---|---|---|
-| rustls/tokio-rustls、证书验证和密码学 | [Cargo.lock](../../Cargo.lock)、[tls.rs](../../sandbox-internal/src/tls.rs)；当前0.23.45/0.26.6 | TLS1.3、证书链/有效期/用途和DNS证书名；关闭提前数据/会话恢复。安全算法为A9/A12，叶摘要→角色/节点、固定地址、私钥保护、错误处理归V3 |
+| rustls/tokio-rustls、证书验证和密码学 | [Cargo.lock](../../Cargo.lock)、[tls.rs](../../crates/shared/internal-rpc/src/tls.rs)；当前0.23.45/0.26.6 | TLS1.3、证书链/有效期/用途和DNS证书名；关闭提前数据/会话恢复。安全算法为A9/A12，叶摘要→角色/节点、固定地址、私钥保护、错误处理归V3 |
 | Tokio/Hyper/Axum/bytes、异步I/O | Cargo.lock及实际poll/await/select/drop调用 | A6的短读写、错误、关闭、取消语义及库队列上界；B1–B3 提供登记的薄接线，V8 等模块证明业务回调、预算/撤销/退出判断；取消future不等于外部进程退出 |
 | serde/JSON、redis/rusqlite客户端、容器/整数模型 | Cargo.lock、实际derive/校验/命令、固定外部模型 | A6 的引擎/标准派生与库最小合同；自有大小/合法性、完整字段绑定、拒绝顺序及 SQL/Lua 业务桥接由V0/V2/V3/V5/V7证明 |
 | Linux/文件系统/netfilter/pidfd/cgroup/进程 | 候选宿主版本、受保护目录/账号、稳定句柄与控制租约、运行预检 | A2/A3/A5，包含部分失败/对象替换/未知；对象选择、调用顺序/脚本与精确清理归V6 |
-| 时钟 | [clock](../../controller-service/src/application/clock.rs)及中心Clock入口、候选时间同步配置 | A8需区分逻辑单调与跨机误差；V5/V7/V9证明单位、截止/重启及竞争，不凭单调时钟承诺现实时间SLA |
+| 时钟 | [clock](../../crates/host/controller/service/src/application/clock.rs)及中心Clock入口、候选时间同步配置 | A8需区分逻辑单调与跨机误差；V5/V7/V9证明单位、截止/重启及竞争，不凭单调时钟承诺现实时间SLA |
 | 固定envd/SDK | [版本锁](../../references/v1-baseline.json)、[兼容合同](../../tests/compat/contract.json) | A7分开启动/完成、Connect会话、退出/子进程、文件完成和失败部分效果；V8忠实转发/原绑定，不证明整个envd/SDK |
 | 模板服务 | [蓝图](../project-blueprint.md)和[模块合同](../module-contracts.md) | A10包含第三方工具及自有构建/管理/别名/登记/发布/产物服务，整体不证明；核心使用授权、不可变描述/长度/摘要/形状、获批绑定和清理仍证明 |
 | Rust编译器、Charon/Aeneas、Lean内核 | [工具链说明](../../verification/README.zh-CN.md)、lean-toolchain/lake-manifest与抽取脚本 | 单列生产编译器/抽取前端/翻译器/内核信任角色和外部模型；不宣称任意Rust无损；V0/各模块补实际精化与生成摘要 |
@@ -566,7 +566,7 @@ Request 新调用点复用既有 A6 布尔/Option 模型，不新增自有业务
 
 这组根并入原 V0 抽取，与已有身份/数值共享同一份生成 Rust 类型；实现对应和原公共定理可以在同一 Lean 环境组合，不维护第二份同名类型。
 
-`A6-json-counter-leaf` 只覆盖 [PositiveCounter](../../sandbox-protocol/src/internal.rs) 的真实泛型 `Deserialize`、原 `TryFrom<u64>` 和有限错误分支。它依赖已有显式闭包重构，未新增生产改动；不将整个 `from_slice<ControlIdentity>` 或自有校验设为不透明接口。实际 `u64::deserialize`、具体整数 visitor、校验、错误闭包及 `InternalError::fmt` 均保留透明生成体。三个[抽取根](../../verification/extract-foundations/src/json.rs)直接调用原实现；错误透传根仅登记引擎错误的表示，不认证其内容。
+`A6-json-counter-leaf` 只覆盖 [PositiveCounter](../../crates/shared/protocol/src/internal.rs) 的真实泛型 `Deserialize`、原 `TryFrom<u64>` 和有限错误分支。它依赖已有显式闭包重构，未新增生产改动；不将整个 `from_slice<ControlIdentity>` 或自有校验设为不透明接口。实际 `u64::deserialize`、具体整数 visitor、校验、错误闭包及 `InternalError::fmt` 均保留透明生成体。三个[抽取根](../../verification/extract-foundations/src/json.rs)直接调用原实现；错误透传根仅登记引擎错误的表示，不认证其内容。
 
 解码器和错误字典是显式参数：整数解码成功后才运行非零检查；非零值原样返回，零走原 `custom(InvalidCounter)`，已有引擎错误、模型失败、发散及外部效果按原顺序传播。`custom` 允许失败。这是生成函数与独立后处理规格的对应，不是 JSON 扫描器、完整字节入口或可变 parser 已验证。具体引擎须落实正确的 u64 读取和原输入/状态/错误/字典绑定，不能先完整读取并检查尾随字符再检查非零；真实 `0 x` 数据错误与 `1 x` 尾随语法错误由引擎回归核对。
 
@@ -632,7 +632,7 @@ Linux 前端还产生固定类型的自动 `DropGlue`，纯后端不输出这些
 
 ### A6 DataLease 只读观察接口
 
-`A6-data-drain-read` 只用于真实 [DataLease](../../controller-service/src/application/data_drain.rs) 的 `routes_dropped/drained` 两个共享借用读方法。抽取入口通过 `#[path]` 引用原生产文件；实际自有判断保留生成体，由 [独立策略](../../SandboxModel/Boundaries/DataDrain/Model.lean)、[表示关系](../../SandboxModel/Boundaries/DataDrain/Representation.lean)及[对应证明](../../SandboxModel/Boundaries/DataDrain/Refinement.lean)连接。源码、三项库模型、抽取参数、两版标准库、工具与审计根由[输入清单](../../verification/data-drain-inputs.sha256)及[环境清单](../../verification/data-drain-environment.json)固定。工具检查复用已有 Linux 环境，不引入新工具版本。
+`A6-data-drain-read` 只用于真实 [DataLease](../../crates/host/controller/service/src/application/data_drain.rs) 的 `routes_dropped/drained` 两个共享借用读方法。抽取入口通过 `#[path]` 引用原生产文件；实际自有判断保留生成体，由 [独立策略](../../SandboxModel/Boundaries/DataDrain/Model.lean)、[表示关系](../../SandboxModel/Boundaries/DataDrain/Representation.lean)及[对应证明](../../SandboxModel/Boundaries/DataDrain/Refinement.lean)连接。源码、三项库模型、抽取参数、两版标准库、工具与审计根由[输入清单](../../verification/data-drain-inputs.sha256)及[环境清单](../../verification/data-drain-environment.json)固定。工具检查复用已有 Linux 环境，不引入新工具版本。
 
 | 实际依赖接口 | 本批使用的保证 | 不能推出 |
 |---|---|---|
@@ -767,7 +767,7 @@ SQLite 的原子提交也依赖底层输入输出合同，且不替我们把数�
 
 ## B3 撤销等待的逐符号可信适配
 
-登记对象仅为 [until_revoked](../../sandbox-data-transport/src/revocation.rs)；以 integration `a2b8a4b6ce5c170c953130b57abc8c2d6c468d0b` 为来源，当前输入由[清单](../../verification/revocation-contract-environment.json)和[摘要](../../verification/revocation-contract-inputs.sha256)绑定。生产函数体保持原样，只增加确定性测试入口。原固定 Charon 直接预检真实入口返回 `Coroutines are not supported`，因此这里采用获准的条件接口模型，不将 async Rust 标记为已抽取。
+登记对象仅为 [until_revoked](../../crates/shared/data-transport/src/revocation.rs)；以 integration `a2b8a4b6ce5c170c953130b57abc8c2d6c468d0b` 为来源，当前输入由[清单](../../verification/revocation-contract-environment.json)和[摘要](../../verification/revocation-contract-inputs.sha256)绑定。生产函数体保持原样，只增加确定性测试入口。原固定 Charon 直接预检真实入口返回 `Coroutines are not supported`，因此这里采用获准的条件接口模型，不将 async Rust 标记为已抽取。
 
 ### A6-watch-select 原语提供什么
 
@@ -786,7 +786,7 @@ SQLite 的原子提交也依赖底层输入输出合同，且不替我们把数�
 
 ### 当前四处生产接线及使用者要证明什么
 
-四处调用均在 [data_gateway.rs](../../sandbox-host-service/src/data_gateway.rs)：正文准备、HTTP 握手、上游连接驱动、请求转发。三个直接等待点（正文准备、握手、请求转发）使用本次 permit 的 receiver；连接驱动使用从同一 receiver 克隆出的 `connection_revocation`，同时持有原 child/relay_exit/connection_lease，结束等待后仍执行原 relay stop。检查器记录全部 `*/src` 调用数量，包括测试，新增调用必须重新审查；文件摘要绑定原接线。这是源码审查范围，不是四个完整业务函数都已证明。
+四处调用均在 [data_gateway.rs](../../crates/host/service/src/data_gateway.rs)：正文准备、HTTP 握手、上游连接驱动、请求转发。三个直接等待点（正文准备、握手、请求转发）使用本次 permit 的 receiver；连接驱动使用从同一 receiver 克隆出的 `connection_revocation`，同时持有原 child/relay_exit/connection_lease，结束等待后仍执行原 relay stop。检查器记录全部 `*/src` 调用数量，包括测试，新增调用必须重新审查；文件摘要绑定原接线。这是源码审查范围，不是四个完整业务函数都已证明。
 
 使用者仍须证明：permit 属于正确请求/对象/代际及授权；信号对应同一权限且需要单调撤销时不重新置 false；撤销后的新准入拒绝；工作内业务、字节预算和可能已发生的效果；原 body/lease/relay 生命周期、未知保持及真实退出/排空证据。不能仅凭 Some、None、watch 当前值或局部 Drop 释放 VM 或宣告持久事务成功。网关其它循环、流操作和 B3 大类未由本登记自动覆盖。
 
@@ -818,7 +818,7 @@ SQLite 的原子提交也依赖底层输入输出合同，且不替我们把数�
 
 ### A6/B3/B4 Guest 持额消息
 
-范围是 [CommandOutput 的交接](../../sandbox-guest-service/src/command/streams.rs)和 [Frame 的持有/正常析构](../../sandbox-guest-service/src/command/body.rs)中的具体操作，不把 `publish`、`next`、`Producer`、驱动任务或整个 Guest 服务列为可信。来源为 integration `81885df6`；固定 Tokio 1.49.0、bytes 1.12.1。逐操作的源码锚点、公共结论、条件与业务提供方见[调用登记](../../verification/owned-message-environment.json)，输入见[摘要](../../verification/owned-message-inputs.sha256)。模型与工程检查的实际完成状态仅见[覆盖记录](../proof-coverage.md)。
+范围是 [CommandOutput 的交接](../../crates/guest/service/src/command/streams.rs)和 [Frame 的持有/正常析构](../../crates/guest/service/src/command/body.rs)中的具体操作，不把 `publish`、`next`、`Producer`、驱动任务或整个 Guest 服务列为可信。来源为 integration `81885df6`；固定 Tokio 1.49.0、bytes 1.12.1。逐操作的源码锚点、公共结论、条件与业务提供方见[调用登记](../../verification/owned-message-environment.json)，输入见[摘要](../../verification/owned-message-inputs.sha256)。模型与工程检查的实际完成状态仅见[覆盖记录](../proof-coverage.md)。
 
 | 实际操作 | 允许依赖的规则 | 使用方必须补的条件 |
 |---|---|---|
@@ -837,7 +837,7 @@ SQLite 的原子提交也依赖底层输入输出合同，且不替我们把数�
 
 ## A6/B2/B3 Notify：关闭广播与单接收者通知
 
-来源为 integration `70d08fd0`，固定 Tokio 1.49.0。范围是原 [PtyMaster](../../sandbox-guest-runtime/src/pty.rs) 的关闭信号，以及原 [Record.retired](../../sandbox-guest-service/src/command/registry.rs) 的单个保留任务；逐点条件和业务提供方见[登记](../../verification/notify-environment.json)，源码、库和验收绑定见[摘要](../../verification/notify-inputs.sha256)。这不是整个函数、服务或通用 Future 的可信白名单。
+来源为 integration `70d08fd0`，固定 Tokio 1.49.0。范围是原 [PtyMaster](../../crates/guest/runtime/src/pty.rs) 的关闭信号，以及原 [Record.retired](../../crates/guest/service/src/command/registry.rs) 的单个保留任务；逐点条件和业务提供方见[登记](../../verification/notify-environment.json)，源码、库和验收绑定见[摘要](../../verification/notify-inputs.sha256)。这不是整个函数、服务或通用 Future 的可信白名单。
 
 | 提供方与实际操作 | 可以依赖的保证 | 仍需使用方证明 |
 | --- | --- | --- |
@@ -853,12 +853,12 @@ SQLite 的原子提交也依赖底层输入输出合同，且不替我们把数�
 
 panic/unwind/abort、取消或崩溃只保留已观察前缀；没有正常返回就不补造广播完成、析构完成、退出或恢复。安全模型不承诺最终再次 poll、最终删除或调度公平。模型之外的真实 I/O、锁顺序和内部推进仍按所属 V8/V6/V9 义务完成。
 
-本条不覆盖 `notify_last`、多接收者单通知队列或任意混用单通知/广播。源码中 [reaper.wake](../../sandbox-runtime/src/child_process/reaper.rs) 的同名 `notify_one` 实为标准库 **Condvar**，由已有 typed MIR 定位确认；其窄接口和未覆盖项见本页独立 Condvar 合同；队列谓词/回收策略归 V6，不借本 Notify 条款认领。当前源码定位、原工具不支持诊断和确定性原生回归只支持所列可信条件，未证明全部 Rust 并发。
+本条不覆盖 `notify_last`、多接收者单通知队列或任意混用单通知/广播。源码中 [reaper.wake](../../crates/host/runtime/src/child_process/reaper.rs) 的同名 `notify_one` 实为标准库 **Condvar**，由已有 typed MIR 定位确认；其窄接口和未覆盖项见本页独立 Condvar 合同；队列谓词/回收策略归 V6，不借本 Notify 条款认领。当前源码定位、原工具不支持诊断和确定性原生回归只支持所列可信条件，未证明全部 Rust 并发。
 
 
 ## A6/B2/B3 JoinSet：收齐原任务与返回值
 
-固定 Tokio 1.49.0，生产来源为 integration `886f2dd6`。范围限于原 [中心监督](../../sandbox-center/src/runtime.rs)、[受保护连接组](../../sandbox-internal/src/protected_server.rs)和 [Guest 连接组](../../sandbox-guest-service/src/listener.rs)使用的 `new/spawn/len/is_empty/join_next/abort_all` 与正常组析构。三处源码、五份库实现、十二组机械操作和三项业务责任见[逐点登记](../../verification/joinset-environment.json)；[摘要](../../verification/joinset-inputs.sha256)固定实际输入。本条是既有 A6/B2/B3 的窄接法，不将整个服务、TLS 或业务回调列为可信。
+固定 Tokio 1.49.0，生产来源为 integration `886f2dd6`。范围限于原 [中心监督](../../crates/center/server/src/runtime.rs)、[受保护连接组](../../crates/shared/internal-rpc/src/protected_server.rs)和 [Guest 连接组](../../crates/guest/service/src/listener.rs)使用的 `new/spawn/len/is_empty/join_next/abort_all` 与正常组析构。三处源码、五份库实现、十二组机械操作和三项业务责任见[逐点登记](../../verification/joinset-environment.json)；[摘要](../../verification/joinset-inputs.sha256)固定实际输入。本条是既有 A6/B2/B3 的窄接法，不将整个服务、TLS 或业务回调列为可信。
 
 | 提供方与实际操作 | 可以依赖的保证 | 使用方仍须证明 |
 | --- | --- | --- |
@@ -891,7 +891,7 @@ panic/unwind/abort、取消或崩溃只保留已观察前缀；没有正常返�
 
 [守卫模型](../../SandboxModel/Boundaries/StdMutex/Guard.lean)证明逐步/有限历史的互斥、原身份、守卫失效、忙碌/中毒、正常释放和调用者给定写关系下的不变量保持。payload 仅投影原内联字段及句柄，不把别名可变堆冻结成快照，不复制 Rust 资源所有权。守卫被遗忘时原底层锁仍忙；停止使用该守卫也不授予唯一借用。
 
-实际 [SerialMutex::get_mut](../../controller-service/src/application/diagnostics.rs) 由原 Charon/Aeneas 透明抽取，[借用合同](../../SandboxModel/Boundaries/StdMutex/BorrowModel.lean)、[实现对应](../../SandboxModel/Boundaries/StdMutex/GetMut.lean)和[模型连接](../../SandboxModel/Boundaries/StdMutex/Bridge.lean)固定正常/中毒分支、原字段和回写。标准 Mutex 的独占借用库模型仍依 A6 符合性，不是标准库机器证明。吞中毒错误的实际 Rust 版本重新编译抽取后，被正确版同一 GetMutContract 内核反驳；它使用的 PoisonError<&mut T>::into_inner 专用绑定先核对实际 LLBC 借用实例，不适用于任意拥有值的 PoisonError<T>。
+实际 [SerialMutex::get_mut](../../crates/host/controller/service/src/application/diagnostics.rs) 由原 Charon/Aeneas 透明抽取，[借用合同](../../SandboxModel/Boundaries/StdMutex/BorrowModel.lean)、[实现对应](../../SandboxModel/Boundaries/StdMutex/GetMut.lean)和[模型连接](../../SandboxModel/Boundaries/StdMutex/Bridge.lean)固定正常/中毒分支、原字段和回写。标准 Mutex 的独占借用库模型仍依 A6 符合性，不是标准库机器证明。吞中毒错误的实际 Rust 版本重新编译抽取后，被正确版同一 GetMutContract 内核反驳；它使用的 PoisonError<&mut T>::into_inner 专用绑定先核对实际 LLBC 借用实例，不适用于任意拥有值的 PoisonError<T>。
 
 真实 Guest Meter::lock 和 PtyMaster::descriptor/close 分别登记原 Snapshot 和 Option<Arc<AsyncFd<OwnedFd>>>。Meter 的 exact=false、PTY 的中毒拒绝/恢复及 close 资格属于 V8/V6 业务；原句柄克隆仍可持有 FD，清空 Option/通知不提供物理退出或最后归还证据。两处共享借用入口的原工具预检保留后端非可结束借用、动态 I/O 错误类型障碍；条件模型、原源码审查和原生回归不冒充这两个入口已机器精化。
 
@@ -948,7 +948,7 @@ A4 采用固定 rusqlite 0.40.2/SQLite 3.53.2 的完整 Connection.execute API�
 
 ## A6/B2 Condvar：等待时释放，返回前重新持有原锁
 
-本条只覆盖固定标准库的 `Condvar::new/wait/wait_timeout/notify_one`，以及原 [Reaper](../../sandbox-runtime/src/child_process/reaper.rs) 的有限调用连接。两版库源、原对象、七组操作和业务提供方见[接口登记](../../verification/condvar-environment.json)。模型限定一次活跃等待，可以有其它线程在此期间取得、修改和释放同一个 Mutex；V6 提供这个 Reaper 的单一等待消费者及原锁绑定。多个同时等待者、`notify_all`、便利等待方法和公平性不能直接套用本条。
+本条只覆盖固定标准库的 `Condvar::new/wait/wait_timeout/notify_one`，以及原 [Reaper](../../crates/host/runtime/src/child_process/reaper.rs) 的有限调用连接。两版库源、原对象、七组操作和业务提供方见[接口登记](../../verification/condvar-environment.json)。模型限定一次活跃等待，可以有其它线程在此期间取得、修改和释放同一个 Mutex；V6 提供这个 Reaper 的单一等待消费者及原锁绑定。多个同时等待者、`notify_all`、便利等待方法和公平性不能直接套用本条。
 
 | 满足前提后可使用的保证 | 调用者仍须提供的条件和限制 |
 | --- | --- |

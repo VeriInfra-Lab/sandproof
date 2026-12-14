@@ -26,6 +26,7 @@ import time
 ROOT = Path(__file__).resolve().parents[3]
 HERE = Path('verification/experiments/stage1-protocol')
 sys.path.insert(0, str(ROOT))
+from tools.workspace_paths import source_path
 
 def _convergence(root=ROOT):
     spec = importlib.util.spec_from_file_location('stage1_finite_convergence', root/HERE/'convergence.py')
@@ -1131,7 +1132,7 @@ def _coordinator_entry(result):
                   **{name: generated+'recording.'+name.rsplit('::', 1)[1]
                      for name in (symbols['record'], symbols['provider'], wrapper)}}
     original = result.get('original_parent', {}).get('journal_entry', {})
-    if (entry != symbols | {key: _sha(ROOT/path) for key, path in paths.items()}
+    if (entry != symbols | {key: _sha(source_path(ROOT, path)) for key, path in paths.items()}
             or any(original.get(key) != value for key, value in symbols.items())
             or view.get('journal_entry') != entry or view.get('kernel_checked') is not False
             or view.get('translated') != translated
@@ -1170,7 +1171,7 @@ def _check_actual(result, job):
         if (not isinstance(hook, dict) or hook.get('trait') != 'sandproof_controller_service::CrashInjector'
                 or hook.get('receiver') != 'sandproof_controller_service::NeverCrash' or hook.get('method') != 'hit'
                 or hook.get('source') != 'controller-service/src/lib.rs'
-                or hook.get('source_sha256') != _sha(ROOT/hook['source'])
+                or hook.get('source_sha256') != _sha(source_path(ROOT, hook['source']))
                 or result.get('candidate_parent', {}).get('journal_hook') != hook
                 or any(result.get('original_parent', {}).get('journal_hook', {}).get(key) != hook.get(key)
                        for key in ('trait', 'receiver', 'method', 'source'))

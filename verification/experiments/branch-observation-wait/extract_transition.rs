@@ -1,4 +1,4 @@
-#[path = "../../../sandbox-host-service/src/data_gateway/pre_dispatch.rs"]
+#[path = "../../../crates/host/service/src/data_gateway/pre_dispatch.rs"]
 mod pre_dispatch;
 
 use pre_dispatch::{Completion, Decision};

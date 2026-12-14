@@ -1,5 +1,5 @@
 // Fixed envd permissions/path.go; Apache-2.0 license at
-// ../../../sandbox-guest-runtime/src/file_encoding/E2B-LICENSE.
+// ../../../crates/guest/runtime/src/file_encoding/E2B-LICENSE.
 package main
 
 import (

@@ -6,15 +6,15 @@
 
 ### 正式来宾服务的隔离重启组件
 
-[Start 参数分配回归](../sandbox-guest-runtime/tests/protocol_argument_budget.rs)检查完整字段、参数边界、超额后的非法元素/重复字段/尾帧错误，以及独立 Linux 子进程中的五百万空参数。子进程将地址空间硬限设置为其原有映射加 64 MiB，输入仍低于原 16 MiB 正文限额；该限制是回归测试条件，不是产品内存预算。父测试实际调用并回收标为 ignored 的子入口。[服务组合](../sandbox-guest-service/src/command_requests/tests/start/argument_budget.rs)同时检查 identity/gzip、显式/默认账户的原拒绝顺序、不进入登记/准备，以及失败的最后所有者退出前请求额度不归还。以上不替代正式 daemon 压力、全服务内存峰值或 KVM 验收。
+[Start 参数分配回归](../crates/guest/runtime/tests/protocol_argument_budget.rs)检查完整字段、参数边界、超额后的非法元素/重复字段/尾帧错误，以及独立 Linux 子进程中的五百万空参数。子进程将地址空间硬限设置为其原有映射加 64 MiB，输入仍低于原 16 MiB 正文限额；该限制是回归测试条件，不是产品内存预算。父测试实际调用并回收标为 ignored 的子入口。[服务组合](../crates/guest/service/src/command_requests/tests/start/argument_budget.rs)同时检查 identity/gzip、显式/默认账户的原拒绝顺序、不进入登记/准备，以及失败的最后所有者退出前请求额度不归还。以上不替代正式 daemon 压力、全服务内存峰值或 KVM 验收。
 
-[环境合成回归](../sandbox-guest-service/src/execution/tests.rs)核对覆盖后的精确条数/UTF-8 字节边界，以及账户、目录和非法变量名的原拒绝顺序。[独立 Linux 内存回归](../sandbox-guest-runtime/tests/context_environment_budget.rs)预热原账户工作线程，在已构造超额环境之后限制额外地址空间，要求原公开上下文合成返回 ResourceExhausted 而不复制完整环境；父测试实际执行并回收 ignored 子入口。此测试不启动用户进程、不经过正文解码，地址空间限制不是请求额度或产品预算；正式 daemon 的环境解码及并发压力仍须独立验收。
+[环境合成回归](../crates/guest/service/src/execution/tests.rs)核对覆盖后的精确条数/UTF-8 字节边界，以及账户、目录和非法变量名的原拒绝顺序。[独立 Linux 内存回归](../crates/guest/runtime/tests/context_environment_budget.rs)预热原账户工作线程，在已构造超额环境之后限制额外地址空间，要求原公开上下文合成返回 ResourceExhausted 而不复制完整环境；父测试实际执行并回收 ignored 子入口。此测试不启动用户进程、不经过正文解码，地址空间限制不是请求额度或产品预算；正式 daemon 的环境解码及并发压力仍须独立验收。
 
-[环境解码回归](../sandbox-guest-runtime/tests/protocol_environment_budget.rs)检查原合法请求等价、数量边界、分块边界前后及跨块转义键与未转义键的精确重复拒绝、超额后的非法字段/尾帧及参数拒绝优先；独立 Linux 子进程在原映射加 32 MiB 的地址空间条件下解码低于 16 MiB 正文的 120 万个唯一环境键。另用单 glibc arena、原映射加 64 MiB 的独立子进程对照需要兼容数字规范化的同规模输入，约束副本与键表的同时驻留；修复前该用例因分配失败退出。父测试实际执行并回收两种 ignored 子入口；这些是回归条件，不是产品预算。压缩组合另将重复键早于畸形值/尾部、字典顺序与输入顺序不同、多处重复及长转义键的原错误观察逐项对照，验证临时排序不能重排公开首个错误。完整 Start JSON 样例集另将紧凑路径与原路径逐项对照；固定 Go 全文入口还对全部案例启用零参数/环境额度，核对所有原失败及合法消息的不可执行标记分支；转义键内联/字节块边界、UTF-8 偏移、增长、换块及超单块完整键均覆盖，分块粒度不能成为新的公开输入限制。固定 Go 错误对照另追加多处重复、重复早于坏值/词法错误和跨块 token 位置样例；原有样例的编码/charset 组合保持，新增样例跑完整交叉组合。[服务组合](../sandbox-guest-service/src/command_requests/tests/start/environment_budget.rs)同时核对 identity/gzip、显式/默认账户、原 cwd/执行时限/非法变量名顺序、额度匹配、无登记/准备及失败最后所有者退出前不归还请求容量。这些检查不代替正式 daemon 的混合满额压力、错误诊断分配或全服务 E05 验收。
+[环境解码回归](../crates/guest/runtime/tests/protocol_environment_budget.rs)检查原合法请求等价、数量边界、分块边界前后及跨块转义键与未转义键的精确重复拒绝、超额后的非法字段/尾帧及参数拒绝优先；独立 Linux 子进程在原映射加 32 MiB 的地址空间条件下解码低于 16 MiB 正文的 120 万个唯一环境键。另用单 glibc arena、原映射加 64 MiB 的独立子进程对照需要兼容数字规范化的同规模输入，约束副本与键表的同时驻留；修复前该用例因分配失败退出。父测试实际执行并回收两种 ignored 子入口；这些是回归条件，不是产品预算。压缩组合另将重复键早于畸形值/尾部、字典顺序与输入顺序不同、多处重复及长转义键的原错误观察逐项对照，验证临时排序不能重排公开首个错误。完整 Start JSON 样例集另将紧凑路径与原路径逐项对照；固定 Go 全文入口还对全部案例启用零参数/环境额度，核对所有原失败及合法消息的不可执行标记分支；转义键内联/字节块边界、UTF-8 偏移、增长、换块及超单块完整键均覆盖，分块粒度不能成为新的公开输入限制。固定 Go 错误对照另追加多处重复、重复早于坏值/词法错误和跨块 token 位置样例；原有样例的编码/charset 组合保持，新增样例跑完整交叉组合。[服务组合](../crates/guest/service/src/command_requests/tests/start/environment_budget.rs)同时核对 identity/gzip、显式/默认账户、原 cwd/执行时限/非法变量名顺序、额度匹配、无登记/准备及失败最后所有者退出前不归还请求容量。这些检查不代替正式 daemon 的混合满额压力、错误诊断分配或全服务 E05 验收。
 
-[键表示回归](../sandbox-guest-runtime/src/file_protocol/request_json/key_arena.rs)覆盖空/NUL/Unicode、UTF-16 surrogate pair、15/16 字节内联边界及跨表示的精确相等/排序，并限制键结构不得因优化而增大。内联阈值只是存储选择，不拒绝长键；长键仍按原规则解码。[原压缩观察回归](../sandbox-guest-service/src/command_requests/compression/tests.rs)比较超额环境伴随转义重复键、gzip 损坏和坏尾帧时的完整原错误观察；命令 JSON 的固定 Go 全文对照仍沿原入口显式执行。
+[键表示回归](../crates/guest/runtime/src/file_protocol/request_json/key_arena.rs)覆盖空/NUL/Unicode、UTF-16 surrogate pair、15/16 字节内联边界及跨表示的精确相等/排序，并限制键结构不得因优化而增大。内联阈值只是存储选择，不拒绝长键；长键仍按原规则解码。[原压缩观察回归](../crates/guest/service/src/command_requests/compression/tests.rs)比较超额环境伴随转义重复键、gzip 损坏和坏尾帧时的完整原错误观察；命令 JSON 的固定 Go 全文对照仍沿原入口显式执行。
 
-[服务任务计数回归](../sandbox-guest-service/src/task_accounting/tests.rs)用明确屏障检查未轮询取消、排队阻塞取消、实际返回与 panic、等待者丢失、runtime 退出超时、不同时间峰值、多 runtime 共同计数，以及算术/毒化异常不可恢复成精确观察。返回值另有存活责任，不能因任务归零视为内存释放。[真实监听器组合](../sandbox-guest-service/tests/task_accounting.rs)在独立进程用原 Listener 和有限响应编码器检查排队期间的异步/阻塞同时计数、连接满额不新增任务及实际退出归零；[正式 CLI 拒绝](../sandbox-guest-service/tests/daemon.rs)同时核对退出报告、原阶段诊断及 PID 状态不变。它们纳入完整 Linux 基础检查，不执行 KVM 或满额业务压力；整服务预算、依赖库开销、命令/文件组合峰值和 E05 仍须独立实测，不能把这些计数回归记作全服务资源验收。
+[服务任务计数回归](../crates/guest/service/src/task_accounting/tests.rs)用明确屏障检查未轮询取消、排队阻塞取消、实际返回与 panic、等待者丢失、runtime 退出超时、不同时间峰值、多 runtime 共同计数，以及算术/毒化异常不可恢复成精确观察。返回值另有存活责任，不能因任务归零视为内存释放。[真实监听器组合](../crates/guest/service/tests/task_accounting.rs)在独立进程用原 Listener 和有限响应编码器检查排队期间的异步/阻塞同时计数、连接满额不新增任务及实际退出归零；[正式 CLI 拒绝](../crates/guest/service/tests/daemon.rs)同时核对退出报告、原阶段诊断及 PID 状态不变。它们纳入完整 Linux 基础检查，不执行 KVM 或满额业务压力；整服务预算、依赖库开销、命令/文件组合峰值和 E05 仍须独立实测，不能把这些计数回归记作全服务资源验收。
 
 正式装配的任务压力验收按[模块合同](module-contracts.md)的原容量和同步析构重叠计算各类别及合计上界，保存精确源码、配置与二进制摘要。使用退出报告的同一 `total.peak`，逐类核对 `peak`，并要求 `exact=true`；不能相加不同时间的分项峰值。正常收尾另要求 live 归零及独立进程/文件清理；强杀、未知或仍存活任务保留原失败，不补造退出报告。工作负载应同时覆盖保留记录满额、普通/控制请求、文件 RPC/慢传输和取消后的排队工作，保持原期限与配额。环境解码还须覆盖压缩、数字规范化和接近正文限额才发现的重复键，原完整错误与后续合法请求均应保留。有限压力通过只支持已执行的组合，任务上界不代替整服务内存声明；daemon RSS 样本、worker/用户进程及整 VM 的观察范围分别报告。
 
@@ -22,7 +22,7 @@
 
 该场景须核对部分上传的实际前缀、完整下载摘要、同一 daemon 身份、来宾及原 VMM OOM 计数、销毁前的内核 memory.peak，以及压力释放后的合法业务。daemon RSS 采样注明间隔与次数，不当作连续峰值；任务峰值来自独立的原计数器，不能从采样线程数推导。直接来宾入口的压缩/多请求诊断保留其独立环境和预算，不折算为公共网关等价负载。失败时先保存原错误及可取得的现场观察，随后按原身份销毁并独立核对进程、UID 范围、网络、磁盘、暂存目录及 cgroup；清理成功不能改写失败，后一轮通过也不能证明前一轮未知错误的根因。各项通过只支持已执行的工作负载，E01/E05 整体仍须对照完整验收清单复核。
 
-[单写登记容量回归](../sandbox-guest-runtime/tests/preparation/registration_capacity_http.rs)用一个阻塞线程和明确屏障保留已取消但尚未执行完的 PID 登记工作，再通过原 CommandHttp 发起另一个 Start：检查明确 EOS 拒绝、无用户命令效果、原 registry/worker 收尾、最后响应字节占额，以及真实登记工作退出后的单次合法执行。拒绝编码另覆盖 identity/gzip 的精确预算、原期限和存储 Busy/WriteUnknown 不可误映射。[共享样例](../tests/compat/guest-service-contract.json)同时由真实 Rust 编排回归及固定同步/异步 SDK 错误解析检查读取；后者使用合成回环响应，不代替 SDK 经真实 VM 的组合。该分支修复不能仅因一次实机未复现就被认定为此前所有 502 的根因；同提交实机与原失败证据须分别保留。
+[单写登记容量回归](../crates/guest/runtime/tests/preparation/registration_capacity_http.rs)用一个阻塞线程和明确屏障保留已取消但尚未执行完的 PID 登记工作，再通过原 CommandHttp 发起另一个 Start：检查明确 EOS 拒绝、无用户命令效果、原 registry/worker 收尾、最后响应字节占额，以及真实登记工作退出后的单次合法执行。拒绝编码另覆盖 identity/gzip 的精确预算、原期限和存储 Busy/WriteUnknown 不可误映射。[共享样例](../tests/compat/guest-service-contract.json)同时由真实 Rust 编排回归及固定同步/异步 SDK 错误解析检查读取；后者使用合成回环响应，不代替 SDK 经真实 VM 的组合。该分支修复不能仅因一次实机未复现就被认定为此前所有 502 的根因；同提交实机与原失败证据须分别保留。
 
 [正式 daemon 重启检查](../tests/system/guest_daemon_restart.py)在新的 Linux x86_64 PID、网络和挂载命名空间中执行实际 `initialize/serve` 二进制与 worker，固定 MMDS 地址由隔离的受控服务提供；不改生产地址、监听器或处理器。固定 SDK 的同步/异步原 RPC 客户端分别保持一个真实命令，强杀原 daemon 后核对原 pidfd 仍存活且订阅没有伪造 End；重开原持久文件后，未初始化及错误令牌拒绝，重新初始化后旧 PID/tag 的 Connect、输入、关闭输入、信号和 resize 全部明确拒绝。新命令可复用 tag 正常结束而不接管旧进程；原进程只由测试的原 FIFO 释放并按 pidfd 等待。错误 VM 身份启动拒绝且原文件内容/inode 保持。测试进程本身必须为隔离空间的 root/PID 1，网络只含 lo，普通直接执行及 `-O` 均拒绝。失败收尾仅操作本轮捕获的 pidfd，PID 命名空间退出是未知后代的额外收尾边界。
 
@@ -59,13 +59,13 @@ sudo timeout --signal=KILL 150 unshare --mount --net --pid --fork --kill-child -
 - E09 核对 release/profile、安装载荷、实际启动与新不可变模板的同一身份，保留错版本/摘要和初始化失败的拒绝证据；旧模板保留/退休及默认别名政策只在[模块合同](module-contracts.md)维护。
 - E10 在原权威文档同步能力、迁移与未证明边界，交付记录绑定源码/模板/宿主/依赖及成功、失败、退出和精确清理。结果进入 main 后才可按全部适用项关工程单；不能把 #101 的待证义务改写为外部正确性假设。
 
-来宾监听器的[合并正文回归](../sandbox-guest-service/src/listener/tests/read_budget.rs)使用真实固定 HTTP 解析器和保持连接的确定性输入，不依赖 TCP 时序；核对原 16 KiB 读取边界及原上传帧检查。原版本可能交付 24 KiB 帧并触发断流/上游 502；必须保留失败断言，修复不能增大正文/块/期限。另核对等待和 I/O 错误不能变成成功 EOF。组件通过后仍须用同提交来宾产物在真实沙箱执行原 SDK 文件矩阵，不能用带诊断日志的一轮未复现代替原失败归因。
+来宾监听器的[合并正文回归](../crates/guest/service/src/listener/tests/read_budget.rs)使用真实固定 HTTP 解析器和保持连接的确定性输入，不依赖 TCP 时序；核对原 16 KiB 读取边界及原上传帧检查。原版本可能交付 24 KiB 帧并触发断流/上游 502；必须保留失败断言，修复不能增大正文/块/期限。另核对等待和 I/O 错误不能变成成功 EOF。组件通过后仍须用同提交来宾产物在真实沙箱执行原 SDK 文件矩阵，不能用带诊断日志的一轮未复现代替原失败归因。
 
-#311 的[固定 SDK 输入回归](../tests/system/sdk_guest_input_limits.py)读取实际安装的版本 3 配置及摘要，保持原内部写块数值，覆盖同步/异步、root/ubuntu：恰好写块、写块加一和 65,792 字节均以单次 SDK 调用成功，再保留多次调用传输同一二进制的检查，最终核对全部长度/摘要和原 PID/服务身份。它不替换或修改既有 `sdk_command_input.py`。原 HTTP 正文超限的写前拒绝、后续合法调用、一次性效果及容量归还继续由[真实 worker HTTP 回归](../sandbox-guest-runtime/tests/preparation/input_limit_http.rs)验收；不能把取消/超时算成精确预算拒绝。
+#311 的[固定 SDK 输入回归](../tests/system/sdk_guest_input_limits.py)读取实际安装的版本 3 配置及摘要，保持原内部写块数值，覆盖同步/异步、root/ubuntu：恰好写块、写块加一和 65,792 字节均以单次 SDK 调用成功，再保留多次调用传输同一二进制的检查，最终核对全部长度/摘要和原 PID/服务身份。它不替换或修改既有 `sdk_command_input.py`。原 HTTP 正文超限的写前拒绝、后续合法调用、一次性效果及容量归还继续由[真实 worker HTTP 回归](../crates/guest/runtime/tests/preparation/input_limit_http.rs)验收；不能把取消/超时算成精确预算拒绝。
 
-[gzip 网关回归](../sandbox-data-transport/src/tests/gzip.rs)覆盖压缩与展开双预算、零字节、精确边界/超限、坏头/CRC/截断、实际 HTTP 转发、最后字节副本背压及取消后真实工作退出再归还容量；原固定 SDK 的 `gzip=True` 进入实际网关组合检查。完整 KVM 仍运行原 `sdk_guest_compare.py`，要求新不可变 Rust 模板和固定 Go 模板分别通过同一调用集，保留失败与精确销毁/残留结果。组件、SDK 组合与实机结果分别记录，未执行不得标为通过。
+[gzip 网关回归](../crates/shared/data-transport/src/tests/gzip.rs)覆盖压缩与展开双预算、零字节、精确边界/超限、坏头/CRC/截断、实际 HTTP 转发、最后字节副本背压及取消后真实工作退出再归还容量；原固定 SDK 的 `gzip=True` 进入实际网关组合检查。完整 KVM 仍运行原 `sdk_guest_compare.py`，要求新不可变 Rust 模板和固定 Go 模板分别通过同一调用集，保留失败与精确销毁/残留结果。组件、SDK 组合与实机结果分别记录，未执行不得标为通过。
 
-对应组件回归检查[原工作门的有界健康采样](../sandbox-host-service/tests/driver.rs)、[无上传 EOF 的来宾断流](../sandbox-data-transport/src/tunnel.rs)和[真实 worker 输入拒绝后的继续读写](../sandbox-guest-runtime/tests/preparation/input_limit_http.rs)。定点诊断先保留 503 与节点健康期限、原中心/宿主无载荷故障分类，不因单轮未复现就宣布旧故障已解决；不得延长有效期、增加测试容量或移除原检查。上述入口仍须按精确候选分别记录组件、SDK 和 KVM 实跑证据。
+对应组件回归检查[原工作门的有界健康采样](../crates/host/service/tests/driver.rs)、[无上传 EOF 的来宾断流](../crates/shared/data-transport/src/tunnel.rs)和[真实 worker 输入拒绝后的继续读写](../crates/guest/runtime/tests/preparation/input_limit_http.rs)。定点诊断先保留 503 与节点健康期限、原中心/宿主无载荷故障分类，不因单轮未复现就宣布旧故障已解决；不得延长有效期、增加测试容量或移除原检查。上述入口仍须按精确候选分别记录组件、SDK 和 KVM 实跑证据。
 
 私有构建数据路由也输出原节点新鲜度拒绝的固定 `CenterNodeFreshness` 分类，仍返回 Busy；仅有通用 `CenterDataAuthorization` 不能直接断言是健康过期。实际 Redis 回归核对过期拒绝不修改权威状态、其他租户拒绝和原观察恢复后的同一路由，不自动重传失败上传或创建替代 VM。
 
@@ -73,7 +73,7 @@ sudo timeout --signal=KILL 150 unshare --mount --net --pid --fork --kill-child -
 
 原中心状态观察另保留有限的 `center_observation` 诊断：区分状态请求未取得回复、原回复被拒绝、取得合格回复时旧健康期限已经过去。只记录本轮节点序号、原调用前后及宿主观察时间、旧期限和原时间策略，不输出节点字符串、路径、凭据、错误正文或模板数据。每个中心进程至多尝试写入 64 条，每条少于 512 字节，最后一条标明 `remaining=0`；写入失败也消耗名额且不重试。记录来自原调用及既有时间值，不新增状态请求、不改变准入、期限或权威提交；取得合格回复不等于后续提交成功。缺日志也可能是限额已用尽，不能当作健康或请求成功证据。
 
-中心健康/生命周期后台轮次按“本轮开始时刻 + 原扫描间隔”等待，原调用耗时计入间隔；慢轮次结束后不再额外等待整段间隔。仍只有原 Background 许可和一个实际阻塞工作，错过的轮次不积压、不重放，下一次短轮次恢复原间隔；关闭请求等待实际在途工作退出且优先于已到期的下一轮。[可推进时钟回归](../sandbox-center/src/runtime.rs)用屏障控制 1 秒/6 秒实际阻塞任务在原 2 秒间隔下的调度，并检查许可保持、无追赶队列和关闭收尾。健康窗口、状态请求期限、节点接受/过期判据及 Material 后台调度保持原值；本修正减少额外调度空档，不保证长于健康窗口的状态调用可用，也不代替实机成功与清理证据。
+中心健康/生命周期后台轮次按“本轮开始时刻 + 原扫描间隔”等待，原调用耗时计入间隔；慢轮次结束后不再额外等待整段间隔。仍只有原 Background 许可和一个实际阻塞工作，错过的轮次不积压、不重放，下一次短轮次恢复原间隔；关闭请求等待实际在途工作退出且优先于已到期的下一轮。[可推进时钟回归](../crates/center/server/src/runtime.rs)用屏障控制 1 秒/6 秒实际阻塞任务在原 2 秒间隔下的调度，并检查许可保持、无追赶队列和关闭收尾。健康窗口、状态请求期限、节点接受/过期判据及 Material 后台调度保持原值；本修正减少额外调度空档，不保证长于健康窗口的状态调用可用，也不代替实机成功与清理证据。
 
 使用隔离 Linux x86_64 主机，KVM API 12、cgroup v2、固定工具及镜像摘要；通用配置见[示例](../tests/system/host.example.json)，真实地址、SSH 名称和凭据在仓库外提供。使用 root 私有目录、独占 UID/网络范围、空且已委派的 cgroup 父组；不能修改共享祖先或全局网络来让测试通过。确需全局变更须先获批准并恢复原值。
 
@@ -242,7 +242,7 @@ wait 记录 initial_wait_outcome，再通过同一原 PID 的恢复订阅验证�
 | [私有系统盘](../tests/system/sdk_private_root.py)、[文件权限](../tests/system/sdk_file_permissions.py) | root/普通用户、两实例隔离、基础镜像不变、失败初始化不污染新实例 |
 | [公网规则](../tests/system/sdk_public_network.py)、[网络回执崩溃](../tests/system/sdk_network_receipt_crash.py) | 禁网/公网/静态 IPv4 的真实 TCP/UDP；宿主管理、私有目标及其他沙箱拒绝；丢回执恢复原规则 |
 | [网关慢流](../tests/system/gateway_slow_boundaries.py)、[上传中断](../tests/system/transfer_interruption.py) | 命令/文件超时、断线、大输出、迟到拒绝响应、撤销后中继停止并回收 |
-| [磁盘预留与耗尽](../tests/system/server_disk_reserve.py)、[物理文件系统组件](../sandbox-server/src/storage.rs)、[固定物理配置](../sandbox-node/src/physical_profile.rs)、[有界轮转](../tests/system/server_bounded_churn.py) | 空间不足仍能收尾、同文件系统要求与跨文件系统拒绝、部署 profile 与真实字节、位置复用及旧动作拒绝；组件通过不代替新入口的实机压力验收 |
+| [磁盘预留与耗尽](../tests/system/server_disk_reserve.py)、[物理文件系统组件](../crates/host/server/src/storage.rs)、[固定物理配置](../crates/host/node/src/physical_profile.rs)、[有界轮转](../tests/system/server_bounded_churn.py) | 空间不足仍能收尾、同文件系统要求与跨文件系统拒绝、部署 profile 与真实字节、位置复用及旧动作拒绝；组件通过不代替新入口的实机压力验收 |
 
 网络测试须按当前合同报告 IPv6 与 DNS 边界，不把来宾配置或仅拦 TCP/53 当作完整 DNS 防绕过。静态规则使用合同中的部署配置，不虚构固定 SDK 没有的创建字段。DNS 域名过滤/严格转发控制等未交付能力不能计入通过。
 

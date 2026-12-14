@@ -10,8 +10,8 @@ publish = false
 path = "lib.rs"
 
 [dependencies]
-sandproof-protocol = { path = "../../../../sandbox-protocol" }
-sandproof-controller-service = { path = "../../../../controller-service" }
+sandproof-protocol = { path = "../../../../crates/shared/protocol" }
+sandproof-controller-service = { path = "../../../../crates/host/controller/service" }
 
 # Match the real service unit-test dependency closure for native source admission.
 [dev-dependencies]

@@ -2,7 +2,7 @@
 
 [V3 入口](../README.md) · [协议范围](../../../../docs/formal/03-protocol-inbox.md) · [证明工作流](../../../../docs/proof-workflow.md)
 
-实际 [respond](../../../../sandbox-internal/src/server/lifecycle.rs) 在原
+实际 [respond](../../../../crates/shared/internal-rpc/src/server/lifecycle.rs) 在原
 `record_lifecycle(intent.clone(), context).await` 之后调用唯一 `record_reply`。
 它把原完整匹配判断和返回值分类移入同步 helper；请求解析、完整封套校验、独立上下文、
 原 handler 调用、JSON 输出预算以及 HTTP 状态分类保持原接线。

@@ -7,12 +7,12 @@ publish = false
 [workspace]
 
 [dependencies]
-sandproof-internal = { path = "../../../../sandbox-internal" }
-sandproof-protocol = { path = "../../../../sandbox-protocol" }
+sandproof-internal = { path = "../../../../crates/shared/internal-rpc" }
+sandproof-protocol = { path = "../../../../crates/shared/protocol" }
 
 [lib]
 path = "roots.rs.in"
 
 [dev-dependencies]
 serde_json = "=1.0.142"
-sandproof-controller-service = { path = "../../../../controller-service", default-features = false }
+sandproof-controller-service = { path = "../../../../crates/host/controller/service", default-features = false }

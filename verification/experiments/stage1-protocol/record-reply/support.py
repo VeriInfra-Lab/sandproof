@@ -38,6 +38,7 @@ def module(name, path):
     return value
 
 
+source_path = module('record_reply_workspace_paths', ROOT/'tools/workspace_paths.py').source_path
 base = module('record_reply_original_snapshot', ROOT/HERE.parent/'schema-leaves/formal.py')
 checker = module('record_reply_original_files', ROOT/HERE.parent/'formal.py')
 resolver = module('record_reply_original_closure', ROOT/'tools/proof_batch.py')
@@ -75,7 +76,7 @@ def check_source_migration(data, index):
     def historical(path):
         return subprocess.check_output(['git', 'show', f'{revision}:{path}'], cwd=ROOT)
 
-    current = {name: (ROOT/name).read_bytes() for name in (MODEL, SERVER, CODEC, MATCHER)}
+    current = {name: source_path(ROOT, name).read_bytes() for name in (MODEL, SERVER, CODEC, MATCHER)}
     prior = {name: historical(name) for name in current}
     if (historical(index_path) != (ROOT/index_path).read_bytes()
             or hashlib.sha256(prior[MODEL]).hexdigest() != index['actual_source_sha256']
@@ -115,7 +116,7 @@ def inventory():
     for group, prefix in [('source_inputs', ROOT), ('providers', ROOT),
                           ('templates', ROOT/HERE), ('drivers', ROOT/HERE)]:
         for name, digest in data[group].items():
-            path = prefix/name
+            path = source_path(prefix, name) if group == 'source_inputs' else prefix/name
             if path.is_symlink() or not path.is_file() or sha(path) != digest:
                 raise ValueError('reply '+group+' changed: '+name)
     if tuple(data['variants']) != CASES:
@@ -128,7 +129,7 @@ def inventory():
     index = json.loads((ROOT/HERE/'generated-index.json').read_text())
     if 'source_migration' in data:
         check_source_migration(data, index)
-    elif index['actual_source_sha256'] != sha(ROOT/MODEL):
+    elif index['actual_source_sha256'] != sha(source_path(ROOT, MODEL)):
         raise ValueError('actual reply source differs from reviewed generated index')
     for variant, row in index['variants'].items():
         for name, digest in row['generated_sha256'].items():
@@ -161,7 +162,7 @@ def native_prepare(project, variant, data):
     if variant == 'restored':
         wrong = mutate(project, data['variants']['clear-terminal']['mutation'])
         path = project/MODEL
-        path.write_bytes((ROOT/MODEL).read_bytes())
+        path.write_bytes(source_path(ROOT, MODEL).read_bytes())
         if sha(path) != derivation['original_sha256']:
             raise ValueError('restored reply source is not the exact original')
         derivation['restoration'] = dict(wrong_sha256=wrong['variant_sha256'],

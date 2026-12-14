@@ -56,7 +56,7 @@ class CiPrFastpathTests(unittest.TestCase):
 
     def test_rust_or_workflow_change_never_skips(self):
         for changed in (
-            'controller-core/src/transition.rs',
+            'crates/host/controller/core/src/transition.rs',
             '.github/workflows/function-ci.yml',
             'scripts/check-compat.sh',
             'tools/check_docs.py',
@@ -110,7 +110,7 @@ class CiPrFastpathTests(unittest.TestCase):
     def test_edited_metadata_only_reuses_exact_actions_success(self):
         def fake_fetch(url, tok):
             if '/files' in url:
-                return [{'filename': 'controller-core/src/lib.rs'}]
+                return [{'filename': 'crates/host/controller/core/src/lib.rs'}]
             return {
                 'check_runs': [{
                     'name': 'sdk-contract',

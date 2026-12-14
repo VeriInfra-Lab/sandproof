@@ -43,9 +43,9 @@ def original_redis_read(address, password, key, limit, timeout):
             and type(password) is str and 0 < len(password) <= 512
             and type(limit) is int and 0 < limit <= 16*1024**2, 'invalid protected Redis read bounds')
     checkout = Path(__file__).resolve().parents[2]
-    original = (checkout/'sandbox-center-store/src/scripts.rs').read_text()
+    original = (checkout/'crates/center/store/src/scripts.rs').read_text()
     read_script, = re.findall(r'pub\(crate\) const READ: &str = r"([^"]+)";', original)
-    protocol = (checkout/'sandbox-protocol/src/internal.rs').read_text()
+    protocol = (checkout/'crates/shared/protocol/src/internal.rs').read_text()
     store_format, = re.findall(r'^pub const CENTER_STORE_FORMAT_VERSION: u32 = ([1-9][0-9]*);$',
                               protocol, re.MULTILINE)
     with socket.create_connection(address, timeout=timeout) as connection:

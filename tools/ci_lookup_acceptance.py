@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 from tools import formal_builds
+from tools.workspace_paths import source_path
 from tools.system_acceptance import digest, json_file, private_path, write_once
 
 
@@ -64,7 +65,7 @@ def proof_files(module, saved_view, variant, folder, candidate, native, files, *
             module.proposed_changes(native['inputs'], record['inputs']) != set(permitted)
             or saved_view.get('rust_formal_documented_source_differences') != permitted):
         raise ValueError('original Lookup proof inputs differ from the local-only change set: ' + variant)
-    checked_file(project/module.MODEL, files, saved_view['candidate_model_sha256'])
+    checked_file(source_path(project, module.MODEL), files, saved_view['candidate_model_sha256'])
     for path, expected in actual['files'].items():
         checked_file(project/path, files, expected)
     for label, ir in record['llbc'].items():

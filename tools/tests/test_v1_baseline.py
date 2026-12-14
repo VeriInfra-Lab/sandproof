@@ -38,9 +38,9 @@ class V1BaselineTests(unittest.TestCase):
         self.assertEqual(storage["archive_url"],
                          f'https://download.redis.io/releases/redis-{storage["redis_server"]}.tar.gz')
         self.assertRegex(storage["archive_sha256"], r"^[0-9a-f]{64}$")
-        manifest = (ROOT / 'sandbox-center-store/Cargo.toml').read_text()
+        manifest = (ROOT / 'crates/center/store/Cargo.toml').read_text()
         self.assertIn(f'redis = {{ version = "={storage["redis_client"]}"', manifest)
-        library = (ROOT / 'sandbox-center-store/src/lib.rs').read_text()
+        library = (ROOT / 'crates/center/store/src/lib.rs').read_text()
         self.assertIn(f'REDIS_VERSION: &str = "{storage["redis_server"]}"', library)
 
     def test_public_manifest_is_not_a_machine_inventory_or_test_verdict(self):
