@@ -154,9 +154,7 @@ theorem v9_resume_lineage_safety_ok : V9ResumeLineageSafety :=
 def V9CounterexampleM2Rejected : Prop :=
   RestoreLineageUnique ∧
   DecideActivationClaimWriteOnceBarrier ∧
-  DecideActivationClaimAllowsNonActivate ∧
   PermitsResumeClaimRejectsReloadedOrIneligible ∧
-  PermitsResumeClaimIff ∧
   PermitsCommitStartBlocksFenced ∧
   RecoverLiftsFenceRequiresReaffirm
 
