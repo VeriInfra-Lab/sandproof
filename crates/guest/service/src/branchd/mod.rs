@@ -4,8 +4,10 @@
 //! Rust daemon serving 50–100+ branches inside a single Guest `MicroVM` at `< 15 MiB`
 //! total RSS and `< 2 ms` branch activation latency.
 
+use std::fs::Permissions;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::{DirBuilderExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,10 +36,15 @@ pub struct DaemonConfig {
     pub bind_host: IpAddr,
     pub listener_limits: listener::Limits,
     pub max_control_message_bytes: usize,
+    /// Required peer UID on the control Unix socket (`SO_PEERCRED`); defaults to `0` (root).
+    pub expected_control_peer_uid: u32,
+    /// When `true` (production default), `register_branch` forbids `keeper_pid: None`.
+    pub require_keeper_pid: bool,
 }
 
 impl DaemonConfig {
-    /// Default low-RSS daemon configuration for a given control socket path.
+    /// Strict production daemon configuration for a given control socket path:
+    /// enforces loopback `bind_host`, `SO_PEERCRED uid == 0`, and `keeper_pid: Some(...)`.
     #[must_use]
     pub fn with_control_socket(control_socket: PathBuf) -> Self {
         Self {
@@ -45,6 +52,8 @@ impl DaemonConfig {
             bind_host: IpAddr::V4(Ipv4Addr::LOCALHOST),
             listener_limits: default_listener_limits(),
             max_control_message_bytes: 256 * 1024,
+            expected_control_peer_uid: 0,
+            require_keeper_pid: true,
         }
     }
 }
@@ -75,17 +84,29 @@ impl BranchdServer {
     /// Bind the control socket and start the branch multiplexer server.
     ///
     /// # Errors
-    /// Returns an error if MIME catalog initialization, listener limit
-    /// validation, or Unix socket binding fails.
+    /// Returns an error if `bind_host` is non-loopback, listener limits are invalid,
+    /// MIME catalog initialization fails, or Unix socket binding/chmod fails.
     pub fn start(config: DaemonConfig) -> io::Result<Self> {
+        if !config.bind_host.is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-loopback bind_host is forbidden",
+            ));
+        }
+
         // Validate listener limits upfront before accepting any branches.
         let _ = listener::Listener::new(config.listener_limits)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid listener limits"))?;
 
         if let Some(parent) = config.control_socket.parent()
             && !parent.as_os_str().is_empty()
+            && !parent.exists()
         {
-            std::fs::create_dir_all(parent)?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            std::fs::set_permissions(parent, Permissions::from_mode(0o700))?;
         }
         match std::fs::remove_file(&config.control_socket) {
             Ok(()) => {}
@@ -94,16 +115,25 @@ impl BranchdServer {
         }
 
         let unix_listener = UnixListener::bind(&config.control_socket)?;
-        let registry = Arc::new(BranchRegistry::new(
+        std::fs::set_permissions(&config.control_socket, Permissions::from_mode(0o600))?;
+        let registry = Arc::new(BranchRegistry::new_with_policy(
             config.bind_host,
             config.listener_limits,
+            config.require_keeper_pid,
         )?);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let control_registry = Arc::clone(&registry);
         let max_msg = config.max_control_message_bytes;
+        let expected_uid = config.expected_control_peer_uid;
         let control_task = tokio::spawn(async move {
-            control::serve_control_socket(unix_listener, control_registry, max_msg, shutdown_rx)
-                .await;
+            control::serve_control_socket(
+                unix_listener,
+                control_registry,
+                max_msg,
+                expected_uid,
+                shutdown_rx,
+            )
+            .await;
         });
 
         Ok(Self {

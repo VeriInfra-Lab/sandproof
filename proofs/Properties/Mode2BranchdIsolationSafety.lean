@@ -5,11 +5,11 @@ import Proofs.Units.GuestRuntime.BranchPath.Proof.BranchPath
 /-!
 # Mode 2 `sandproof-branchd` Multi-Branch Isolation Composition (`BranchdIsolationSafety`)
 
-Composes the 14 `L3:KernelProved` theorems extracted directly from the Mode 2 zero-kernel-patch
+Composes the 15 `L3:KernelProved` theorems extracted directly from the Mode 2 zero-kernel-patch
 Btrfs + `sandproof-branchd` guest daemon (`crates/guest/service/src/branchd/{registry,http_plane}.rs`)
 and guest namespace path containment engine (`crates/guest/runtime/src/branch_ns.rs`):
 
-1. **Released-branch 401 & cross-branch token rejection (`BranchdAuth`, 9 theorems)**:
+1. **Released-branch 401 & cross-branch token rejection (`BranchdAuth`, 10 theorems)**:
    - Once a branch is unregistered (`branch_active = false`), every HTTP route (`/health`, `/init`,
      and protected endpoints) unconditionally returns `401 Unauthorized` with `close = true`.
    - Protected routes and `/init` require both an active branch and a valid, constant-time matched
@@ -40,6 +40,7 @@ open Proofs.Units.GuestRuntime.BranchPath
 @[qedup.property id := "mode2_branchd_isolation_safety",
   uses := [
     "unit:guest_service::branchd_auth#decide_http_auth_inactive_always_401",
+    "unit:guest_service::branchd_auth#decide_http_auth_health_iff",
     "unit:guest_service::branchd_auth#decide_http_auth_protected_iff",
     "unit:guest_service::branchd_auth#decide_http_auth_init_iff",
     "unit:guest_service::branchd_auth#permits_header_auth_iff",
@@ -58,6 +59,7 @@ open Proofs.Units.GuestRuntime.BranchPath
 def Mode2BranchdIsolationSafety : Prop :=
   -- Token auth, released-branch 401 gate, registration & process signal isolation
   (DecideHttpAuthInactiveAlways401 ∧
+   DecideHttpAuthHealthIff ∧
    DecideHttpAuthProtectedIff ∧
    DecideHttpAuthInitIff ∧
    PermitsHeaderAuthIff ∧
@@ -76,6 +78,7 @@ def Mode2BranchdIsolationSafety : Prop :=
 @[qedup.proof of := Mode2BranchdIsolationSafety]
 theorem mode2_branchd_isolation_safety_ok : Mode2BranchdIsolationSafety :=
   ⟨⟨decide_http_auth_inactive_always_401_ok,
+    decide_http_auth_health_iff_ok,
     decide_http_auth_protected_iff_ok,
     decide_http_auth_init_iff_ok,
     permits_header_auth_iff_ok,

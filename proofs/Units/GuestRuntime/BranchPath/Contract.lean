@@ -43,7 +43,10 @@ def StepSymlinkRedirectGuards : Prop :=
         ok PathStepOutcome.RejectInvalidPath) ∧
     (followed.val < 40 →
       step_symlink_redirect depth followed false true =
-        ok (PathStepOutcome.Continue 0#usize))
+        ok (PathStepOutcome.Continue 0#usize)) ∧
+    (followed.val < 40 →
+      step_symlink_redirect depth followed false false =
+        ok (PathStepOutcome.Continue depth))
 
 /-- Guest path metadata check rejects empty paths, NUL bytes, and paths exceeding `4096` bytes. -/
 @[qedup.spec id := "accepts_guest_path_meta_bounds", root := "sandproof_guest_runtime::branch_ns::accepts_guest_path_meta"]
@@ -57,11 +60,12 @@ def AcceptsGuestPathMetaBounds : Prop :=
       accepts_guest_path_meta len false = ok PathStepOutcome.RejectResourceExhausted)
 
 /-- Namespace `/proc/<pid>/root` validation requires exact 3 segments, literal `proc`/`root`,
-ASCII digits, and a nonzero `u32` PID. -/
+ASCII digits, and a valid Linux `i32` PID (`1..=2147483647`). -/
 @[qedup.spec id := "accepts_proc_pid_root_meta_iff", root := "sandproof_guest_runtime::branch_ns::accepts_proc_pid_root_meta"]
 def AcceptsProcPidRootMetaIff : Prop :=
   ∀ (three_segs proc_root digits_ok : Bool) (pid : Std.U32),
     accepts_proc_pid_root_meta three_segs proc_root digits_ok pid = ok true ↔
-      (three_segs = true ∧ proc_root = true ∧ digits_ok = true ∧ pid ≠ 0#u32)
+      (three_segs = true ∧ proc_root = true ∧ digits_ok = true ∧
+        1 ≤ pid.val ∧ pid.val ≤ 2147483647)
 
 end Proofs.Units.GuestRuntime.BranchPath
