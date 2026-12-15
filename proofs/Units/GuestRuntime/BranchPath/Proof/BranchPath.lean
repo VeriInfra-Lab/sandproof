@@ -51,13 +51,17 @@ theorem step_containment_depth_transitions_ok : StepContainmentDepthTransitions 
 @[qedup.proof of := StepSymlinkRedirectGuards]
 theorem step_symlink_redirect_guards_ok : StepSymlinkRedirectGuards := by
   intro depth followed bad_target abs_target
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · intro hge
     unfold step_symlink_redirect MAX_SYMLINK_DEPTH
     have h : followed ≥ 40#usize := by scalar_tac
     simp [h]
   · intro hlt hbad
     subst hbad
+    unfold step_symlink_redirect MAX_SYMLINK_DEPTH
+    have h : ¬ (followed ≥ 40#usize) := by scalar_tac
+    simp [h]
+  · intro hlt
     unfold step_symlink_redirect MAX_SYMLINK_DEPTH
     have h : ¬ (followed ≥ 40#usize) := by scalar_tac
     simp [h]
@@ -101,7 +105,24 @@ theorem accepts_guest_path_meta_bounds_ok : AcceptsGuestPathMetaBounds := by
 @[qedup.proof of := AcceptsProcPidRootMetaIff]
 theorem accepts_proc_pid_root_meta_iff_ok : AcceptsProcPidRootMetaIff := by
   intro three_segs proc_root digits_ok pid
-  unfold accepts_proc_pid_root_meta
-  cases three_segs <;> cases proc_root <;> cases digits_ok <;> simp
+  unfold accepts_proc_pid_root_meta MAX_LINUX_PID
+  cases three_segs <;> cases proc_root <;> cases digits_ok
+  case false.false.false | false.false.true | false.true.false | false.true.true |
+       true.false.false | true.false.true | true.true.false =>
+    simp
+  case true.true.true =>
+    by_cases h0 : pid = 0#u32
+    · subst h0
+      simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, ok.injEq, false_iff, not_and]
+      intro _ _ _ hge _
+      scalar_tac
+    · have hne : (pid != 0#u32) = true := by simp [h0]
+      by_cases hle : pid ≤ 2147483647#u32
+      · simp [hne, hle]
+        exact ⟨by scalar_tac, by scalar_tac⟩
+      · simp only [hne, ↓reduceIte, hle, decide_false, ok.injEq, Bool.false_eq_true, false_iff]
+        intro ⟨_, _, _, _, hle'⟩
+        have : pid ≤ 2147483647#u32 := by scalar_tac
+        exact hle this
 
 end Proofs.Units.GuestRuntime.BranchPath

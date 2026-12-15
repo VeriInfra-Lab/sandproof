@@ -5,15 +5,18 @@
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use super::registry::{BranchRegistry, BranchSummary, RegisterBranchRequest};
 
 const MAX_VSOCK_LINE: usize = 64;
+const MAX_CONTROL_CONNECTIONS: usize = 16;
+const CONTROL_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Control operations accepted by `sandproof-branchd`.
 #[derive(Clone, Debug, Deserialize)]
@@ -57,13 +60,16 @@ impl ControlResponse {
     }
 }
 
-/// Accept loop for the control Unix socket.
+/// Accept loop for the control Unix socket with `SO_PEERCRED` verification,
+/// concurrency cap (16), and per-read/write timeouts (10s).
 pub async fn serve_control_socket(
     listener: UnixListener,
     registry: Arc<BranchRegistry>,
     max_message_bytes: usize,
+    expected_peer_uid: u32,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    let semaphore = Arc::new(Semaphore::new(MAX_CONTROL_CONNECTIONS));
     loop {
         tokio::select! {
             biased;
@@ -76,13 +82,30 @@ pub async fn serve_control_socket(
                 let Ok((stream, _)) = accepted else {
                     break;
                 };
+                let Ok(cred) = stream.peer_cred() else {
+                    continue;
+                };
+                if cred.uid() != expected_peer_uid {
+                    continue;
+                }
+                let Ok(permit) = Arc::clone(&semaphore).try_acquire_owned() else {
+                    continue;
+                };
                 let reg = Arc::clone(&registry);
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let _ = handle_connection(stream, reg, max_message_bytes).await;
                 });
             }
         }
     }
+}
+
+async fn read_exact_timed(stream: &mut UnixStream, buf: &mut [u8]) -> io::Result<()> {
+    tokio::time::timeout(CONTROL_IO_TIMEOUT, stream.read_exact(buf))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control read timed out"))?
+        .map(|_| ())
 }
 
 async fn handle_connection(
@@ -93,8 +116,8 @@ async fn handle_connection(
     let mut first_four = [0u8; 4];
     let mut has_prefetched_len = false;
 
-    match stream.read_exact(&mut first_four).await {
-        Ok(_) => {}
+    match read_exact_timed(&mut stream, &mut first_four).await {
+        Ok(()) => {}
         Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
         Err(err) => return Err(err),
     }
@@ -102,8 +125,12 @@ async fn handle_connection(
     if &first_four == b"CONN" {
         let port = read_vsock_connect_port(&mut stream).await?;
         let ack = format!("OK {port}\n");
-        stream.write_all(ack.as_bytes()).await?;
-        stream.flush().await?;
+        tokio::time::timeout(CONTROL_IO_TIMEOUT, async {
+            stream.write_all(ack.as_bytes()).await?;
+            stream.flush().await
+        })
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control write timed out"))??;
     } else {
         has_prefetched_len = true;
     }
@@ -114,8 +141,8 @@ async fn handle_connection(
             first_four
         } else {
             let mut buf = [0u8; 4];
-            match stream.read_exact(&mut buf).await {
-                Ok(_) => buf,
+            match read_exact_timed(&mut stream, &mut buf).await {
+                Ok(()) => buf,
                 Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                 Err(err) => return Err(err),
             }
@@ -130,7 +157,7 @@ async fn handle_connection(
         }
 
         let mut payload = vec![0u8; len];
-        stream.read_exact(&mut payload).await?;
+        read_exact_timed(&mut stream, &mut payload).await?;
 
         let response = dispatch_payload(&registry, &payload);
         let reply_bytes = serde_json::to_vec(&response).map_err(io::Error::other)?;
@@ -142,7 +169,7 @@ async fn read_vsock_connect_port(stream: &mut UnixStream) -> io::Result<u32> {
     let mut rest = Vec::with_capacity(MAX_VSOCK_LINE);
     let mut byte = [0u8; 1];
     loop {
-        stream.read_exact(&mut byte).await?;
+        read_exact_timed(stream, &mut byte).await?;
         if byte[0] == b'\n' {
             break;
         }
@@ -174,9 +201,13 @@ async fn read_vsock_connect_port(stream: &mut UnixStream) -> io::Result<u32> {
 async fn write_frame(stream: &mut UnixStream, payload: &[u8]) -> io::Result<()> {
     let len = u32::try_from(payload.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "frame too large"))?;
-    stream.write_all(&len.to_be_bytes()).await?;
-    stream.write_all(payload).await?;
-    stream.flush().await
+    tokio::time::timeout(CONTROL_IO_TIMEOUT, async {
+        stream.write_all(&len.to_be_bytes()).await?;
+        stream.write_all(payload).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control write timed out"))?
 }
 
 fn dispatch_payload(registry: &BranchRegistry, payload: &[u8]) -> ControlResponse {

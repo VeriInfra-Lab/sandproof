@@ -11,15 +11,18 @@ use std::fs::File;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{
-    AtFlags, CWD, Dir, Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, mkdirat, open, openat,
-    readlinkat_raw, statat, unlinkat,
+    AtFlags, CWD, Dir, Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, fstat, ftruncate, mkdirat,
+    open, openat, readlinkat_raw, statat, unlinkat,
 };
 use rustix::io::Errno;
-use rustix::process::{WaitOptions, wait};
+use rustix::process::{
+    Pid, PidfdFlags, WaitOptions, kill_process, kill_process_group, pidfd_open, wait,
+};
 use tokio::process::Command;
 
 use crate::file_protocol::{Entry, FileType, ModifiedTime};
@@ -27,6 +30,9 @@ use crate::file_protocol::{Entry, FileType, ModifiedTime};
 const MAX_SYMLINK_DEPTH: usize = 40;
 const MAX_PATH_BYTES: usize = 4096;
 const MAX_REMOVE_VISITED: usize = 16_384;
+const MAX_TRAVERSAL_DEPTH: usize = 64;
+const MAX_LIST_DEPTH: u32 = 64;
+const MAX_LINUX_PID: u32 = 2_147_483_647;
 
 /// Failure returned by branch-scoped path containment or command building.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,43 +73,82 @@ impl BranchPathError {
     }
 }
 
-/// Canonicalized branch filesystem root guaranteeing FD-level containment.
+/// Canonicalized branch filesystem root guaranteeing FD-level containment
+/// via a pinned `root_fd` opened once at registration time.
 #[derive(Clone, Debug)]
 pub struct ContainedRoot {
     canonical_root: PathBuf,
+    root_fd: Arc<OwnedFd>,
+}
+
+fn is_forbidden_proc_root_alias(path: &Path) -> bool {
+    use std::path::Component;
+    let mut comps = path.components();
+    matches!(
+        (comps.next(), comps.next(), comps.next()),
+        (
+            Some(Component::RootDir),
+            Some(Component::Normal(proc_seg)),
+            Some(Component::Normal(pid_seg)),
+        ) if proc_seg == "proc" && (pid_seg == "self" || pid_seg == "thread-self")
+    )
 }
 
 impl ContainedRoot {
-    /// Validate and canonicalize an existing directory as a branch root.
+    /// Validate and open an existing directory as a pinned branch root.
     ///
     /// # Errors
-    /// Returns `BranchPathError::InvalidRoot` if the path does not exist or is
-    /// not a directory.
+    /// Returns `BranchPathError::InvalidRoot` if the path does not exist,
+    /// is not a directory, is `"/"`, or uses `/proc/self/...` aliases.
     pub fn open(root_path: &Path) -> Result<Self, BranchPathError> {
+        if root_path.as_os_str().is_empty()
+            || root_path == Path::new("/")
+            || is_forbidden_proc_root_alias(root_path)
+        {
+            return Err(BranchPathError::InvalidRoot);
+        }
         if let Some(proc_root) = normalize_proc_pid_root(root_path) {
             // `/proc/<pid>/root` is a Linux magic symlink into `<pid>`'s mount
             // namespace. Calling `fs::canonicalize()` collapses it to `"/"` (the
             // host VM root!). Opening it directly without `OFlags::NOFOLLOW`
-            // validates the target namespace root while preserving full
-            // `openat(..., OFlags::NOFOLLOW)` containment inside that branch.
-            let _root_fd = open(
+            // validates and pins the target namespace root FD once, preserving
+            // full `openat(..., OFlags::NOFOLLOW)` containment inside that branch.
+            let root_fd = open(
                 &proc_root,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
             )
             .map_err(|_| BranchPathError::InvalidRoot)?;
+            let st = fstat(&root_fd).map_err(|_| BranchPathError::InvalidRoot)?;
+            if (st.st_mode & 0o170_000) != 0o040_000 {
+                return Err(BranchPathError::InvalidRoot);
+            }
             return Ok(Self {
                 canonical_root: proc_root,
+                root_fd: Arc::new(root_fd),
             });
+        }
+        if root_path.starts_with("/proc") {
+            return Err(BranchPathError::InvalidRoot);
         }
         let canonical =
             std::fs::canonicalize(root_path).map_err(|_| BranchPathError::InvalidRoot)?;
-        let meta = std::fs::metadata(&canonical).map_err(|_| BranchPathError::InvalidRoot)?;
-        if !meta.is_dir() {
+        if canonical == Path::new("/") {
+            return Err(BranchPathError::InvalidRoot);
+        }
+        let root_fd = open(
+            &canonical,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| BranchPathError::InvalidRoot)?;
+        let st = fstat(&root_fd).map_err(|_| BranchPathError::InvalidRoot)?;
+        if (st.st_mode & 0o170_000) != 0o040_000 {
             return Err(BranchPathError::InvalidRoot);
         }
         Ok(Self {
             canonical_root: canonical,
+            root_fd: Arc::new(root_fd),
         })
     }
 
@@ -112,19 +157,17 @@ impl ContainedRoot {
         &self.canonical_root
     }
 
-    fn open_root_fd(&self) -> Result<OwnedFd, BranchPathError> {
-        open(
-            &self.canonical_root,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(BranchPathError::from_errno)
+    fn clone_root_fd(&self) -> Result<OwnedFd, BranchPathError> {
+        self.root_fd
+            .try_clone()
+            .map_err(|e| BranchPathError::Io(e.kind()))
     }
 
     /// Open an existing regular file strictly contained inside this branch root.
     ///
     /// # Errors
-    /// Rejects traversal attempts, symlink escapes, directories, or missing files.
+    /// Rejects traversal attempts, symlink escapes, directories, FIFOs/devices/sockets,
+    /// or missing files.
     pub fn open_file_read(
         &self,
         guest_path: &str,
@@ -138,7 +181,7 @@ impl ContainedRoot {
         let fd = openat(
             &parent_fd,
             leaf.as_str(),
-            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
         )
         .map_err(BranchPathError::from_errno)?;
@@ -147,14 +190,18 @@ impl ContainedRoot {
         if meta.is_dir() {
             return Err(BranchPathError::IsDirectory);
         }
+        if !meta.file_type().is_file() {
+            return Err(BranchPathError::InvalidPath);
+        }
         Ok((file, canonical_guest))
     }
 
-    /// Create or truncate a file strictly contained inside this branch root,
+    /// Create or truncate a regular file strictly contained inside this branch root,
     /// creating missing intermediate directories inside the root as needed.
     ///
     /// # Errors
-    /// Rejects traversal attempts, symlink escapes, or directory targets.
+    /// Rejects traversal attempts, symlink escapes, directories, or non-regular files
+    /// (FIFOs, devices, sockets) before truncating.
     pub fn create_file_write(
         &self,
         guest_path: &str,
@@ -165,10 +212,26 @@ impl ContainedRoot {
         let Some(leaf) = leaf else {
             return Err(BranchPathError::IsDirectory);
         };
+        match statat(&parent_fd, leaf.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                let mode_type = st.st_mode & 0o170_000;
+                if mode_type == 0o040_000 {
+                    return Err(BranchPathError::IsDirectory);
+                }
+                if mode_type == 0o120_000 {
+                    return Err(BranchPathError::Traversal);
+                }
+                if mode_type != 0o100_000 {
+                    return Err(BranchPathError::InvalidPath);
+                }
+            }
+            Err(Errno::NOENT) => {}
+            Err(errno) => return Err(BranchPathError::from_errno(errno)),
+        }
         let fd = openat(
             &parent_fd,
             leaf.as_str(),
-            OFlags::WRONLY | OFlags::CREATE | OFlags::TRUNC | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::from_raw_mode(0o644),
         )
         .map_err(|errno| {
@@ -178,7 +241,16 @@ impl ContainedRoot {
                 BranchPathError::from_errno(errno)
             }
         })?;
-        Ok((File::from(fd), canonical_guest))
+        let file = File::from(fd);
+        let meta = file.metadata().map_err(|e| BranchPathError::Io(e.kind()))?;
+        if meta.is_dir() {
+            return Err(BranchPathError::IsDirectory);
+        }
+        if !meta.file_type().is_file() {
+            return Err(BranchPathError::InvalidPath);
+        }
+        ftruncate(&file, 0).map_err(BranchPathError::from_errno)?;
+        Ok((file, canonical_guest))
     }
 
     /// Stat a file, directory, or symlink inside this branch root.
@@ -262,10 +334,14 @@ impl ContainedRoot {
             )
             .map_err(BranchPathError::from_errno)?,
         };
-        let effective_depth = if depth == 0 { 1 } else { depth };
+        let effective_depth = if depth == 0 {
+            1
+        } else {
+            depth.min(MAX_LIST_DEPTH)
+        };
         let mut out = Vec::new();
-        list_dir_recursive(
-            &dir_fd,
+        list_dir_iterative(
+            dir_fd,
             &canonical_guest,
             effective_depth,
             max_entries,
@@ -291,7 +367,7 @@ impl ContainedRoot {
         let st = statat(&parent_fd, name.as_str(), AtFlags::SYMLINK_NOFOLLOW)
             .map_err(BranchPathError::from_errno)?;
         if (st.st_mode & 0o170_000) == 0o040_000 {
-            remove_dir_recursive(&parent_fd, name.as_str(), &mut 0)
+            remove_dir_iterative(&parent_fd, name.as_str())
         } else {
             unlinkat(&parent_fd, name.as_str(), AtFlags::empty())
                 .map_err(BranchPathError::from_errno)
@@ -340,19 +416,13 @@ impl ContainedRoot {
         let initial = normalize_guest_segments(guest_path, default_workdir)?;
         let mut pending: VecDeque<String> = initial.into();
         let mut stack: Vec<(OwnedFd, String)> = Vec::new();
-        let root_fd = self.open_root_fd()?;
+        let root_fd = self.clone_root_fd()?;
         let mut symlinks_followed = 0usize;
 
         while let Some(part) = pending.pop_front() {
-            match part.as_str() {
-                "" | "." => continue,
-                ".." => {
-                    if stack.pop().is_none() {
-                        return Err(BranchPathError::Traversal);
-                    }
-                    continue;
-                }
-                _ => {}
+            if let Some(outcome) = apply_containment_segment(&part, &mut stack)? {
+                let _ = outcome;
+                continue;
             }
 
             let is_last = pending.is_empty();
@@ -367,12 +437,13 @@ impl ContainedRoot {
             if is_last {
                 match statat(current_fd, part.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
                     Ok(st) if (st.st_mode & 0o170_000) == 0o120_000 => {
-                        symlinks_followed += 1;
-                        if symlinks_followed > MAX_SYMLINK_DEPTH {
-                            return Err(BranchPathError::SymlinkLoop);
-                        }
                         let target = read_symlink_string(current_fd, &part)?;
-                        requeue_symlink_target(&target, &mut stack, &mut pending)?;
+                        requeue_symlink_target(
+                            &target,
+                            &mut symlinks_followed,
+                            &mut stack,
+                            &mut pending,
+                        )?;
                         continue;
                     }
                     _ => {
@@ -393,12 +464,13 @@ impl ContainedRoot {
                     stack.push((dir_fd, part));
                 }
                 Err(Errno::LOOP) => {
-                    symlinks_followed += 1;
-                    if symlinks_followed > MAX_SYMLINK_DEPTH {
-                        return Err(BranchPathError::SymlinkLoop);
-                    }
                     let target = read_symlink_string(current_fd, &part)?;
-                    requeue_symlink_target(&target, &mut stack, &mut pending)?;
+                    requeue_symlink_target(
+                        &target,
+                        &mut symlinks_followed,
+                        &mut stack,
+                        &mut pending,
+                    )?;
                 }
                 Err(Errno::NOENT) if create_parents => {
                     match mkdirat(current_fd, part.as_str(), Mode::from_raw_mode(0o755)) {
@@ -493,35 +565,75 @@ pub(crate) fn accepts_guest_path_meta(len: usize, has_nul: bool) -> PathStepOutc
     PathStepOutcome::Continue { next_depth: 0 }
 }
 
+fn step_stack_segment<T>(seg: &str, stack: &mut Vec<T>) -> Result<bool, BranchPathError> {
+    let outcome = match seg {
+        "" | "." => step_containment_depth(stack.len(), SegmentKind::EmptyOrDot),
+        ".." => step_containment_depth(stack.len(), SegmentKind::ParentDotDot),
+        _ => step_containment_depth(stack.len(), SegmentKind::Normal),
+    };
+    match outcome {
+        PathStepOutcome::Continue { next_depth } => match seg {
+            "" | "." => Ok(true),
+            ".." => {
+                let _ = stack.pop();
+                debug_assert_eq!(stack.len(), next_depth);
+                Ok(true)
+            }
+            _ => Ok(false),
+        },
+        PathStepOutcome::RejectTraversal => Err(BranchPathError::Traversal),
+        PathStepOutcome::RejectInvalidPath => Err(BranchPathError::InvalidPath),
+        PathStepOutcome::RejectResourceExhausted => Err(BranchPathError::ResourceExhausted),
+        PathStepOutcome::RejectSymlinkLoop => Err(BranchPathError::SymlinkLoop),
+    }
+}
+
+fn apply_containment_segment(
+    seg: &str,
+    stack: &mut Vec<(OwnedFd, String)>,
+) -> Result<Option<usize>, BranchPathError> {
+    if step_stack_segment(seg, stack)? {
+        Ok(Some(stack.len()))
+    } else {
+        Ok(None)
+    }
+}
+
 /// Pure `/proc/<pid>/root` namespace-root guard: requires exact 3-segment `/proc/<pid>/root`
-/// with valid ASCII digits parsing to a nonzero `u32` PID.
+/// with valid ASCII digits parsing to a nonzero Linux `i32` PID (`1..=2_147_483_647`).
 pub(crate) fn accepts_proc_pid_root_meta(
     exact_three_segments: bool,
     is_proc_and_root: bool,
     pid_digits_ok: bool,
     pid: u32,
 ) -> bool {
-    exact_three_segments && is_proc_and_root && pid_digits_ok && pid != 0
+    exact_three_segments && is_proc_and_root && pid_digits_ok && pid != 0 && pid <= MAX_LINUX_PID
 }
 
 fn requeue_symlink_target(
     target: &str,
+    symlinks_followed: &mut usize,
     stack: &mut Vec<(OwnedFd, String)>,
     pending: &mut VecDeque<String>,
 ) -> Result<(), BranchPathError> {
-    if matches!(
-        step_symlink_redirect(
-            stack.len(),
-            0,
-            target.is_empty() || target.contains('\0'),
-            target.starts_with('/'),
-        ),
-        PathStepOutcome::RejectInvalidPath
+    match step_symlink_redirect(
+        stack.len(),
+        *symlinks_followed,
+        target.is_empty() || target.contains('\0'),
+        target.starts_with('/'),
     ) {
-        return Err(BranchPathError::InvalidPath);
-    }
-    if target.starts_with('/') {
-        stack.clear();
+        PathStepOutcome::RejectSymlinkLoop => return Err(BranchPathError::SymlinkLoop),
+        PathStepOutcome::RejectInvalidPath => return Err(BranchPathError::InvalidPath),
+        PathStepOutcome::RejectTraversal => return Err(BranchPathError::Traversal),
+        PathStepOutcome::RejectResourceExhausted => {
+            return Err(BranchPathError::ResourceExhausted);
+        }
+        PathStepOutcome::Continue { next_depth } => {
+            *symlinks_followed += 1;
+            if next_depth == 0 {
+                stack.clear();
+            }
+        }
     }
     let parts: Vec<String> = target
         .split('/')
@@ -575,24 +687,16 @@ pub fn normalize_guest_segments(
         guest_path
     } else if guest_path == "~" || guest_path.starts_with("~/") {
         let base = default_workdir.unwrap_or("/root");
-        for seg in base.split('/').filter(|s| !s.is_empty() && *s != ".") {
-            if seg == ".." {
-                if segments.pop().is_none() {
-                    return Err(BranchPathError::Traversal);
-                }
-            } else {
+        for seg in base.split('/') {
+            if !step_stack_segment(seg, &mut segments)? {
                 segments.push(seg.to_owned());
             }
         }
         guest_path.strip_prefix('~').unwrap_or("")
     } else {
         if let Some(base) = default_workdir {
-            for seg in base.split('/').filter(|s| !s.is_empty() && *s != ".") {
-                if seg == ".." {
-                    if segments.pop().is_none() {
-                        return Err(BranchPathError::Traversal);
-                    }
-                } else {
+            for seg in base.split('/') {
+                if !step_stack_segment(seg, &mut segments)? {
                     segments.push(seg.to_owned());
                 }
             }
@@ -601,28 +705,8 @@ pub fn normalize_guest_segments(
     };
 
     for seg in tail.split('/') {
-        match seg {
-            "" | "." => {
-                let _ = step_containment_depth(segments.len(), SegmentKind::EmptyOrDot);
-            }
-            ".." => {
-                if matches!(
-                    step_containment_depth(segments.len(), SegmentKind::ParentDotDot),
-                    PathStepOutcome::RejectTraversal
-                ) {
-                    return Err(BranchPathError::Traversal);
-                }
-                let _ = segments.pop();
-            }
-            _ => {
-                if !matches!(
-                    step_containment_depth(segments.len(), SegmentKind::Normal),
-                    PathStepOutcome::Continue { .. }
-                ) {
-                    return Err(BranchPathError::ResourceExhausted);
-                }
-                segments.push(seg.to_owned());
-            }
+        if !step_stack_segment(seg, &mut segments)? {
+            segments.push(seg.to_owned());
         }
     }
     Ok(segments)
@@ -674,21 +758,28 @@ fn entry_from_stat(guest_path: &str, st: &Stat, symlink_target: Option<String>) 
     }
 }
 
-fn list_dir_recursive(
-    dir_fd: &OwnedFd,
+struct ListFrame {
+    dir_fd: OwnedFd,
+    remaining_depth: u32,
+    pending_subdirs: Vec<(String, String)>,
+}
+
+fn scan_dir_frame(
+    dir_fd: OwnedFd,
     dir_guest_path: &str,
     remaining_depth: u32,
     max_entries: usize,
     out: &mut Vec<Entry>,
-) -> Result<(), BranchPathError> {
+) -> Result<ListFrame, BranchPathError> {
     let dup_fd = openat(
-        dir_fd,
+        &dir_fd,
         ".",
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(BranchPathError::from_errno)?;
     let dir = Dir::new(dup_fd).map_err(BranchPathError::from_errno)?;
+    let mut pending_subdirs = Vec::new();
     for item in dir {
         if out.len() >= max_entries {
             return Err(BranchPathError::ResourceExhausted);
@@ -701,8 +792,8 @@ fn list_dir_recursive(
         let Ok(name) = std::str::from_utf8(name_bytes) else {
             continue;
         };
-        let st =
-            statat(dir_fd, name, AtFlags::SYMLINK_NOFOLLOW).map_err(BranchPathError::from_errno)?;
+        let st = statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(BranchPathError::from_errno)?;
         let child_guest = if dir_guest_path == "/" {
             format!("/{name}")
         } else {
@@ -711,30 +802,77 @@ fn list_dir_recursive(
         let mode_type = st.st_mode & 0o170_000;
         let is_dir = mode_type == 0o040_000;
         let symlink_target = if mode_type == 0o120_000 {
-            read_symlink_string(dir_fd, name).ok()
+            read_symlink_string(&dir_fd, name).ok()
         } else {
             None
         };
         out.push(entry_from_stat(&child_guest, &st, symlink_target));
         if is_dir && remaining_depth > 1 {
-            let sub_fd = openat(
-                dir_fd,
-                name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(BranchPathError::from_errno)?;
-            list_dir_recursive(&sub_fd, &child_guest, remaining_depth - 1, max_entries, out)?;
+            pending_subdirs.push((name.to_owned(), child_guest));
+        }
+    }
+    pending_subdirs.reverse();
+    Ok(ListFrame {
+        dir_fd,
+        remaining_depth,
+        pending_subdirs,
+    })
+}
+
+fn list_dir_iterative(
+    root_dir_fd: OwnedFd,
+    dir_guest_path: &str,
+    effective_depth: u32,
+    max_entries: usize,
+    out: &mut Vec<Entry>,
+) -> Result<(), BranchPathError> {
+    let mut stack = vec![scan_dir_frame(
+        root_dir_fd,
+        dir_guest_path,
+        effective_depth,
+        max_entries,
+        out,
+    )?];
+    while !stack.is_empty() {
+        let next = stack.last_mut().and_then(|top| {
+            top.pending_subdirs
+                .pop()
+                .map(|(name, guest)| (name, guest, top.remaining_depth - 1))
+        });
+        if let Some((sub_name, sub_guest, next_depth)) = next {
+            if stack.len() >= MAX_TRAVERSAL_DEPTH {
+                continue;
+            }
+            let sub_fd = {
+                let parent = stack.last().ok_or(BranchPathError::InvalidPath)?;
+                openat(
+                    &parent.dir_fd,
+                    sub_name.as_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(BranchPathError::from_errno)?
+            };
+            let frame = scan_dir_frame(sub_fd, &sub_guest, next_depth, max_entries, out)?;
+            stack.push(frame);
+        } else {
+            let _ = stack.pop();
         }
     }
     Ok(())
 }
 
-fn remove_dir_recursive(
+struct RemoveFrame {
+    dir_fd: OwnedFd,
+    name: String,
+    subdirs: Vec<String>,
+}
+
+fn enter_remove_dir(
     parent_fd: &OwnedFd,
     name: &str,
     visited: &mut usize,
-) -> Result<(), BranchPathError> {
+) -> Result<RemoveFrame, BranchPathError> {
     *visited += 1;
     if *visited > MAX_REMOVE_VISITED {
         return Err(BranchPathError::ResourceExhausted);
@@ -754,6 +892,7 @@ fn remove_dir_recursive(
     )
     .map_err(BranchPathError::from_errno)?;
     let dir = Dir::new(dup_fd).map_err(BranchPathError::from_errno)?;
+    let mut subdirs = Vec::new();
     for item in dir {
         let item = item.map_err(BranchPathError::from_errno)?;
         let bytes = item.file_name().to_bytes();
@@ -765,12 +904,192 @@ fn remove_dir_recursive(
             .map_err(BranchPathError::from_errno)?;
         if (st.st_mode & 0o170_000) == 0o040_000 {
             let child_str = child.to_str().ok_or(BranchPathError::InvalidPath)?;
-            remove_dir_recursive(&dir_fd, child_str, visited)?;
+            subdirs.push(child_str.to_owned());
         } else {
+            *visited += 1;
+            if *visited > MAX_REMOVE_VISITED {
+                return Err(BranchPathError::ResourceExhausted);
+            }
             unlinkat(&dir_fd, child, AtFlags::empty()).map_err(BranchPathError::from_errno)?;
         }
     }
-    unlinkat(parent_fd, name, AtFlags::REMOVEDIR).map_err(BranchPathError::from_errno)
+    Ok(RemoveFrame {
+        dir_fd,
+        name: name.to_owned(),
+        subdirs,
+    })
+}
+
+fn remove_dir_iterative(parent_fd: &OwnedFd, name: &str) -> Result<(), BranchPathError> {
+    let mut visited = 0usize;
+    let mut stack = vec![enter_remove_dir(parent_fd, name, &mut visited)?];
+    while !stack.is_empty() {
+        let next_child = stack.last_mut().and_then(|top| top.subdirs.pop());
+        if let Some(child_dir) = next_child {
+            if stack.len() >= MAX_TRAVERSAL_DEPTH {
+                return Err(BranchPathError::ResourceExhausted);
+            }
+            let child_frame = {
+                let parent = stack.last().ok_or(BranchPathError::InvalidPath)?;
+                enter_remove_dir(&parent.dir_fd, &child_dir, &mut visited)?
+            };
+            stack.push(child_frame);
+        } else if let Some(finished) = stack.pop() {
+            drop(finished.dir_fd);
+            let parent = stack.last().map_or(parent_fd, |f| &f.dir_fd);
+            unlinkat(parent, &finished.name, AtFlags::REMOVEDIR)
+                .map_err(BranchPathError::from_errno)?;
+        }
+    }
+    Ok(())
+}
+
+/// Pinned process identity (`pidfd` + `start_time_ticks` from `/proc/<pid>/stat`)
+/// preventing PID-reuse takeovers for namespace keepers and branch child processes.
+#[derive(Clone, Debug)]
+pub struct KeeperIdentity {
+    pid: u32,
+    pidfd: Arc<OwnedFd>,
+    start_time_ticks: u64,
+}
+
+impl KeeperIdentity {
+    /// Pin a live namespace keeper process by opening its `pidfd` and recording
+    /// its `/proc/<pid>/stat` start time.
+    ///
+    /// # Errors
+    /// Returns `BranchPathError::InvalidRoot` if the PID is invalid, dead, or
+    /// its procfs identity cannot be verified.
+    pub fn pin(pid: u32) -> Result<Self, BranchPathError> {
+        let (pidfd, start_time_ticks) =
+            pin_process_identity(pid).map_err(|_| BranchPathError::InvalidRoot)?;
+        Ok(Self {
+            pid,
+            pidfd,
+            start_time_ticks,
+        })
+    }
+
+    /// Verify that the pinned keeper process is still alive (not exited/zombie)
+    /// and matches the recorded `start_time_ticks`.
+    ///
+    /// # Errors
+    /// Fails closed with `BranchPathError::InvalidRoot` on exit or mismatch.
+    pub fn verify_live(&self) -> Result<(), BranchPathError> {
+        verify_process_identity(self.pid, &self.pidfd, self.start_time_ticks)
+            .map_err(|_| BranchPathError::InvalidRoot)
+    }
+
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    #[must_use]
+    pub fn start_time_ticks(&self) -> u64 {
+        self.start_time_ticks
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_start_time_for_test(&self, ticks: u64) -> Self {
+        Self {
+            pid: self.pid,
+            pidfd: Arc::clone(&self.pidfd),
+            start_time_ticks: ticks,
+        }
+    }
+}
+
+fn parse_proc_stat(raw: &str) -> Result<(char, u64), BranchPathError> {
+    let rparen = raw.rfind(')').ok_or(BranchPathError::NotFound)?;
+    let rest = raw.get(rparen + 1..).ok_or(BranchPathError::NotFound)?;
+    let mut fields = rest.split_ascii_whitespace();
+    let state = fields
+        .next()
+        .and_then(|s| s.chars().next())
+        .ok_or(BranchPathError::NotFound)?;
+    let start_str = fields.nth(18).ok_or(BranchPathError::NotFound)?;
+    let start_time_ticks = start_str
+        .parse::<u64>()
+        .map_err(|_| BranchPathError::NotFound)?;
+    Ok((state, start_time_ticks))
+}
+
+fn read_proc_stat(pid: u32) -> Result<(char, u64), BranchPathError> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|_| BranchPathError::NotFound)?;
+    parse_proc_stat(&raw)
+}
+
+/// Pin `(pidfd, start_time_ticks)` for a live or newly spawned process.
+///
+/// # Errors
+/// Fails closed if `pid` is out of range, missing, or exited during pinning.
+pub fn pin_process_identity(pid: u32) -> Result<(Arc<OwnedFd>, u64), BranchPathError> {
+    if pid == 0 || pid > MAX_LINUX_PID {
+        return Err(BranchPathError::InvalidPath);
+    }
+    let raw_pid = i32::try_from(pid).map_err(|_| BranchPathError::InvalidPath)?;
+    let rpid = Pid::from_raw(raw_pid).ok_or(BranchPathError::InvalidPath)?;
+    let (state_before, ticks_before) = read_proc_stat(pid)?;
+    if state_before == 'Z' || state_before == 'X' {
+        return Err(BranchPathError::NotFound);
+    }
+    let pidfd = pidfd_open(rpid, PidfdFlags::empty()).map_err(BranchPathError::from_errno)?;
+    let (state_after, ticks_after) = read_proc_stat(pid)?;
+    if state_after == 'Z' || state_after == 'X' || ticks_before != ticks_after {
+        return Err(BranchPathError::NotFound);
+    }
+    Ok((Arc::new(pidfd), ticks_after))
+}
+
+/// Pin `(pidfd, start_time_ticks)` for a direct child process before `wait()`,
+/// allowing zombie state (`Z`) while still rejecting PID reuse or missing proc entries.
+///
+/// # Errors
+/// Fails closed if `pid` is out of range or its proc entry is gone.
+pub fn pin_child_identity(pid: u32) -> Result<(Arc<OwnedFd>, u64), BranchPathError> {
+    if pid == 0 || pid > MAX_LINUX_PID {
+        return Err(BranchPathError::InvalidPath);
+    }
+    let raw_pid = i32::try_from(pid).map_err(|_| BranchPathError::InvalidPath)?;
+    let rpid = Pid::from_raw(raw_pid).ok_or(BranchPathError::InvalidPath)?;
+    let (_, ticks_before) = read_proc_stat(pid)?;
+    let pidfd = pidfd_open(rpid, PidfdFlags::empty()).map_err(BranchPathError::from_errno)?;
+    let (_, ticks_after) = read_proc_stat(pid)?;
+    if ticks_before != ticks_after {
+        return Err(BranchPathError::NotFound);
+    }
+    Ok((Arc::new(pidfd), ticks_after))
+}
+
+fn pidfd_matches_pid(pidfd: &OwnedFd, expected_pid: u32) -> bool {
+    use std::os::fd::AsRawFd as _;
+    let Ok(fdinfo) = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd()))
+    else {
+        return false;
+    };
+    for line in fdinfo.lines() {
+        if let Some(rest) = line.strip_prefix("Pid:") {
+            return rest.trim().parse::<u32>().ok() == Some(expected_pid);
+        }
+    }
+    false
+}
+
+fn verify_process_identity(
+    pid: u32,
+    pidfd: &OwnedFd,
+    expected_start_time_ticks: u64,
+) -> Result<(), BranchPathError> {
+    if pid == 0 || pid > MAX_LINUX_PID || !pidfd_matches_pid(pidfd, pid) {
+        return Err(BranchPathError::NotFound);
+    }
+    let (state, ticks) = read_proc_stat(pid)?;
+    if state == 'Z' || state == 'X' || ticks != expected_start_time_ticks {
+        return Err(BranchPathError::NotFound);
+    }
+    Ok(())
 }
 
 /// Execution target specification for running a command inside a branch.
@@ -783,6 +1102,7 @@ pub struct BranchExecSpec {
     pub default_workdir: Option<String>,
     pub root_path: PathBuf,
     pub keeper_pid: Option<u32>,
+    pub keeper: Option<KeeperIdentity>,
     pub cgroup_path: Option<PathBuf>,
 }
 
@@ -843,16 +1163,25 @@ pub fn build_branch_command_with_user(
         }
     }
     for (k, v) in &spec.envs {
-        if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
+        if k.is_empty() || k.starts_with('-') || k.contains(['=', '\0']) || v.contains('\0') {
             return Err(BranchPathError::InvalidPath);
         }
     }
 
     let mut command = if let Some(pid) = spec.keeper_pid {
-        if pid == 0 {
+        if pid == 0 || pid > MAX_LINUX_PID {
             return Err(BranchPathError::InvalidRoot);
         }
+        let Some(keeper) = spec.keeper.as_ref() else {
+            return Err(BranchPathError::InvalidRoot);
+        };
+        if keeper.pid() != pid {
+            return Err(BranchPathError::InvalidRoot);
+        }
+        keeper.verify_live()?;
+
         let mut cmd = Command::new("/usr/bin/nsenter");
+        cmd.env_clear();
         cmd.arg("--target")
             .arg(pid.to_string())
             .arg("--mount")
@@ -868,6 +1197,10 @@ pub fn build_branch_command_with_user(
             let guest_cwd = normalize_guest_path(cwd, spec.default_workdir.as_deref())?;
             cmd.arg(format!("--wd={guest_cwd}"));
         }
+        cmd.arg("--").arg("/usr/bin/env").arg("-i");
+        for (k, v) in &spec.envs {
+            cmd.arg(format!("{k}={v}"));
+        }
         cmd.arg("--").arg(&spec.cmd).args(&spec.args);
         cmd
     } else {
@@ -875,12 +1208,14 @@ pub fn build_branch_command_with_user(
         let (host_cwd, _) =
             root.resolve_exec_cwd(spec.cwd.as_deref(), spec.default_workdir.as_deref())?;
         let mut cmd = Command::new(&spec.cmd);
+        cmd.env_clear();
         cmd.args(&spec.args).current_dir(&host_cwd);
+        cmd.envs(&spec.envs);
         cmd.env("SANDBOX_ROOT", root.path());
         cmd
     };
 
-    command.envs(&spec.envs);
+    command.process_group(0);
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -926,6 +1261,16 @@ fn reap_zombies() {
     while let Ok(Some(_)) = wait(WaitOptions::NOHANG) {}
 }
 
+fn map_signal(signal: crate::protocol::Signal) -> Result<rustix::process::Signal, BranchPathError> {
+    match signal {
+        crate::protocol::Signal::Terminate => Ok(rustix::process::Signal::TERM),
+        crate::protocol::Signal::Kill => Ok(rustix::process::Signal::KILL),
+        crate::protocol::Signal::Unspecified | crate::protocol::Signal::Unknown(_) => {
+            Err(BranchPathError::InvalidPath)
+        }
+    }
+}
+
 /// Send `SIGTERM` or `SIGKILL` to a running branch-owned child process.
 ///
 /// # Errors
@@ -935,17 +1280,37 @@ pub fn signal_branch_process(
     signal: crate::protocol::Signal,
 ) -> Result<(), BranchPathError> {
     let raw_pid = i32::try_from(pid).map_err(|_| BranchPathError::InvalidPath)?;
-    let Some(pid) = rustix::process::Pid::from_raw(raw_pid) else {
+    let Some(pid) = Pid::from_raw(raw_pid) else {
         return Err(BranchPathError::InvalidPath);
     };
-    let sig = match signal {
-        crate::protocol::Signal::Terminate => rustix::process::Signal::TERM,
-        crate::protocol::Signal::Kill => rustix::process::Signal::KILL,
-        crate::protocol::Signal::Unspecified | crate::protocol::Signal::Unknown(_) => {
-            return Err(BranchPathError::InvalidPath);
-        }
+    let sig = map_signal(signal)?;
+    kill_process(pid, sig).map_err(BranchPathError::from_errno)
+}
+
+/// Verify `(pidfd, start_time_ticks)` identity and send `SIGTERM` or `SIGKILL`
+/// to the entire branch-owned process group (`-pgid`, where `pgid == pid`).
+///
+/// # Errors
+/// Fails closed if `pidfd` is dead/mismatched or signal delivery fails.
+pub fn signal_verified_process_group(
+    pid: u32,
+    pidfd: &OwnedFd,
+    expected_start_time_ticks: u64,
+    signal: crate::protocol::Signal,
+) -> Result<(), BranchPathError> {
+    let raw_pid = i32::try_from(pid).map_err(|_| BranchPathError::InvalidPath)?;
+    let Some(rpid) = Pid::from_raw(raw_pid) else {
+        return Err(BranchPathError::InvalidPath);
     };
-    rustix::process::kill_process(pid, sig).map_err(BranchPathError::from_errno)
+    let sig = map_signal(signal)?;
+    if !pidfd_matches_pid(pidfd, pid) {
+        return Err(BranchPathError::NotFound);
+    }
+    let (_, ticks) = read_proc_stat(pid)?;
+    if ticks != expected_start_time_ticks {
+        return Err(BranchPathError::NotFound);
+    }
+    kill_process_group(rpid, sig).map_err(BranchPathError::from_errno)
 }
 
 /// Check if `CWD` exists (exposed to confirm rustix linkage cleanly).
@@ -1038,6 +1403,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("workspace")).unwrap();
 
+        let mut keeper_child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let keeper_pid = keeper_child.id();
+        let keeper = KeeperIdentity::pin(keeper_pid).unwrap();
+        let pid_str = keeper_pid.to_string();
+
         let ns_spec = BranchExecSpec {
             cmd: "/bin/echo".into(),
             args: vec!["hi".into()],
@@ -1045,7 +1418,8 @@ mod tests {
             cwd: Some("/workspace".into()),
             default_workdir: None,
             root_path: dir.path().to_path_buf(),
-            keeper_pid: Some(4242),
+            keeper_pid: Some(keeper_pid),
+            keeper: Some(keeper),
             cgroup_path: None,
         };
         let ns_cmd = build_branch_command(&ns_spec).unwrap();
@@ -1056,7 +1430,7 @@ mod tests {
             args,
             vec![
                 "--target",
-                "4242",
+                pid_str.as_str(),
                 "--mount",
                 "--pid",
                 "--ipc",
@@ -1064,13 +1438,19 @@ mod tests {
                 "--cgroup",
                 "--wd=/workspace",
                 "--",
+                "/usr/bin/env",
+                "-i",
+                "FOO=bar",
+                "--",
                 "/bin/echo",
                 "hi"
             ]
         );
+        assert!(std_cmd.get_envs().next().is_none());
 
         let local_spec = BranchExecSpec {
             keeper_pid: None,
+            keeper: None,
             ..ns_spec.clone()
         };
         let local_cmd = build_branch_command(&local_spec).unwrap();
@@ -1079,17 +1459,24 @@ mod tests {
             local_cmd.as_std().get_current_dir().unwrap(),
             std::fs::canonicalize(dir.path().join("workspace")).unwrap()
         );
+        let local_envs: Vec<(&OsStr, Option<&OsStr>)> = local_cmd.as_std().get_envs().collect();
+        assert!(local_envs.contains(&(OsStr::new("FOO"), Some(OsStr::new("bar")))));
+        assert!(local_envs.iter().all(|(k, _)| k != &OsStr::new("PATH")));
 
         // Traversal cwd must fail
         let bad_spec = BranchExecSpec {
             cwd: Some("../../etc".into()),
             keeper_pid: None,
+            keeper: None,
             ..ns_spec
         };
         assert_eq!(
             build_branch_command(&bad_spec).unwrap_err(),
             BranchPathError::Traversal
         );
+
+        let _ = keeper_child.kill();
+        let _ = keeper_child.wait();
     }
 
     #[test]
@@ -1127,7 +1514,7 @@ mod tests {
         rf.read_to_string(&mut content).unwrap();
         assert_eq!(content, "proc-root-ok");
 
-        // Non-existent PID or PID 0 fails with InvalidRoot.
+        // Non-existent PID, PID 0, PID > i32::MAX, `/proc/self/root`, and `/` all fail with InvalidRoot.
         assert_eq!(
             ContainedRoot::open(Path::new("/proc/999999999/root")).unwrap_err(),
             BranchPathError::InvalidRoot
@@ -1136,8 +1523,280 @@ mod tests {
             ContainedRoot::open(Path::new("/proc/0/root")).unwrap_err(),
             BranchPathError::InvalidRoot
         );
-        // Non-digit `/proc/self/root` is not treated as `/proc/<digits>/root` and canonicalizes to `/`.
-        let self_root = ContainedRoot::open(Path::new("/proc/self/root")).unwrap();
-        assert_eq!(self_root.path(), Path::new("/"));
+        assert_eq!(
+            ContainedRoot::open(Path::new("/proc/2147483648/root")).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+        assert_eq!(
+            ContainedRoot::open(Path::new("/proc/self/root")).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+        assert_eq!(
+            ContainedRoot::open(Path::new("/")).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+    }
+
+    #[test]
+    fn c3_nsenter_never_receives_tenant_ld_preload_and_rejects_flag_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut keeper_child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let keeper_pid = keeper_child.id();
+        let keeper = KeeperIdentity::pin(keeper_pid).unwrap();
+
+        let spec = BranchExecSpec {
+            cmd: "/bin/true".into(),
+            args: vec!["--flag".into()],
+            envs: BTreeMap::from([
+                ("LD_PRELOAD".into(), "/tmp/evil.so".into()),
+                ("LD_AUDIT".into(), "/tmp/evil2.so".into()),
+                ("SAFE_VAR".into(), "ok".into()),
+            ]),
+            cwd: None,
+            default_workdir: None,
+            root_path: dir.path().to_path_buf(),
+            keeper_pid: Some(keeper_pid),
+            keeper: Some(keeper.clone()),
+            cgroup_path: None,
+        };
+        let cmd = build_branch_command(&spec).unwrap();
+        let std_cmd = cmd.as_std();
+        assert!(
+            std_cmd.get_envs().next().is_none(),
+            "nsenter outer environment must be cleared"
+        );
+        let args: Vec<String> = std_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let first_sep = args.iter().position(|a| a == "--").unwrap();
+        assert_eq!(
+            args.get(first_sep + 1).map(String::as_str),
+            Some("/usr/bin/env")
+        );
+        assert_eq!(args.get(first_sep + 2).map(String::as_str), Some("-i"));
+        let env_slice = &args[first_sep + 3..];
+        let second_sep = env_slice.iter().position(|a| a == "--").unwrap();
+        assert!(env_slice[..second_sep].contains(&"LD_PRELOAD=/tmp/evil.so".to_owned()));
+        assert!(env_slice[..second_sep].contains(&"LD_AUDIT=/tmp/evil2.so".to_owned()));
+        assert_eq!(&env_slice[second_sep + 1..], &["/bin/true", "--flag"]);
+
+        // Keys starting with `-` must be rejected
+        let bad_key_spec = BranchExecSpec {
+            envs: BTreeMap::from([("-u".into(), "PATH".into())]),
+            keeper: Some(keeper),
+            ..spec
+        };
+        assert_eq!(
+            build_branch_command(&bad_key_spec).unwrap_err(),
+            BranchPathError::InvalidPath
+        );
+
+        let _ = keeper_child.kill();
+        let _ = keeper_child.wait();
+    }
+
+    #[test]
+    fn c4_rejects_root_and_proc_self_and_pins_root_fd() {
+        assert_eq!(
+            ContainedRoot::open(Path::new("/")).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+        assert_eq!(
+            ContainedRoot::open(Path::new("/proc/self/root")).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+        assert_eq!(
+            ContainedRoot::open(Path::new("/proc/self/cwd")).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+        assert_eq!(
+            ContainedRoot::open(Path::new("/proc/thread-self/root")).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+
+        let parent = tempfile::tempdir().unwrap();
+        let branch_dir = parent.path().join("branch");
+        let moved_dir = parent.path().join("branch_moved");
+        std::fs::create_dir_all(&branch_dir).unwrap();
+        std::fs::write(branch_dir.join("pinned.txt"), b"from-pinned-fd").unwrap();
+
+        let root = ContainedRoot::open(&branch_dir).unwrap();
+        std::fs::rename(&branch_dir, &moved_dir).unwrap();
+        std::fs::create_dir_all(&branch_dir).unwrap();
+        std::fs::write(branch_dir.join("decoy.txt"), b"from-replaced-path").unwrap();
+
+        let (mut f, _) = root.open_file_read("/pinned.txt", None).unwrap();
+        let mut content = String::new();
+        f.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "from-pinned-fd");
+        assert_eq!(
+            root.open_file_read("/decoy.txt", None).unwrap_err(),
+            BranchPathError::NotFound
+        );
+    }
+
+    #[test]
+    fn c4_keeper_exit_and_identity_mismatch_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let keeper = KeeperIdentity::pin(pid).unwrap();
+        assert!(keeper.verify_live().is_ok());
+
+        // Start-time mismatch (PID reuse simulation) must fail closed
+        let mismatched = keeper.with_start_time_for_test(keeper.start_time_ticks().wrapping_add(1));
+        assert_eq!(
+            mismatched.verify_live().unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+        let mismatched_spec = BranchExecSpec {
+            cmd: "/bin/true".into(),
+            args: vec![],
+            envs: BTreeMap::new(),
+            cwd: None,
+            default_workdir: None,
+            root_path: dir.path().to_path_buf(),
+            keeper_pid: Some(pid),
+            keeper: Some(mismatched),
+            cgroup_path: None,
+        };
+        assert_eq!(
+            build_branch_command(&mismatched_spec).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+
+        // Missing keeper identity when keeper_pid is Some must fail closed
+        let unpinned_spec = BranchExecSpec {
+            keeper: None,
+            ..mismatched_spec.clone()
+        };
+        assert_eq!(
+            build_branch_command(&unpinned_spec).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+
+        // Once keeper exits, verify_live and build_branch_command must fail closed
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(
+            keeper.verify_live().unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+        let dead_spec = BranchExecSpec {
+            keeper: Some(keeper),
+            ..mismatched_spec
+        };
+        assert_eq!(
+            build_branch_command(&dead_spec).unwrap_err(),
+            BranchPathError::InvalidRoot
+        );
+    }
+
+    #[test]
+    fn h13_fifo_open_does_not_block_and_rejects_non_regular() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_path = dir.path().join("trap.fifo");
+        rustix::fs::mknodat(
+            CWD,
+            &fifo_path,
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+
+        let root = ContainedRoot::open(dir.path()).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let root_clone = root.clone();
+        std::thread::spawn(move || {
+            let res = root_clone.open_file_read("/trap.fifo", None);
+            let _ = tx.send(res);
+        });
+        let read_res = rx
+            .recv_timeout(Duration::from_millis(500))
+            .expect("open_file_read on FIFO deadlocked");
+        assert_eq!(read_res.unwrap_err(), BranchPathError::InvalidPath);
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = root.create_file_write("/trap.fifo", None);
+            let _ = tx2.send(res);
+        });
+        let write_res = rx2
+            .recv_timeout(Duration::from_millis(500))
+            .expect("create_file_write on FIFO deadlocked");
+        assert_eq!(write_res.unwrap_err(), BranchPathError::InvalidPath);
+    }
+
+    #[test]
+    fn h13_deep_list_dir_and_remove_dir_iterative_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cur = dir.path().join("deep");
+        for i in 0..80 {
+            cur = cur.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&cur).unwrap();
+        std::fs::write(cur.join("leaf.txt"), b"x").unwrap();
+
+        let root = ContainedRoot::open(dir.path()).unwrap();
+        // Run inside a 512 KiB stack thread matching sandproof-branchd worker threads.
+        let root_clone = root.clone();
+        let entries = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || root_clone.list_dir("/deep", None, 1000, 4096).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        // Capped at MAX_LIST_DEPTH (64), so no stack overflow and bounded depth.
+        assert_eq!(entries.len(), 64);
+
+        // remove_path on >64-level deep tree rejects cleanly with ResourceExhausted without stack overflow
+        let root_clone2 = root.clone();
+        let rem_err = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || root_clone2.remove_path("/deep", None))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(rem_err, BranchPathError::ResourceExhausted);
+
+        // Removal of shallow wide directory tree succeeds cleanly
+        let wide = dir.path().join("wide");
+        std::fs::create_dir_all(&wide).unwrap();
+        for i in 0..300 {
+            let sub = wide.join(format!("sub_{i}"));
+            std::fs::create_dir(&sub).unwrap();
+            std::fs::write(sub.join("f.txt"), b"data").unwrap();
+        }
+        root.remove_path("/wide", None).unwrap();
+        assert!(!wide.exists());
+    }
+
+    #[test]
+    fn m9_requeue_symlink_target_honors_symlinks_followed() {
+        let mut stack = Vec::new();
+        let mut pending = VecDeque::new();
+        let mut followed = MAX_SYMLINK_DEPTH;
+        let res = requeue_symlink_target("next", &mut followed, &mut stack, &mut pending);
+        assert_eq!(res.unwrap_err(), BranchPathError::SymlinkLoop);
+
+        let mut followed_ok = MAX_SYMLINK_DEPTH - 1;
+        requeue_symlink_target("next", &mut followed_ok, &mut stack, &mut pending).unwrap();
+        assert_eq!(followed_ok, MAX_SYMLINK_DEPTH);
+
+        let (state, ticks) = parse_proc_stat(
+            "1234 (odd ) proc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20",
+        )
+        .unwrap();
+        assert_eq!(state, 'S');
+        assert_eq!(ticks, 987_654);
     }
 }

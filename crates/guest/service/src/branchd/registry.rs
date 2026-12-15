@@ -4,18 +4,22 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::os::fd::OwnedFd;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::HeaderMap;
-use sandproof_guest_runtime::branch_ns::ContainedRoot;
+use sandproof_guest_runtime::branch_ns::{
+    ContainedRoot, KeeperIdentity, signal_verified_process_group,
+};
 use sandproof_guest_runtime::file_mime::{Catalog, CatalogLimits};
+use sandproof_guest_runtime::protocol::Signal;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha512};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::watch;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use zeroize::Zeroize;
 
@@ -24,6 +28,7 @@ use crate::listener;
 use super::http_plane;
 
 const MAX_TOKEN_BYTES: usize = 4096;
+const MAX_LINUX_PID: u32 = 2_147_483_647;
 
 /// Registration payload sent over the control channel to activate a branch.
 #[derive(Clone, Deserialize)]
@@ -74,6 +79,10 @@ pub struct BranchSummary {
 #[derive(Clone, Debug)]
 pub struct ActiveCommand {
     pub pid: u32,
+    pub pgid: u32,
+    pub pidfd: Arc<OwnedFd>,
+    pub start_time_ticks: u64,
+    pub cancel: Arc<Notify>,
     pub tag: Option<String>,
     pub cmd: String,
     pub args: Vec<String>,
@@ -96,9 +105,11 @@ pub struct BranchHandle {
     pub listen_addr: SocketAddr,
     pub root: ContainedRoot,
     pub keeper_pid: Option<u32>,
+    pub keeper: Option<KeeperIdentity>,
     pub cgroup_path: Option<PathBuf>,
     auth_token_sha512: [u8; 64],
     active: AtomicBool,
+    shutdown_tx: watch::Sender<bool>,
     pub runtime: RwLock<BranchRuntimeConfig>,
     pub commands: Mutex<HashMap<u32, ActiveCommand>>,
     pub mime: Arc<Catalog>,
@@ -123,15 +134,23 @@ pub(crate) fn valid_token_len(len: usize) -> bool {
     len >= 1 && len <= MAX_TOKEN_BYTES
 }
 
-/// Pure `branch_id` representation guard: non-empty, `<= 256` bytes, no NUL or `/`.
+/// Pure `branch_id` representation guard: non-empty, `<= 256` bytes, no NUL or `/`,
+/// and not `.` or `..`.
 #[allow(clippy::manual_range_contains)]
-pub(crate) fn valid_branch_id_meta(len: usize, has_nul_or_slash: bool) -> bool {
-    len >= 1 && len <= 256 && !has_nul_or_slash
+pub(crate) fn valid_branch_id_meta(
+    len: usize,
+    has_nul_or_slash: bool,
+    is_dot_or_dotdot: bool,
+) -> bool {
+    len >= 1 && len <= 256 && !has_nul_or_slash && !is_dot_or_dotdot
 }
 
-/// Pure `keeper_pid` guard: rejects `Some(0)`.
+/// Pure `keeper_pid` guard: rejects `Some(0)` and PIDs exceeding `i32::MAX` (`2_147_483_647`).
 pub(crate) fn valid_keeper_pid(keeper_pid: Option<u32>) -> bool {
-    !matches!(keeper_pid, Some(0))
+    match keeper_pid {
+        None => true,
+        Some(pid) => pid != 0 && pid <= MAX_LINUX_PID,
+    }
 }
 
 /// Pure header auth guard: requires exactly one valid UTF-8 `X-Access-Token` header,
@@ -148,6 +167,33 @@ pub(crate) fn permits_header_auth(
 }
 
 impl BranchHandle {
+    /// Subscribe to branch revocation/shutdown notifications.
+    #[must_use]
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Immediately mark this branch inactive, notify all streaming connections to
+    /// abort, and SIGKILL all tracked command process groups.
+    pub fn revoke_and_kill_all(&self) {
+        self.active.store(false, Ordering::Release);
+        let _ = self.shutdown_tx.send(true);
+        let tracked: Vec<ActiveCommand> = if let Ok(map) = self.commands.lock() {
+            map.values().cloned().collect()
+        } else {
+            Vec::new()
+        };
+        for cmd in tracked {
+            cmd.cancel.notify_waiters();
+            let _ = signal_verified_process_group(
+                cmd.pid,
+                &cmd.pidfd,
+                cmd.start_time_ticks,
+                Signal::Kill,
+            );
+        }
+    }
+
     /// Returns `true` only while this branch has not been unregistered.
     #[must_use]
     pub fn is_active(&self) -> bool {
@@ -236,15 +282,37 @@ pub struct BranchRegistry {
     branches: RwLock<HashMap<String, RegisteredBranch>>,
     default_bind_host: IpAddr,
     listener_limits: listener::Limits,
+    require_keeper_pid: bool,
     mime: Arc<Catalog>,
 }
 
 impl BranchRegistry {
-    /// Create an empty branch registry with a single shared MIME catalog.
+    /// Create an empty branch registry with strict production policy
+    /// (loopback bind only, `keeper_pid` required).
     ///
     /// # Errors
-    /// Returns an I/O error if MIME catalog initialization fails.
+    /// Returns an I/O error if `default_bind_host` is non-loopback or MIME catalog
+    /// initialization fails.
     pub fn new(default_bind_host: IpAddr, listener_limits: listener::Limits) -> io::Result<Self> {
+        Self::new_with_policy(default_bind_host, listener_limits, true)
+    }
+
+    /// Create an empty branch registry with explicit `keeper_pid` requirement policy.
+    ///
+    /// # Errors
+    /// Returns an I/O error if `default_bind_host` is non-loopback or MIME catalog
+    /// initialization fails.
+    pub fn new_with_policy(
+        default_bind_host: IpAddr,
+        listener_limits: listener::Limits,
+        require_keeper_pid: bool,
+    ) -> io::Result<Self> {
+        if !default_bind_host.is_loopback() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "non-loopback default_bind_host is forbidden",
+            ));
+        }
         let mime = Catalog::from_sources(
             [None; 2],
             [None; 4],
@@ -262,6 +330,7 @@ impl BranchRegistry {
             branches: RwLock::new(HashMap::new()),
             default_bind_host,
             listener_limits,
+            require_keeper_pid,
             mime: Arc::new(mime),
         })
     }
@@ -271,9 +340,23 @@ impl BranchRegistry {
     ///
     /// # Errors
     /// Rejects invalid IDs, empty/invalid tokens, duplicate branch IDs,
-    /// invalid `root_path` directories, or TCP bind failures.
+    /// missing `keeper_pid` (when required), non-loopback `bind_host`,
+    /// invalid `root_path` directories, dead keeper PIDs, or TCP bind failures.
     pub fn register(&self, mut req: RegisterBranchRequest) -> Result<BranchSummary, RegistryError> {
         validate_register_request(&mut req)?;
+        if self.require_keeper_pid && req.keeper_pid.is_none() {
+            req.auth_token.zeroize();
+            return Err(RegistryError::InvalidArgument(
+                "keeper_pid is required in production mode".into(),
+            ));
+        }
+        let bind_host = req.bind_host.unwrap_or(self.default_bind_host);
+        if !bind_host.is_loopback() {
+            req.auth_token.zeroize();
+            return Err(RegistryError::InvalidArgument(
+                "non-loopback bind_host is forbidden".into(),
+            ));
+        }
         {
             let guard = self
                 .branches
@@ -288,13 +371,11 @@ impl BranchRegistry {
             }
         }
 
-        let root = ContainedRoot::open(&req.root_path)
-            .map_err(|err| RegistryError::InvalidRoot(format!("invalid root_path: {err}")))?;
+        let (keeper, root) = open_branch_resources(&mut req)?;
         let token_sha512: [u8; 64] = Sha512::digest(req.auth_token.as_bytes()).into();
         req.auth_token.zeroize();
 
-        let (tcp_listener, listen_addr) =
-            bind_branch_listener(req.bind_host.unwrap_or(self.default_bind_host), req.port)?;
+        let (tcp_listener, listen_addr) = bind_branch_listener(bind_host, req.port)?;
         let transport = listener::Listener::new(self.listener_limits)
             .map_err(|_| RegistryError::InvalidArgument("invalid listener limits".into()))?;
 
@@ -303,15 +384,18 @@ impl BranchRegistry {
             .entry("E2B_SANDBOX_ID".into())
             .or_insert_with(|| req.branch_id.clone());
 
+        let (handle_shutdown_tx, _) = watch::channel(false);
         let handle = Arc::new(BranchHandle {
             branch_id: req.branch_id.clone(),
             port: listen_addr.port(),
             listen_addr,
             root,
             keeper_pid: req.keeper_pid,
+            keeper,
             cgroup_path: req.cgroup_path,
             auth_token_sha512: token_sha512,
             active: AtomicBool::new(true),
+            shutdown_tx: handle_shutdown_tx,
             runtime: RwLock::new(BranchRuntimeConfig {
                 default_user: req.default_user.unwrap_or_else(|| "root".into()),
                 default_workdir: req.default_workdir,
@@ -331,7 +415,7 @@ impl BranchRegistry {
                 .write()
                 .map_err(|_| RegistryError::InvalidArgument("registry lock poisoned".into()))?;
             if guard.contains_key(&req.branch_id) {
-                handle.active.store(false, Ordering::Release);
+                handle.revoke_and_kill_all();
                 let _ = shutdown_tx.send(true);
                 task.abort();
                 return Err(RegistryError::AlreadyExists(format!(
@@ -352,8 +436,8 @@ impl BranchRegistry {
         Ok(summary)
     }
 
-    /// Immediately revoke a branch's token, close its TCP listener, and remove
-    /// it from the active registry.
+    /// Immediately revoke a branch's token, abort all active streams, SIGKILL
+    /// all tracked commands, close its TCP listener, and remove it from the registry.
     ///
     /// # Errors
     /// Returns an error only if the registry lock is poisoned.
@@ -368,7 +452,7 @@ impl BranchRegistry {
         let Some(entry) = removed else {
             return Ok(false);
         };
-        entry.handle.active.store(false, Ordering::Release);
+        entry.handle.revoke_and_kill_all();
         let _ = entry.shutdown_tx.send(true);
         // Let the spawned `Listener::serve` drop its TcpListener and finish
         // draining; dropping `JoinHandle` detaches cleanly.
@@ -391,6 +475,14 @@ impl BranchRegistry {
         self.branches.read().map_or(0, |guard| guard.len())
     }
 
+    #[cfg(test)]
+    pub(super) fn get_handle_for_test(&self, branch_id: &str) -> Option<Arc<BranchHandle>> {
+        self.branches
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(branch_id).map(|b| Arc::clone(&b.handle)))
+    }
+
     /// Stop all active branches during daemon shutdown.
     pub fn shutdown_all(&self) {
         let drained: Vec<RegisteredBranch> = if let Ok(mut guard) = self.branches.write() {
@@ -399,15 +491,46 @@ impl BranchRegistry {
             Vec::new()
         };
         for entry in drained {
-            entry.handle.active.store(false, Ordering::Release);
+            entry.handle.revoke_and_kill_all();
             let _ = entry.shutdown_tx.send(true);
             entry.task.abort();
         }
     }
 }
 
+fn open_branch_resources(
+    req: &mut RegisterBranchRequest,
+) -> Result<(Option<KeeperIdentity>, ContainedRoot), RegistryError> {
+    let keeper = match req.keeper_pid {
+        Some(pid) => match KeeperIdentity::pin(pid) {
+            Ok(id) => Some(id),
+            Err(err) => {
+                req.auth_token.zeroize();
+                return Err(RegistryError::InvalidRoot(format!(
+                    "invalid keeper_pid: {err}"
+                )));
+            }
+        },
+        None => None,
+    };
+    let root = match ContainedRoot::open(&req.root_path) {
+        Ok(r) => r,
+        Err(err) => {
+            req.auth_token.zeroize();
+            return Err(RegistryError::InvalidRoot(format!(
+                "invalid root_path: {err}"
+            )));
+        }
+    };
+    Ok((keeper, root))
+}
+
 fn validate_register_request(req: &mut RegisterBranchRequest) -> Result<(), RegistryError> {
-    if !valid_branch_id_meta(req.branch_id.len(), req.branch_id.contains(['\0', '/'])) {
+    if !valid_branch_id_meta(
+        req.branch_id.len(),
+        req.branch_id.contains(['\0', '/']),
+        req.branch_id == "." || req.branch_id == "..",
+    ) {
         req.auth_token.zeroize();
         return Err(RegistryError::InvalidArgument("invalid branch_id".into()));
     }

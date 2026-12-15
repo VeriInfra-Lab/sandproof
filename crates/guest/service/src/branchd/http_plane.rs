@@ -6,8 +6,10 @@
 
 use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
+use std::os::fd::OwnedFd;
 use std::os::unix::process::ExitStatusExt as _;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderValue, Method, Request, StatusCode};
@@ -15,7 +17,7 @@ use axum::response::{IntoResponse, Response};
 use sandproof_guest_core::Channel;
 use sandproof_guest_runtime::branch_ns::{
     BranchExecSpec, BranchPathError, ContainedRoot, build_branch_command_with_user,
-    signal_branch_process,
+    pin_child_identity, signal_verified_process_group,
 };
 use sandproof_guest_runtime::file_mime::{SNIFF_BYTES, basename, detect as sniff_mime, extension};
 use sandproof_guest_runtime::file_protocol::{
@@ -29,12 +31,12 @@ use sandproof_guest_runtime::multipart::{
 };
 use sandproof_guest_runtime::protocol::{
     End, Event, ProcessConfig, ProcessInfo, Request as ProcessRequest, Response as ProcessResponse,
-    StartRequest, decode_request as decode_process_request, encode_event,
+    Signal, StartRequest, decode_request as decode_process_request, encode_event,
     encode_response as encode_process_response, encode_stream_end,
 };
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 use super::registry::{ActiveCommand, BranchHandle};
 
@@ -42,6 +44,9 @@ const MAX_INIT_BODY: usize = 64 * 1024;
 const MAX_RPC_BODY: usize = 1024 * 1024;
 const MAX_UPLOAD_BODY: usize = 64 * 1024 * 1024;
 const MAX_DOWNLOAD_READ: usize = 64 * 1024 * 1024;
+const MAX_PASSWD_BYTES: usize = 1024 * 1024;
+const MAX_UNARY_EXEC_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+const UNARY_EXEC_TIMEOUT: Duration = Duration::from_mins(1);
 const MAX_CONNECT_FRAME_BYTES: usize = 1024 * 1024;
 const MAX_LIST_ENTRIES: usize = 4096;
 const MULTIPART_CHUNK_BYTES: usize = 64 * 1024;
@@ -101,11 +106,11 @@ pub(crate) fn permits_branch_signal(branch_active: bool, pid_in_branch_table: bo
 /// Dispatch a single HTTP request scoped to `branch`.
 pub async fn handle(branch: Arc<BranchHandle>, request: Request<Body>) -> Response {
     let active = branch.is_active();
-    if matches!(
-        decide_http_auth(active, RouteKind::Health, false, false),
-        AuthDecision::RejectUnauthorized { .. }
-    ) {
-        return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+    match decide_http_auth(active, RouteKind::Health, false, false) {
+        AuthDecision::AllowHealth | AuthDecision::Allow => {}
+        AuthDecision::RejectUnauthorized { close } => {
+            return error_response(StatusCode::UNAUTHORIZED, "branch inactive", close);
+        }
     }
 
     let method = request.method().clone();
@@ -118,14 +123,21 @@ pub async fn handle(branch: Arc<BranchHandle>, request: Request<Body>) -> Respon
         return handle_init(&branch, request).await;
     }
 
-    if decide_http_auth(
-        active,
+    match decide_http_auth(
+        branch.is_active(),
         RouteKind::Protected,
         branch.verify_headers(request.headers()),
         false,
-    ) != AuthDecision::Allow
-    {
-        return error_response(StatusCode::UNAUTHORIZED, "invalid access token", false);
+    ) {
+        AuthDecision::Allow | AuthDecision::AllowHealth => {}
+        AuthDecision::RejectUnauthorized { close } => {
+            let msg = if close {
+                "branch inactive"
+            } else {
+                "invalid access token"
+            };
+            return error_response(StatusCode::UNAUTHORIZED, msg, close);
+        }
     }
 
     let explicit_user = match crate::basic_auth::explicit_user(request.headers(), 256, 4096) {
@@ -180,24 +192,56 @@ struct BranchInitPayload {
     env_vars: Option<BTreeMap<String, String>>,
 }
 
+async fn read_bounded_body(
+    branch: &BranchHandle,
+    body: Body,
+    limit: usize,
+    too_large_status: StatusCode,
+    too_large_msg: &str,
+) -> Result<Bytes, Box<Response>> {
+    let res = to_bytes(body, limit).await;
+    if !branch.is_active() {
+        return Err(Box::new(error_response(
+            StatusCode::UNAUTHORIZED,
+            "branch inactive",
+            true,
+        )));
+    }
+    res.map_err(|_| Box::new(error_response(too_large_status, too_large_msg, false)))
+}
+
 async fn handle_init(branch: &BranchHandle, request: Request<Body>) -> Response {
-    let Ok(bytes) = to_bytes(request.into_body(), MAX_INIT_BODY).await else {
-        return error_response(StatusCode::BAD_REQUEST, "invalid init body", false);
+    let bytes = match read_bounded_body(
+        branch,
+        request.into_body(),
+        MAX_INIT_BODY,
+        StatusCode::BAD_REQUEST,
+        "invalid init body",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return *resp,
     };
     let Ok(payload) = serde_json::from_slice::<BranchInitPayload>(&bytes) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid init JSON", false);
     };
-    let Some(token) = payload.access_token.as_deref() else {
-        return error_response(StatusCode::UNAUTHORIZED, "missing access token", false);
-    };
-    if decide_http_auth(
-        branch.is_active(),
-        RouteKind::Init,
-        false,
-        branch.verify_raw_token(token),
-    ) != AuthDecision::Allow
-    {
-        return error_response(StatusCode::UNAUTHORIZED, "invalid access token", false);
+    let init_token_ok = payload
+        .access_token
+        .as_deref()
+        .is_some_and(|token| branch.verify_raw_token(token));
+    match decide_http_auth(branch.is_active(), RouteKind::Init, false, init_token_ok) {
+        AuthDecision::Allow | AuthDecision::AllowHealth => {}
+        AuthDecision::RejectUnauthorized { close } => {
+            let msg = if close {
+                "branch inactive"
+            } else if payload.access_token.is_none() {
+                "missing access token"
+            } else {
+                "invalid access token"
+            };
+            return error_response(StatusCode::UNAUTHORIZED, msg, close);
+        }
     }
     if let Ok(mut rt) = branch.runtime.write() {
         if let Some(user) = payload
@@ -214,7 +258,11 @@ async fn handle_init(branch: &BranchHandle, request: Request<Body>) -> Response 
         }
         if let Some(envs) = payload.env_vars {
             for (k, v) in envs {
-                if !k.is_empty() && !k.contains(['=', '\0']) && !v.contains('\0') {
+                if !k.is_empty()
+                    && !k.starts_with('-')
+                    && !k.contains(['=', '\0'])
+                    && !v.contains('\0')
+                {
                     rt.env_vars.insert(k, v);
                 }
             }
@@ -283,8 +331,13 @@ async fn handle_file_download(branch: &BranchHandle, request: Request<Body>) -> 
             let n = file.read(&mut sniff_buf).unwrap_or(0);
             buf.extend_from_slice(&sniff_buf[..n]);
         } else {
-            file.read_to_end(&mut buf)
+            let mut limited = file.take((MAX_DOWNLOAD_READ as u64) + 1);
+            limited
+                .read_to_end(&mut buf)
                 .map_err(|e| BranchPathError::Io(e.kind()))?;
+            if buf.len() > MAX_DOWNLOAD_READ {
+                return Err(BranchPathError::ResourceExhausted);
+            }
         }
 
         let ext = extension(&canonical_guest);
@@ -340,12 +393,17 @@ async fn handle_file_upload(branch: &BranchHandle, request: Request<Body>) -> Re
         .get("content-type")
         .and_then(|v| v.to_str().ok())
         .map(ToOwned::to_owned);
-    let Ok(body_bytes) = to_bytes(request.into_body(), MAX_UPLOAD_BODY).await else {
-        return error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "upload body too large",
-            false,
-        );
+    let body_bytes = match read_bounded_body(
+        branch,
+        request.into_body(),
+        MAX_UPLOAD_BODY,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "upload body too large",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return *resp,
     };
 
     let default_workdir = branch
@@ -475,8 +533,17 @@ async fn handle_filesystem_rpc(
     request: Request<Body>,
 ) -> Response {
     let method = path.strip_prefix("/filesystem.Filesystem/").unwrap_or("");
-    let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
-        return error_response(StatusCode::PAYLOAD_TOO_LARGE, "RPC body too large", false);
+    let bytes = match read_bounded_body(
+        branch,
+        request.into_body(),
+        MAX_RPC_BODY,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "RPC body too large",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return *resp,
     };
     let req = match decode_fs_request(method, &bytes, MAX_RPC_BODY) {
         Ok(req) => req,
@@ -529,6 +596,105 @@ async fn handle_filesystem_rpc(
     }
 }
 
+struct TrackedChild {
+    child: tokio::process::Child,
+    pid: u32,
+    pidfd: Arc<OwnedFd>,
+    start_time_ticks: u64,
+    cancel: Arc<Notify>,
+}
+
+fn spawn_tracked_command(
+    branch: &BranchHandle,
+    mut cmd: tokio::process::Command,
+    tag: Option<String>,
+    meta: PreparedMeta,
+) -> Result<TrackedChild, Box<Response>> {
+    let mut map = branch.commands.lock().map_err(|_| {
+        Box::new(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "commands lock poisoned",
+            false,
+        ))
+    })?;
+    if !branch.is_active() {
+        return Err(Box::new(error_response(
+            StatusCode::UNAUTHORIZED,
+            "branch inactive",
+            true,
+        )));
+    }
+    let mut child = cmd.spawn().map_err(|err| {
+        Box::new(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("spawn failed: {err}"),
+            false,
+        ))
+    })?;
+    let Some(pid) = child.id() else {
+        let _ = child.start_kill();
+        return Err(Box::new(error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "spawned child missing pid",
+            false,
+        )));
+    };
+    let (pidfd, start_time_ticks) = match pin_child_identity(pid) {
+        Ok(id) => id,
+        Err(err) => {
+            let _ = child.start_kill();
+            return Err(Box::new(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("failed to pin child identity: {err}"),
+                false,
+            )));
+        }
+    };
+    let cancel = Arc::new(Notify::new());
+    map.insert(
+        pid,
+        ActiveCommand {
+            pid,
+            pgid: pid,
+            pidfd: Arc::clone(&pidfd),
+            start_time_ticks,
+            cancel: Arc::clone(&cancel),
+            tag,
+            cmd: meta.cmd,
+            args: meta.args,
+            cwd: meta.cwd,
+            envs: meta.envs,
+        },
+    );
+    Ok(TrackedChild {
+        child,
+        pid,
+        pidfd,
+        start_time_ticks,
+        cancel,
+    })
+}
+
+fn untrack_pid(branch: &BranchHandle, pid: u32) {
+    if pid != 0
+        && let Ok(mut map) = branch.commands.lock()
+    {
+        map.remove(&pid);
+    }
+}
+
+async fn terminate_and_reap_tracked(branch: &BranchHandle, tracked: &mut TrackedChild) {
+    let _ = signal_verified_process_group(
+        tracked.pid,
+        &tracked.pidfd,
+        tracked.start_time_ticks,
+        Signal::Kill,
+    );
+    let _ = tracked.child.start_kill();
+    let _ = tracked.child.wait().await;
+    untrack_pid(branch, tracked.pid);
+}
+
 async fn handle_process_start(
     branch: &Arc<BranchHandle>,
     request: Request<Body>,
@@ -563,12 +729,17 @@ async fn handle_process_start(
         );
     };
 
-    let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
-        return error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body too large",
-            false,
-        );
+    let bytes = match read_bounded_body(
+        branch,
+        request.into_body(),
+        MAX_RPC_BODY,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "request body too large",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return *resp,
     };
 
     if !is_connect {
@@ -581,39 +752,17 @@ async fn handle_process_start(
         Err(err) => return error_response(StatusCode::BAD_REQUEST, err.code(), false),
     };
 
-    let (mut cmd, active_meta) = match prepare_exec_command(branch, &start_req, explicit_user) {
+    let (cmd, active_meta) = match prepare_exec_command(branch, &start_req, explicit_user) {
         Ok(pair) => pair,
         Err(resp) => return *resp,
     };
 
-    let child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("spawn failed: {err}"),
-                false,
-            );
-        }
+    let tracked = match spawn_tracked_command(branch, cmd, start_req.tag.clone(), active_meta) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
     };
-    let pid = child.id().unwrap_or(0);
-    if pid != 0
-        && let Ok(mut map) = branch.commands.lock()
-    {
-        map.insert(
-            pid,
-            ActiveCommand {
-                pid,
-                tag: start_req.tag.clone(),
-                cmd: active_meta.cmd,
-                args: active_meta.args,
-                cwd: active_meta.cwd,
-                envs: active_meta.envs,
-            },
-        );
-    }
 
-    let rx = spawn_connect_stream(Arc::clone(branch), child, pid, keepalive_period);
+    let rx = spawn_connect_stream(Arc::clone(branch), tracked, keepalive_period);
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv().await.map(|item| (item, rx))
     });
@@ -625,18 +774,68 @@ async fn handle_process_start(
         .into_response()
 }
 
+async fn wait_tracked_exit(
+    branch_cleanup: &BranchHandle,
+    tracked: &mut TrackedChild,
+    shutdown_rx: &mut tokio::sync::watch::Receiver<bool>,
+    keepalive: &mut tokio::time::Interval,
+    tx: &mpsc::Sender<Result<Bytes, std::io::Error>>,
+) -> Option<std::io::Result<std::process::ExitStatus>> {
+    let cancel = Arc::clone(&tracked.cancel);
+    let mut wait_fut = std::pin::pin!(tracked.child.wait());
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown_rx.changed(), if !*shutdown_rx.borrow() => {
+                let _ = signal_verified_process_group(
+                    tracked.pid,
+                    &tracked.pidfd,
+                    tracked.start_time_ticks,
+                    Signal::Kill,
+                );
+                let _ = wait_fut.await;
+                untrack_pid(branch_cleanup, tracked.pid);
+                return None;
+            }
+            () = cancel.notified() => {
+                let _ = signal_verified_process_group(
+                    tracked.pid,
+                    &tracked.pidfd,
+                    tracked.start_time_ticks,
+                    Signal::Kill,
+                );
+                let _ = wait_fut.await;
+                untrack_pid(branch_cleanup, tracked.pid);
+                return None;
+            }
+            res = &mut wait_fut => return Some(res),
+            _ = keepalive.tick() => {
+                if let Ok(frame) = encode_event(Event::KeepAlive, MAX_CONNECT_FRAME_BYTES)
+                    && tx.send(Ok(Bytes::from(frame))).await.is_err()
+                {
+                    return Some(wait_fut.await);
+                }
+            }
+        }
+    }
+}
+
 fn spawn_connect_stream(
     branch_cleanup: Arc<BranchHandle>,
-    mut child: tokio::process::Child,
-    pid: u32,
+    mut tracked: TrackedChild,
     keepalive_period: std::time::Duration,
 ) -> mpsc::Receiver<Result<Bytes, std::io::Error>> {
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdout = tracked.child.stdout.take();
+    let stderr = tracked.child.stderr.take();
     let (tx, rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(32);
+    let mut shutdown_rx = branch_cleanup.subscribe_shutdown();
 
     tokio::spawn(async move {
-        if let Ok(frame) = encode_event(Event::Start(pid), MAX_CONNECT_FRAME_BYTES) {
+        if *shutdown_rx.borrow_and_update() || !branch_cleanup.is_active() {
+            terminate_and_reap_tracked(&branch_cleanup, &mut tracked).await;
+            return;
+        }
+        if let Ok(frame) = encode_event(Event::Start(tracked.pid), MAX_CONNECT_FRAME_BYTES) {
             let _ = tx.send(Ok(Bytes::from(frame))).await;
         }
 
@@ -653,9 +852,18 @@ fn spawn_connect_stream(
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         keepalive.tick().await;
 
+        let cancel = Arc::clone(&tracked.cancel);
         loop {
             tokio::select! {
                 biased;
+                _ = shutdown_rx.changed(), if !*shutdown_rx.borrow() => {
+                    terminate_and_reap_tracked(&branch_cleanup, &mut tracked).await;
+                    return;
+                }
+                () = cancel.notified() => {
+                    terminate_and_reap_tracked(&branch_cleanup, &mut tracked).await;
+                    return;
+                }
                 maybe = out_rx.recv() => {
                     let Some((channel, chunk)) = maybe else {
                         break;
@@ -676,25 +884,18 @@ fn spawn_connect_stream(
             }
         }
 
-        let mut wait_fut = std::pin::pin!(child.wait());
-        let exit = loop {
-            tokio::select! {
-                biased;
-                res = &mut wait_fut => break res,
-                _ = keepalive.tick() => {
-                    if let Ok(frame) = encode_event(Event::KeepAlive, MAX_CONNECT_FRAME_BYTES)
-                        && tx.send(Ok(Bytes::from(frame))).await.is_err()
-                    {
-                        break wait_fut.await;
-                    }
-                }
-            }
+        let Some(exit) = wait_tracked_exit(
+            &branch_cleanup,
+            &mut tracked,
+            &mut shutdown_rx,
+            &mut keepalive,
+            &tx,
+        )
+        .await
+        else {
+            return;
         };
-        if pid != 0
-            && let Ok(mut map) = branch_cleanup.commands.lock()
-        {
-            map.remove(&pid);
-        }
+        untrack_pid(&branch_cleanup, tracked.pid);
 
         if let Ok(frame) = encode_exit_event(&exit) {
             let _ = tx.send(Ok(Bytes::from(frame))).await;
@@ -781,12 +982,17 @@ async fn handle_json_exec(
     request: Request<Body>,
     explicit_user: Option<&str>,
 ) -> Response {
-    let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
-        return error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body too large",
-            false,
-        );
+    let bytes = match read_bounded_body(
+        branch,
+        request.into_body(),
+        MAX_RPC_BODY,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "request body too large",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return *resp,
     };
     let Ok(req) = serde_json::from_slice::<JsonExecRequest>(&bytes) else {
         return error_response(StatusCode::BAD_REQUEST, "invalid exec JSON", false);
@@ -816,36 +1022,136 @@ async fn execute_json_start(
     run_unary_exec(branch, &start_req, explicit_user).await
 }
 
+async fn read_bounded_pipe_opt<R: AsyncReadExt + Unpin>(
+    pipe: Option<R>,
+    max_bytes: usize,
+) -> Result<Vec<u8>, ()> {
+    let Some(mut pipe) = pipe else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        match pipe.read(&mut buf).await {
+            Ok(0) | Err(_) => return Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(());
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+}
+
 async fn run_unary_exec(
     branch: &Arc<BranchHandle>,
     start_req: &StartRequest,
     explicit_user: Option<&str>,
 ) -> Response {
-    let (mut cmd, _) = match prepare_exec_command(branch, start_req, explicit_user) {
+    run_unary_exec_with_limits(
+        branch,
+        start_req,
+        explicit_user,
+        MAX_UNARY_EXEC_OUTPUT_BYTES,
+        UNARY_EXEC_TIMEOUT,
+    )
+    .await
+}
+
+#[cfg(test)]
+pub(super) async fn run_unary_exec_with_limits_for_test(
+    branch: &Arc<BranchHandle>,
+    start_req: &StartRequest,
+    explicit_user: Option<&str>,
+    max_output_bytes: usize,
+    timeout: Duration,
+) -> Response {
+    run_unary_exec_with_limits(branch, start_req, explicit_user, max_output_bytes, timeout).await
+}
+
+async fn run_unary_exec_with_limits(
+    branch: &Arc<BranchHandle>,
+    start_req: &StartRequest,
+    explicit_user: Option<&str>,
+    max_output_bytes: usize,
+    timeout: Duration,
+) -> Response {
+    let (cmd, active_meta) = match prepare_exec_command(branch, start_req, explicit_user) {
         Ok(pair) => pair,
         Err(resp) => return *resp,
     };
-    let child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("spawn failed: {err}"),
-                false,
-            );
+    let mut tracked = match spawn_tracked_command(branch, cmd, start_req.tag.clone(), active_meta) {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    let mut shutdown_rx = branch.subscribe_shutdown();
+    let cancel = Arc::clone(&tracked.cancel);
+    let stdout = tracked.child.stdout.take();
+    let stderr = tracked.child.stderr.take();
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    let (stdout_bytes, stderr_bytes) = tokio::select! {
+        biased;
+        _ = shutdown_rx.changed(), if !*shutdown_rx.borrow() => {
+            terminate_and_reap_tracked(branch, &mut tracked).await;
+            return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+        }
+        () = cancel.notified() => {
+            terminate_and_reap_tracked(branch, &mut tracked).await;
+            return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+        }
+        () = &mut deadline => {
+            terminate_and_reap_tracked(branch, &mut tracked).await;
+            return error_response(StatusCode::GATEWAY_TIMEOUT, "exec timed out", false);
+        }
+        (out_res, err_res) = async {
+            tokio::join!(
+                read_bounded_pipe_opt(stdout, max_output_bytes),
+                read_bounded_pipe_opt(stderr, max_output_bytes),
+            )
+        } => {
+            let (Ok(out), Ok(err)) = (out_res, err_res) else {
+                terminate_and_reap_tracked(branch, &mut tracked).await;
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "exec output limit exceeded", false);
+            };
+            if out.len().saturating_add(err.len()) > max_output_bytes {
+                terminate_and_reap_tracked(branch, &mut tracked).await;
+                return error_response(StatusCode::PAYLOAD_TOO_LARGE, "exec output limit exceeded", false);
+            }
+            (out, err)
         }
     };
-    let pid = child.id().unwrap_or(0);
-    match child.wait_with_output().await {
-        Ok(output) => {
-            let code = output.status.code().unwrap_or(-1);
+
+    let status = tokio::select! {
+        biased;
+        _ = shutdown_rx.changed(), if !*shutdown_rx.borrow() => {
+            terminate_and_reap_tracked(branch, &mut tracked).await;
+            return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+        }
+        () = cancel.notified() => {
+            terminate_and_reap_tracked(branch, &mut tracked).await;
+            return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+        }
+        () = &mut deadline => {
+            terminate_and_reap_tracked(branch, &mut tracked).await;
+            return error_response(StatusCode::GATEWAY_TIMEOUT, "exec timed out", false);
+        }
+        res = tracked.child.wait() => res,
+    };
+    untrack_pid(branch, tracked.pid);
+
+    match status {
+        Ok(status) => {
+            let code = status.code().unwrap_or(-1);
             json_response(
                 StatusCode::OK,
                 &JsonExecResponse {
-                    pid,
+                    pid: tracked.pid,
                     exit_code: code,
-                    stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                    stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+                    stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+                    stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
                 },
             )
         }
@@ -869,15 +1175,17 @@ const DEFAULT_GUEST_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/
 fn resolve_passwd_user(
     root: &ContainedRoot,
     username: &str,
-) -> Result<Option<(u32, u32, String)>, BranchPathError> {
-    let mut file = match root.open_file_read("/etc/passwd", None) {
-        Ok((f, _)) => f,
-        Err(BranchPathError::NotFound) => return Ok(None),
-        Err(err) => return Err(err),
-    };
-    let mut raw = String::new();
-    file.read_to_string(&mut raw)
+) -> Result<(u32, u32, String), BranchPathError> {
+    let (file, _) = root.open_file_read("/etc/passwd", None)?;
+    let mut buf = Vec::new();
+    let mut limited = file.take((MAX_PASSWD_BYTES as u64) + 1);
+    limited
+        .read_to_end(&mut buf)
         .map_err(|e| BranchPathError::Io(e.kind()))?;
+    if buf.len() > MAX_PASSWD_BYTES {
+        return Err(BranchPathError::ResourceExhausted);
+    }
+    let raw = String::from_utf8(buf).map_err(|_| BranchPathError::InvalidPath)?;
     for line in raw.lines() {
         let mut fields = line.split(':');
         let Some(name) = fields.next() else { continue };
@@ -894,7 +1202,7 @@ fn resolve_passwd_user(
         let _gecos = fields.next();
         let home = fields.next().unwrap_or("/").to_owned();
         if let (Ok(uid), Ok(gid)) = (uid_str.parse::<u32>(), gid_str.parse::<u32>()) {
-            return Ok(Some((uid, gid, home)));
+            return Ok((uid, gid, home));
         }
     }
     Err(BranchPathError::InvalidPath)
@@ -920,16 +1228,23 @@ fn prepare_exec_command(
         )));
     }
 
-    let (default_user, default_workdir, mut envs) = branch.runtime.read().map_or_else(
-        |_| ("root".to_owned(), None, BTreeMap::new()),
-        |rt| {
+    let (default_user, default_workdir, mut envs) = branch
+        .runtime
+        .read()
+        .map_err(|_| {
+            Box::new(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "runtime lock poisoned",
+                false,
+            ))
+        })
+        .map(|rt| {
             (
                 rt.default_user.clone(),
                 rt.default_workdir.clone(),
                 rt.env_vars.clone(),
             )
-        },
-    );
+        })?;
     let effective_user = explicit_user
         .filter(|u| !u.is_empty())
         .unwrap_or(default_user.as_str())
@@ -939,26 +1254,27 @@ fn prepare_exec_command(
         envs.entry("HOME".into()).or_insert_with(|| "/root".into());
         envs.entry("USER".into()).or_insert_with(|| "root".into());
         None
-    } else if branch.keeper_pid.is_some() {
-        match resolve_passwd_user(&branch.root, &effective_user) {
-            Ok(Some((uid, gid, home))) => {
-                envs.entry("HOME".into()).or_insert(home);
-                envs.entry("USER".into())
-                    .or_insert_with(|| effective_user.clone());
-                envs.entry("LOGNAME".into()).or_insert(effective_user);
-                (uid != 0 || gid != 0).then_some((uid, gid))
-            }
-            Ok(None) => None,
-            Err(_) => {
-                return Err(Box::new(error_response(
+    } else {
+        if branch.keeper_pid.is_none() || branch.keeper.is_none() {
+            return Err(Box::new(error_response(
+                StatusCode::FORBIDDEN,
+                "non-root branch user requires namespace keeper",
+                false,
+            )));
+        }
+        let (uid, gid, home) =
+            resolve_passwd_user(&branch.root, &effective_user).map_err(|_| {
+                Box::new(error_response(
                     StatusCode::BAD_REQUEST,
                     "unknown branch user",
                     false,
-                )));
-            }
-        }
-    } else {
-        None
+                ))
+            })?;
+        envs.entry("HOME".into()).or_insert(home);
+        envs.entry("USER".into())
+            .or_insert_with(|| effective_user.clone());
+        envs.entry("LOGNAME".into()).or_insert(effective_user);
+        Some((uid, gid))
     };
 
     envs.entry("PATH".into())
@@ -975,6 +1291,7 @@ fn prepare_exec_command(
         default_workdir,
         root_path: branch.root.path().to_path_buf(),
         keeper_pid: branch.keeper_pid,
+        keeper: branch.keeper.clone(),
         cgroup_path: branch.cgroup_path.clone(),
     };
     let command = build_branch_command_with_user(&spec, uid_gid)
@@ -991,12 +1308,17 @@ fn prepare_exec_command(
 }
 
 async fn handle_process_list(branch: &BranchHandle, request: Request<Body>) -> Response {
-    let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
-        return error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body too large",
-            false,
-        );
+    let bytes = match read_bounded_body(
+        branch,
+        request.into_body(),
+        MAX_RPC_BODY,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "request body too large",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return *resp,
     };
     if let Err(err) = decode_process_request("List", &bytes, MAX_RPC_BODY) {
         return error_response(StatusCode::BAD_REQUEST, err.code(), false);
@@ -1036,13 +1358,26 @@ async fn handle_process_list(branch: &BranchHandle, request: Request<Body>) -> R
     }
 }
 
+#[cfg(test)]
+pub(super) async fn handle_process_signal_for_test(
+    branch: &BranchHandle,
+    request: Request<Body>,
+) -> Response {
+    handle_process_signal(branch, request).await
+}
+
 async fn handle_process_signal(branch: &BranchHandle, request: Request<Body>) -> Response {
-    let Ok(bytes) = to_bytes(request.into_body(), MAX_RPC_BODY).await else {
-        return error_response(
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "request body too large",
-            false,
-        );
+    let bytes = match read_bounded_body(
+        branch,
+        request.into_body(),
+        MAX_RPC_BODY,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "request body too large",
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(resp) => return *resp,
     };
     let (selector, signal) = match decode_process_request("SendSignal", &bytes, MAX_RPC_BODY) {
         Ok(ProcessRequest::SendSignal { process, signal }) => (process, signal),
@@ -1050,29 +1385,32 @@ async fn handle_process_signal(branch: &BranchHandle, request: Request<Body>) ->
         Err(err) => return error_response(StatusCode::BAD_REQUEST, err.code(), false),
     };
 
-    let target_pid = {
+    let target = {
         let Ok(map) = branch.commands.lock() else {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned", false);
         };
         match selector {
-            Some(sandproof_guest_runtime::protocol::Selector::Pid(pid)) => {
-                map.contains_key(&pid).then_some(pid)
-            }
+            Some(sandproof_guest_runtime::protocol::Selector::Pid(pid)) => map
+                .get(&pid)
+                .map(|e| (e.pid, Arc::clone(&e.pidfd), e.start_time_ticks)),
             Some(sandproof_guest_runtime::protocol::Selector::Tag(tag)) => map
                 .values()
                 .find(|entry| entry.tag.as_deref() == Some(tag.as_str()))
-                .map(|entry| entry.pid),
+                .map(|e| (e.pid, Arc::clone(&e.pidfd), e.start_time_ticks)),
             _ => None,
         }
     };
-    let Some(pid) = target_pid else {
-        let _ = permits_branch_signal(branch.is_active(), false);
+    let active = branch.is_active();
+    if !permits_branch_signal(active, target.is_some()) {
+        if !active {
+            return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+        }
+        return error_response(StatusCode::NOT_FOUND, "process not found in branch", false);
+    }
+    let Some((pid, pidfd, start_time_ticks)) = target else {
         return error_response(StatusCode::NOT_FOUND, "process not found in branch", false);
     };
-    if !permits_branch_signal(branch.is_active(), true) {
-        return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
-    }
-    if let Err(err) = signal_branch_process(pid, signal) {
+    if let Err(err) = signal_verified_process_group(pid, &pidfd, start_time_ticks, signal) {
         return map_branch_path_error(err);
     }
     match encode_process_response(ProcessResponse::Empty, MAX_RPC_BODY) {
