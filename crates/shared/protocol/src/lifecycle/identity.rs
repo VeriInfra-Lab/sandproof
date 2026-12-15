@@ -27,6 +27,15 @@ impl TryFrom<&str> for SessionId {
     }
 }
 
+pub(crate) fn checked_next_counter(
+    current: PositiveCounter,
+) -> Result<PositiveCounter, InternalError> {
+    match current.get().checked_add(1) {
+        Some(value) => PositiveCounter::try_from(value),
+        None => Err(InternalError::InvalidCounter),
+    }
+}
+
 macro_rules! counter_role {
     ($name:ident) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,7 +51,7 @@ macro_rules! counter_role {
             /// # Errors
             /// Exhaustion is refused; a role is never wrapped back to zero.
             pub fn checked_next(self) -> Result<Self, InternalError> {
-                match self.0.checked_next() {
+                match checked_next_counter(self.0) {
                     Ok(value) => Ok(Self(value)),
                     Err(error) => Err(error),
                 }
@@ -69,6 +78,17 @@ counter_role!(RequestWindowId);
 counter_role!(RequestSequence);
 counter_role!(RetentionWindowId);
 
+#[allow(dead_code)]
+pub(crate) fn checked_next_incarnation(
+    current: IncarnationId,
+) -> Result<IncarnationId, InternalError> {
+    current.checked_next()
+}
+
+pub(crate) const fn retention_binding_valid_for(binding: RetentionBinding, max_slots: u16) -> bool {
+    binding.slot > 0 && binding.slot <= max_slots
+}
+
 /// Center-selected finite history position and its non-reused use generation.
 /// This is neither a client's request window nor a native execution `HostSlot`.
 /// It is fixed for every intent/result of one session by the original allocator.
@@ -83,7 +103,7 @@ impl RetentionBinding {
     /// the persisted retired-through frontier remain real journal obligations.
     #[must_use]
     pub const fn valid_for(self, max_slots: u16) -> bool {
-        self.slot > 0 && self.slot <= max_slots
+        retention_binding_valid_for(self, max_slots)
     }
 }
 

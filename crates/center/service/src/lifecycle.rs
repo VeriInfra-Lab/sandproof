@@ -4,7 +4,12 @@ use crate::application::diagnostics::{
     self, Failure as DiagnosticFailure, Stage as DiagnosticStage,
 };
 use crate::application::tenant_id;
-use crate::lifecycle_dispatch::CurrentObservationError;
+use crate::lifecycle_dispatch::{CurrentObservationError, lifecycle_phase_kind};
+use crate::lifecycle_policy::{
+    QueryProjectionDecision, UnloadAdmissionDecision, UnloadRetryDecision,
+    decide_lifecycle_background_pending, decide_query_projection_running, decide_unload_admission,
+    decide_unload_retry,
+};
 use crate::{
     CenterApplication, CenterPort, HostPort, TemplateProvider,
     business::{LifecycleQuery, SharedBusinessAuthority},
@@ -32,11 +37,14 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         refresh: impl FnOnce() -> Result<(), PortError>,
     ) -> bool {
         self.lifecycle_background_round(refresh);
-        self.authority
-            .lock()
-            .ok()
-            .and_then(|mut auth| crate::AuthorityPort::lifecycle_dispatch_batch(&mut *auth).ok())
-            .is_some_and(|pending| !pending.is_empty())
+        let (lock_ok, batch_ok, pending_count) = match self.authority.lock() {
+            Ok(mut auth) => match crate::AuthorityPort::lifecycle_dispatch_batch(&mut *auth) {
+                Ok(pending) => (true, true, pending.len()),
+                Err(_) => (true, false, 0),
+            },
+            Err(_) => (false, false, 0),
+        };
+        decide_lifecycle_background_pending(lock_ok, batch_ok, pending_count)
     }
 
     /// # Errors
@@ -132,30 +140,48 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                             request,
                             &self.whole_machine_branch_lifecycle,
                         )?;
-                    if let Some(intent) = replay {
-                        return Ok(acceptance(intent));
-                    }
-                    // No acceptance was attempted by this readonly observation.
-                    // Only the successful exact replay above establishes absence;
-                    // unknown shared storage or host results remain unchanged.
-                    let error = if observation_expired {
-                        PortError::Busy
+                    let left = if replay.is_some() {
+                        std::time::Duration::ZERO
                     } else {
-                        error
+                        deadline.saturating_duration_since(Instant::now())
                     };
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    if !pending || left.is_zero() {
-                        diagnostics::emit(
-                            DiagnosticStage::LifecycleUnloadReplayAbsent,
-                            DiagnosticFailure::Port(error),
-                        );
-                        return Err(error);
-                    }
-                    // Wake reconciliation immediately and wait boundedly for state progress.
-                    self.wake_lifecycle();
-                    std::thread::sleep(self.config.poll_interval.min(left));
-                    if Instant::now() >= deadline {
-                        return Err(error);
+                    match decide_unload_retry(
+                        replay.is_some(),
+                        pending,
+                        !left.is_zero(),
+                        observation_expired,
+                    ) {
+                        UnloadRetryDecision::ReturnReplay => {
+                            if let Some(intent) = replay {
+                                return Ok(acceptance(intent));
+                            }
+                            return Err(PortError::OutcomeUnknown);
+                        }
+                        UnloadRetryDecision::FailEmitDiagnostic {
+                            map_deadline_to_busy,
+                        } => {
+                            // No acceptance was attempted by this readonly observation.
+                            // Only the successful exact replay above establishes absence;
+                            // unknown shared storage or host results remain unchanged.
+                            let error = if map_deadline_to_busy {
+                                PortError::Busy
+                            } else {
+                                error
+                            };
+                            diagnostics::emit(
+                                DiagnosticStage::LifecycleUnloadReplayAbsent,
+                                DiagnosticFailure::Port(error),
+                            );
+                            return Err(error);
+                        }
+                        UnloadRetryDecision::SleepAndRetry => {
+                            // Wake reconciliation immediately and wait boundedly for state progress.
+                            self.wake_lifecycle();
+                            std::thread::sleep(self.config.poll_interval.min(left));
+                            if Instant::now() >= deadline {
+                                return Err(error);
+                            }
+                        }
                     }
                 }
             }
@@ -170,46 +196,72 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         deadline: Instant,
     ) -> Result<AcceptedLifecycleIntent, CurrentObservationError> {
         let (current, phase) = self.current_lifecycle_intent(owner, session)?;
-        if !matches!(phase, SessionPhase::Creating | SessionPhase::Running) {
+        let phase_kind = lifecycle_phase_kind(phase);
+        if matches!(
+            decide_unload_admission(phase_kind, false, false),
+            UnloadAdmissionDecision::RejectConflict
+        ) {
             return Err(PortError::Conflict.into());
         }
         let freeze_branches = self.uses_frozen_branch_lifecycle(owner, session)?;
-        if self.is_resumed_execution(&current)? {
-            let observation = self.current_resume_observation_before(&current, deadline)?;
-            let authority = self
-                .authority
-                .lock()
-                .map_err(|_| PortError::OutcomeUnknown)?;
-            let now = self.now()?;
-            return Ok(if freeze_branches {
-                authority.accept_frozen_branch_resumed_unload(
+        let is_resumed = self.is_resumed_execution(&current)?;
+        match decide_unload_admission(phase_kind, is_resumed, freeze_branches) {
+            UnloadAdmissionDecision::RejectConflict => Err(PortError::Conflict.into()),
+            UnloadAdmissionDecision::AcceptFrozenResumed => {
+                let observation = self.current_resume_observation_before(&current, deadline)?;
+                let authority = self
+                    .authority
+                    .lock()
+                    .map_err(|_| PortError::OutcomeUnknown)?;
+                let now = self.now()?;
+                Ok(authority.accept_frozen_branch_resumed_unload(
                     owner,
                     session,
                     request,
                     &observation,
                     now,
-                )?
-            } else {
-                authority.accept_public_resumed_unload(
+                )?)
+            }
+            UnloadAdmissionDecision::AcceptPublicResumed => {
+                let observation = self.current_resume_observation_before(&current, deadline)?;
+                let authority = self
+                    .authority
+                    .lock()
+                    .map_err(|_| PortError::OutcomeUnknown)?;
+                let now = self.now()?;
+                Ok(authority.accept_public_resumed_unload(
                     owner,
                     session,
                     request,
                     &observation,
                     now,
-                )?
-            });
+                )?)
+            }
+            UnloadAdmissionDecision::AcceptFrozenCreate => {
+                let observation = self.current_create_observation_before(&current, deadline)?;
+                let now = self.now()?;
+                let authority = self
+                    .authority
+                    .lock()
+                    .map_err(|_| PortError::OutcomeUnknown)?;
+                Ok(authority.accept_frozen_branch_unload(
+                    owner,
+                    session,
+                    request,
+                    &observation,
+                    now,
+                )?)
+            }
+            UnloadAdmissionDecision::AcceptPublicCreate => {
+                let observation = self.current_create_observation_before(&current, deadline)?;
+                let now = self.now()?;
+                let authority = self
+                    .authority
+                    .lock()
+                    .map_err(|_| PortError::OutcomeUnknown)?;
+                Ok(authority.accept_public_unload(owner, session, request, &observation, now)?)
+            }
         }
-        let observation = self.current_create_observation_before(&current, deadline)?;
-        let now = self.now()?;
-        let authority = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?;
-        Ok(if freeze_branches {
-            authority.accept_frozen_branch_unload(owner, session, request, &observation, now)?
-        } else {
-            authority.accept_public_unload(owner, session, request, &observation, now)?
-        })
     }
 
     /// # Errors
@@ -328,64 +380,9 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         ) && matches!(
             intent.request.operation,
             LifecycleOperation::Create { .. } | LifecycleOperation::Renew { .. }
-        ) {
-            // A local Running can already be committed while the center still
-            // retains pending Create. Observe that same operation; never issue
-            // another create or infer current readiness from saved history.
-            if let Some(observation) = self.create_projection_observation(intent)? {
-                if matches!(
-                    observation.readiness,
-                    CurrentCreateReadiness::Refused { .. }
-                ) {
-                    let mut authority = self
-                        .authority
-                        .lock()
-                        .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?;
-                    crate::AuthorityPort::accept_lifecycle_create_refusal(
-                        &mut *authority,
-                        &observation,
-                    )
-                    .map_err(crate::application::authority_error)?;
-                    return authority
-                        .query_public_lifecycle(owner, session)
-                        .inspect_err(|error| {
-                            diagnostics::emit(
-                                DiagnosticStage::LifecycleQueryResult,
-                                DiagnosticFailure::Port(*error),
-                            );
-                        });
-                }
-                let CurrentCreateReadiness::Observed { facts } = &observation.readiness else {
-                    return Err(PortError::Busy);
-                };
-                let mut authority = self
-                    .authority
-                    .lock()
-                    .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?;
-                crate::AuthorityPort::accept_lifecycle_create_observation(
-                    &mut *authority,
-                    &observation,
-                )
-                .map_err(crate::application::authority_error)?;
-                // Commit/reaffirm first, then inspect a fresh authority under
-                // the same short lock. A newer unload/termination cannot be
-                // overwritten by the result of the detached observation.
-                let (current, phase) = authority.public_lifecycle_intent(owner, session)?;
-                if current != *intent
-                    || phase != SessionPhase::Running
-                    || self.now()? >= facts.end_at_ms
-                {
-                    return Err(PortError::Busy);
-                }
-                return Ok(PublicSessionView {
-                    session: session.clone(),
-                    operation: current.request.binding.key.clone(),
-                    current_version: current.accepted_version,
-                    phase: PublicSessionPhase::Running,
-                    unload_outcome: None,
-                    create_refusal: None,
-                });
-            }
+        ) && let Some(view) = self.query_create_projection(owner, session, intent)?
+        {
+            return Ok(view);
         }
         // Creating is a logical acceptance; Unloading/Terminating report only
         // the current intent. The authority refuses historical-only Running.
@@ -399,6 +396,78 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                     DiagnosticFailure::Port(*error),
                 );
             })
+    }
+
+    fn query_create_projection(
+        &self,
+        owner: &sandproof_protocol::TenantId,
+        session: &SessionId,
+        intent: &AcceptedLifecycleIntent,
+    ) -> Result<Option<PublicSessionView>, PortError> {
+        // A local Running can already be committed while the center still
+        // retains pending Create. Observe that same operation; never issue
+        // another create or infer current readiness from saved history.
+        let Some(observation) = self.create_projection_observation(intent)? else {
+            return Ok(None);
+        };
+        if matches!(
+            observation.readiness,
+            CurrentCreateReadiness::Refused { .. }
+        ) {
+            let mut authority = self
+                .authority
+                .lock()
+                .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?;
+            crate::AuthorityPort::accept_lifecycle_create_refusal(&mut *authority, &observation)
+                .map_err(crate::application::authority_error)?;
+            return authority
+                .query_public_lifecycle(owner, session)
+                .inspect_err(|error| {
+                    diagnostics::emit(
+                        DiagnosticStage::LifecycleQueryResult,
+                        DiagnosticFailure::Port(*error),
+                    );
+                })
+                .map(Some);
+        }
+        let CurrentCreateReadiness::Observed { facts } = &observation.readiness else {
+            return Err(PortError::Busy);
+        };
+        let mut authority = self
+            .authority
+            .lock()
+            .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?;
+        crate::AuthorityPort::accept_lifecycle_create_observation(&mut *authority, &observation)
+            .map_err(crate::application::authority_error)?;
+        // Commit/reaffirm first, then inspect a fresh authority under
+        // the same short lock. A newer unload/termination cannot be
+        // overwritten by the result of the detached observation.
+        let (current, phase) = authority.public_lifecycle_intent(owner, session)?;
+        let intent_matches = current == *intent;
+        let now_ms = if intent_matches && phase == SessionPhase::Running {
+            self.now()?
+        } else {
+            0
+        };
+        if matches!(
+            decide_query_projection_running(
+                intent_matches,
+                lifecycle_phase_kind(phase),
+                now_ms,
+                facts.end_at_ms,
+            ),
+            QueryProjectionDecision::ReturnBusy
+        ) {
+            return Err(PortError::Busy);
+        }
+        Ok(Some(PublicSessionView {
+            session: session.clone(),
+            operation: current.request.binding.key.clone(),
+            current_version: current.accepted_version,
+            phase: PublicSessionPhase::Running,
+            unload_outcome: None,
+            create_refusal: None,
+        }))
     }
 }
 

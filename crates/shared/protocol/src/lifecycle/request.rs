@@ -51,12 +51,109 @@ pub struct LifecycleRequest {
     pub operation: LifecycleOperation,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecycleOperationKind {
+    Create,
+    Unload,
+    Resume,
+    Renew,
+    Destroy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RequestValidationFields {
+    pub protocol_version: u16,
+    pub node_matches: bool,
+    pub key_deployment_matches_node: bool,
+    pub op_kind: LifecycleOperationKind,
+    pub expected: ExpectedSession,
+    pub create_valid: bool,
+    pub source_incarnation: u64,
+    pub target_incarnation: u64,
+}
+
+pub(crate) fn validate_lifecycle_request_fields(
+    fields: RequestValidationFields,
+) -> Result<(), ValidationError> {
+    if fields.protocol_version != super::PROTOCOL_VERSION {
+        return Err(ValidationError::UnsupportedVersion);
+    }
+    if !fields.node_matches {
+        return Err(ValidationError::ForeignNode);
+    }
+    if !fields.key_deployment_matches_node {
+        return Err(ValidationError::ForeignDeployment);
+    }
+    match (fields.op_kind, fields.expected) {
+        (LifecycleOperationKind::Create, ExpectedSession::Absent)
+        | (
+            LifecycleOperationKind::Unload
+            | LifecycleOperationKind::Resume
+            | LifecycleOperationKind::Renew
+            | LifecycleOperationKind::Destroy,
+            ExpectedSession::Version(_),
+        ) => {}
+        _ => return Err(ValidationError::InvalidExpectation),
+    }
+    match fields.op_kind {
+        LifecycleOperationKind::Create if !fields.create_valid => {
+            Err(ValidationError::InvalidCreate)
+        }
+        LifecycleOperationKind::Resume
+            if fields.target_incarnation <= fields.source_incarnation =>
+        {
+            Err(ValidationError::InvalidIncarnation)
+        }
+        _ => Ok(()),
+    }
+}
+
 impl LifecycleRequest {
     /// Full normalized-input comparison after lookup of an authenticated key.
     /// Equal digests, operation kinds or session IDs alone cannot satisfy it.
     #[must_use]
     pub fn replay_matches(&self, original: &Self) -> bool {
         self == original
+    }
+
+    pub(crate) fn validation_inputs(&self) -> (LifecycleOperationKind, bool, u64, u64) {
+        match &self.operation {
+            LifecycleOperation::Create { create, .. } => {
+                (LifecycleOperationKind::Create, create.is_valid(), 0, 0)
+            }
+            LifecycleOperation::Unload { .. } => (LifecycleOperationKind::Unload, false, 0, 0),
+            LifecycleOperation::Resume {
+                source_incarnation,
+                target_incarnation,
+                ..
+            } => (
+                LifecycleOperationKind::Resume,
+                false,
+                source_incarnation.get(),
+                target_incarnation.get(),
+            ),
+            LifecycleOperation::Renew { .. } => (LifecycleOperationKind::Renew, false, 0, 0),
+            LifecycleOperation::Destroy {} => (LifecycleOperationKind::Destroy, false, 0, 0),
+        }
+    }
+
+    pub(crate) fn validation_fields(
+        &self,
+        expected_node: &NodeIdentity,
+    ) -> RequestValidationFields {
+        let (op_kind, create_valid, source_incarnation, target_incarnation) =
+            self.validation_inputs();
+        RequestValidationFields {
+            protocol_version: self.binding.protocol_version,
+            node_matches: self.binding.node == *expected_node,
+            key_deployment_matches_node: self.binding.key.deployment
+                == self.binding.node.deployment_id,
+            op_kind,
+            expected: self.binding.expected,
+            create_valid,
+            source_incarnation,
+            target_incarnation,
+        }
     }
 
     /// Validate representation and complete registered node binding only.
@@ -66,38 +163,6 @@ impl LifecycleRequest {
     /// # Errors
     /// Refuses the first version, node, deployment, expectation or shape error.
     pub fn validate(&self, expected_node: &NodeIdentity) -> Result<(), ValidationError> {
-        if self.binding.protocol_version != super::PROTOCOL_VERSION {
-            return Err(ValidationError::UnsupportedVersion);
-        }
-        if self.binding.node != *expected_node {
-            return Err(ValidationError::ForeignNode);
-        }
-        if self.binding.key.deployment != self.binding.node.deployment_id {
-            return Err(ValidationError::ForeignDeployment);
-        }
-        match (&self.operation, self.binding.expected) {
-            (LifecycleOperation::Create { .. }, ExpectedSession::Absent)
-            | (
-                LifecycleOperation::Unload { .. }
-                | LifecycleOperation::Resume { .. }
-                | LifecycleOperation::Renew { .. }
-                | LifecycleOperation::Destroy {},
-                ExpectedSession::Version(_),
-            ) => {}
-            _ => return Err(ValidationError::InvalidExpectation),
-        }
-        match &self.operation {
-            LifecycleOperation::Create { create, .. } if !create.is_valid() => {
-                Err(ValidationError::InvalidCreate)
-            }
-            LifecycleOperation::Resume {
-                source_incarnation,
-                target_incarnation,
-                ..
-            } if target_incarnation.get() <= source_incarnation.get() => {
-                Err(ValidationError::InvalidIncarnation)
-            }
-            _ => Ok(()),
-        }
+        validate_lifecycle_request_fields(self.validation_fields(expected_node))
     }
 }

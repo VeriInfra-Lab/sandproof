@@ -222,8 +222,23 @@ fn terminal_restore_prepare_fence_allowed(world: &World, command: &Command) -> b
     original_prepare
 }
 
+/// Pure command-kind gate for abort dispatch: only terminal fences, VM stops,
+/// and startup-prepare aborts may ever be dispatched while an abort is active.
+#[must_use]
+pub(crate) fn abort_dispatch_command_allowed(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::InstallFence { terminal: true, .. }
+            | Command::StopVm { .. }
+            | Command::AbortPrepare { .. }
+    )
+}
+
 #[must_use]
 pub fn dispatch_allowed_during_abort(world: &World, command: &Command) -> bool {
+    if !abort_dispatch_command_allowed(command) {
+        return false;
+    }
     let sandbox = command.sandbox();
     if crate::capture::drain::terminal_capture_drain_allowed(world, command) {
         return true;
@@ -908,7 +923,7 @@ pub fn handle_schedule_abort_prepare(
     })
 }
 
-fn not_current_vm_check(world: &World, sandbox: SandboxId, vm: VmId) -> bool {
+pub(crate) fn not_current_vm_check(world: &World, sandbox: SandboxId, vm: VmId) -> bool {
     match world.sandboxes.get(&sandbox) {
         Some(record) => record.current_vm != Some(vm),
         None => true,
@@ -976,7 +991,7 @@ pub fn handle_schedule_cleanup_vm(
     })
 }
 
-fn not_current_slot_check(world: &World, sandbox: SandboxId, slot: NetSlotId) -> bool {
+pub(crate) fn not_current_slot_check(world: &World, sandbox: SandboxId, slot: NetSlotId) -> bool {
     match world.sandboxes.get(&sandbox) {
         Some(record) => record.net_slot != Some(slot),
         None => true,
