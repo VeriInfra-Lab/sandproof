@@ -58,6 +58,9 @@ pub type SourceProbe = Box<
         > + Send,
 >;
 
+pub type DataGateDrainedHook =
+    Box<dyn FnMut(&HostSlotContext) -> Result<bool, ApplicationError> + Send>;
+
 #[derive(Default)]
 pub struct State {
     pub live_branch_relay: Option<u16>,
@@ -118,8 +121,7 @@ pub struct State {
     pub continued_exit_hook: Option<Box<dyn FnOnce() + Send>>,
     pub data_gate_drained_result: Option<bool>,
     pub data_gate_drained_checks: usize,
-    pub data_gate_drained_hook:
-        Option<Box<dyn FnMut(&HostSlotContext) -> Result<bool, ApplicationError> + Send>>,
+    pub data_gate_drained_hook: Option<DataGateDrainedHook>,
     pub save_backing_on_release: Option<sandproof_controller_service::HostSaveBacking>,
 }
 pub struct TestHost(pub Arc<Mutex<State>>);
