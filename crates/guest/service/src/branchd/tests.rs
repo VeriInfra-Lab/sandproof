@@ -611,7 +611,7 @@ async fn branchd_sdk_251_connect_json_exec_and_proto_rejection() {
 fn prod_register_request(
     branch_id: &str,
     bind_host: Option<std::net::IpAddr>,
-    root_path: PathBuf,
+    root_path: std::path::PathBuf,
     keeper_pid: Option<u32>,
 ) -> RegisterBranchRequest {
     RegisterBranchRequest {
