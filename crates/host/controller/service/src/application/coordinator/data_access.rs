@@ -215,11 +215,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
             return Err(ApplicationError::NotFound);
         }
         #[cfg(unix)]
-        if inner
+        let ingress_closed = inner
             .journal
             .checkpoint_restore_ingress_closed(permit.sandbox, permit.target.generation)
-            .map_err(map_journal)?
-        {
+            .map_err(map_journal)?;
+        #[cfg(not(unix))]
+        let ingress_closed = false;
+        if ingress_closed {
             return Err(ApplicationError::NotFound);
         }
         if let Some((identity, context)) = &permit.lifecycle {
@@ -248,8 +250,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .ok_or(ApplicationError::NotFound)?;
         if !permits_relay_spawn(
             revoked,
-            false,
-            core::Phase::Running,
+            ingress_closed,
+            record.phase,
             record.current_vm,
             permit.target.vm,
             record.generation,
@@ -306,6 +308,13 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .sandbox_record(sandbox)
             .ok_or(ApplicationError::Busy)?;
         if record.phase != core::Phase::Running || record.generation != generation {
+            return Err(ApplicationError::NotFound);
+        }
+        if inner
+            .journal
+            .lifecycle_blocks_data_access(sandbox)
+            .map_err(map_journal)?
+        {
             return Err(ApplicationError::NotFound);
         }
         #[cfg(unix)]

@@ -40,6 +40,7 @@ impl Release {
     fn check(&self, f: impl FnOnce(&NodeRetirement) -> NodeResult<()>) -> NodeResult<()> {
         self.worker
             .finish_fresh_unload(&self.occupied, &self.releasing, f)
+            .map(|_| ())
     }
 
     fn assert_releasing(&self) {

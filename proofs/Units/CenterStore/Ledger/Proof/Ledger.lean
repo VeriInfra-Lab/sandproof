@@ -64,15 +64,30 @@ theorem permits_commit_start_blocks_fenced_ok :
 
 @[qedup.proof of := ClassifyCasResponseSafety]
 theorem classify_cas_response_safety_ok : ClassifyCasResponseSafety := by
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro post_health
-    simp [classify_cas_response]
+    rfl
   · rfl
   · rfl
-  · rfl
+  · intro post_health; rfl
+  · intro post_health; rfl
+  · intro post_health; rfl
+  · intro post_health; rfl
+  · intro code post_health h0 h1 h2 h3 h4
+    dsimp [classify_cas_response]
+    split
+    · exact absurd rfl h0
+    · exact absurd rfl h1
+    · exact absurd rfl h2
+    · exact absurd rfl h3
+    · exact absurd rfl h4
+    · rfl
 
 @[qedup.proof of := NextWriteFenceSafety]
 theorem next_write_fence_safety_ok : NextWriteFenceSafety := by
-  simp [NextWriteFenceSafety, next_write_fence]
+  refine ⟨?_, ?_, ?_⟩
+  · intro prev; cases prev <;> rfl
+  · intro prev; cases prev <;> rfl
+  · intro prev err; cases prev <;> rfl
 
 end Proofs.Units.CenterStore.Ledger

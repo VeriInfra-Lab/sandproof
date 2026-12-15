@@ -64,6 +64,20 @@ fn insert_unique<T: Clone + PartialEq>(values: &mut Vec<T>, value: T) {
     *values = next;
 }
 
+fn continuation_activation(world: &World, command: &Command) -> bool {
+    let Some(logical) = world.logical_effects.get(&LogicalEffectId {
+        command: command.clone(),
+    }) else {
+        return false;
+    };
+    let crate::EffectOrigin::Operation(key) = logical.origin else {
+        return false;
+    };
+    world.operation_plans.get(&key).is_some_and(|plan| {
+        crate::capture::continuation::activation_belongs_to_continuation(plan, command)
+    })
+}
+
 /// Executable counterpart of the model's command-specific success evidence.
 /// A successful receipt is accepted only after the corresponding durable
 /// resource state is already observable.
@@ -119,20 +133,30 @@ pub fn command_result_present(world: &World, command: &Command) -> bool {
             generation,
             vm,
             ..
-        } => match world.vms.get(vm) {
-            Some(record) => {
-                record.sandbox == *sandbox
-                    && record.generation == *generation
-                    && matches!(
-                        record.status,
-                        VmStatus::Executing
-                            | VmStatus::Frozen
-                            | VmStatus::Stopped
-                            | VmStatus::Reclaimed
-                    )
+        } => {
+            let continuation = continuation_activation(world, command);
+            match world.vms.get(vm) {
+                Some(record) => {
+                    record.sandbox == *sandbox
+                        && record.generation == *generation
+                        && if continuation {
+                            matches!(
+                                record.status,
+                                VmStatus::Executing | VmStatus::Stopped | VmStatus::Reclaimed
+                            )
+                        } else {
+                            matches!(
+                                record.status,
+                                VmStatus::Executing
+                                    | VmStatus::Frozen
+                                    | VmStatus::Stopped
+                                    | VmStatus::Reclaimed
+                            )
+                        }
+                }
+                None => false,
             }
-            None => false,
-        },
+        }
         Command::FreezeVm {
             sandbox,
             generation,
@@ -994,6 +1018,278 @@ mod tests {
         assert_eq!(
             handle_effect_retry(&world, logical, FailureKind::ResourceFailure),
             Err(EffectReject::CounterExhausted)
+        );
+    }
+
+    #[test]
+    fn h4_continuation_activate_vm_while_frozen_accepts_failure_and_rejects_premature_success() {
+        use super::{EffectInput, command_result_present};
+        use crate::capture::{
+            CaptureInput, CaptureWorkEnd, CaptureWorkEndReceipt, OriginalContinueIdentity,
+        };
+        use crate::request::{CompensationRequest, PauseRequest};
+        use crate::{ControllerInput, Request, SchedulerInput, VmStatus, handle_controller};
+
+        let (world, _, _) = created_fence();
+        // Drive Create -> Running -> Pause -> FreezeVm (Frozen) -> Compensate -> PrepareOriginalContinue.
+        let fence = EffectId::initial(Command::InstallFence {
+            sandbox: SID,
+            epoch: 1,
+            terminal: false,
+        });
+        let world = handle_controller(
+            &world,
+            ControllerInput::Effect(EffectInput::Dispatch(fence.clone())),
+        )
+        .unwrap()
+        .next;
+        let world = handle_controller(&world, ControllerInput::Worker(fence.clone()))
+            .unwrap()
+            .next;
+        let world = handle_controller(
+            &world,
+            ControllerInput::Effect(EffectInput::Receipt(
+                fence,
+                EffectOutcome::Succeeded(ResultDigest(1)),
+            )),
+        )
+        .unwrap()
+        .next;
+        let key = crate::transition::operation_key(SID, OperationId(19));
+        let world = handle_controller(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::ReserveStartup(key)),
+        )
+        .unwrap()
+        .next;
+        let plan = world.operation_plan(key).unwrap();
+        let vm = plan.vm.unwrap();
+        let slot = plan.slot.unwrap();
+        let mut world = handle_controller(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::DispatchPrepare(SID, vm, slot)),
+        )
+        .unwrap()
+        .next;
+        for pred in [
+            Command::PrepareVm {
+                sandbox: SID,
+                epoch: 1,
+                generation: 1,
+                vm,
+                slot,
+                source: None,
+            },
+            Command::ConfigureNetwork {
+                sandbox: SID,
+                epoch: 1,
+                generation: 1,
+                vm,
+                slot,
+                policy: NetworkPolicy::DenyAll,
+            },
+            Command::ApplyFilePolicy {
+                sandbox: SID,
+                epoch: 1,
+                generation: 1,
+                workspace: FsId(13),
+                policy: FilePolicyRef {
+                    digest: PolicyDigest(17),
+                },
+            },
+            Command::ActivateVm {
+                sandbox: SID,
+                epoch: 1,
+                generation: 1,
+                vm,
+            },
+        ] {
+            let eff = EffectId::initial(pred);
+            world = handle_controller(
+                &world,
+                ControllerInput::Effect(EffectInput::Dispatch(eff.clone())),
+            )
+            .unwrap()
+            .next;
+            world = handle_controller(&world, ControllerInput::Worker(eff.clone()))
+                .unwrap()
+                .next;
+            world = handle_controller(
+                &world,
+                ControllerInput::Effect(EffectInput::Receipt(
+                    eff,
+                    EffectOutcome::Succeeded(ResultDigest(2)),
+                )),
+            )
+            .unwrap()
+            .next;
+        }
+        let world = handle_controller(
+            &world,
+            ControllerInput::Publication(crate::PublicationInput::Running(SID)),
+        )
+        .unwrap()
+        .next;
+        let world = handle_controller(
+            &world,
+            ControllerInput::Request(Request::Pause(PauseRequest {
+                actor: Actor::Tenant(TenantId(7)),
+                sandbox: SID,
+                operation: OperationId(20),
+            })),
+        )
+        .unwrap()
+        .next;
+        let pause_fence = EffectId::initial(Command::InstallFence {
+            sandbox: SID,
+            epoch: 2,
+            terminal: false,
+        });
+        let world = handle_controller(
+            &world,
+            ControllerInput::Effect(EffectInput::Dispatch(pause_fence.clone())),
+        )
+        .unwrap()
+        .next;
+        let world = handle_controller(&world, ControllerInput::Worker(pause_fence.clone()))
+            .unwrap()
+            .next;
+        let world = handle_controller(
+            &world,
+            ControllerInput::Effect(EffectInput::Receipt(
+                pause_fence,
+                EffectOutcome::Succeeded(ResultDigest(3)),
+            )),
+        )
+        .unwrap()
+        .next;
+        let pause_key = crate::transition::operation_key(SID, OperationId(20));
+        let world = handle_controller(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::ReservePauseSnapshot(pause_key)),
+        )
+        .unwrap()
+        .next;
+        let freeze = EffectId::initial(Command::FreezeVm {
+            sandbox: SID,
+            epoch: 2,
+            generation: 1,
+            vm,
+        });
+        let world = handle_controller(
+            &world,
+            ControllerInput::Effect(EffectInput::Dispatch(freeze.clone())),
+        )
+        .unwrap()
+        .next;
+        let world = handle_controller(&world, ControllerInput::Worker(freeze.clone()))
+            .unwrap()
+            .next;
+        let world = handle_controller(
+            &world,
+            ControllerInput::Effect(EffectInput::Receipt(
+                freeze,
+                EffectOutcome::Succeeded(ResultDigest(4)),
+            )),
+        )
+        .unwrap()
+        .next;
+        assert_eq!(world.vm_record(vm).unwrap().status, VmStatus::Frozen);
+        let world = handle_controller(
+            &world,
+            ControllerInput::Request(Request::Compensate(CompensationRequest {
+                sandbox: SID,
+                failure: FailureKind::Cancelled,
+                evidence: None,
+            })),
+        )
+        .unwrap()
+        .next;
+        let cont_id = OriginalContinueIdentity {
+            key: pause_key,
+            epoch: 2,
+            generation: 1,
+            vm,
+        };
+        let end_receipt = CaptureWorkEndReceipt {
+            work_binding: [1; 32],
+            end_binding: [2; 32],
+            end: CaptureWorkEnd::NeverReleased { seal: None },
+        };
+        let world = handle_controller(
+            &world,
+            ControllerInput::Capture(CaptureInput::PrepareOriginalContinue {
+                identity: cont_id,
+                end_receipt,
+            }),
+        )
+        .unwrap()
+        .next;
+        let cont_activate = EffectId::initial(cont_id.activation_command());
+        let dispatched = handle_effect_dispatch(&world, cont_activate.clone())
+            .unwrap()
+            .next;
+
+        // While VmStatus::Frozen, premature Succeeded must be rejected and Failed must be accepted!
+        assert_eq!(
+            handle_effect_receipt(
+                &dispatched,
+                cont_activate.clone(),
+                EffectOutcome::Succeeded(ResultDigest(5)),
+            ),
+            Err(EffectReject::InvalidOutcomeEvidence)
+        );
+        assert!(
+            handle_effect_receipt(
+                &dispatched,
+                cont_activate.clone(),
+                EffectOutcome::Failed(FailureKind::ResourceFailure),
+            )
+            .is_ok()
+        );
+
+        // Also after Kill while continuation ActivateVm is OutcomeUnknown and VM is still Frozen:
+        let timed_out = handle_effect_timeout(&dispatched, cont_activate.clone())
+            .unwrap()
+            .next;
+        let killed = handle_controller(
+            &timed_out,
+            ControllerInput::Request(Request::Kill(crate::KillRequest {
+                actor: Actor::Tenant(TenantId(7)),
+                sandbox: SID,
+                operation: OperationId(21),
+            })),
+        )
+        .unwrap()
+        .next;
+        assert!(!command_result_present(&killed, cont_activate.command()));
+        assert_eq!(
+            handle_effect_receipt(
+                &killed,
+                cont_activate.clone(),
+                EffectOutcome::Succeeded(ResultDigest(5)),
+            ),
+            Err(EffectReject::InvalidOutcomeEvidence)
+        );
+        assert!(
+            handle_effect_receipt(
+                &killed,
+                cont_activate.clone(),
+                EffectOutcome::Failed(FailureKind::ResourceFailure),
+            )
+            .is_ok()
+        );
+        // Late ObservedSuccess runs Worker (Frozen -> Executing) and then Receipt(Succeeded).
+        let executed = handle_controller(&killed, ControllerInput::Worker(cont_activate.clone()))
+            .unwrap()
+            .next;
+        assert!(
+            handle_effect_receipt(
+                &executed,
+                cont_activate,
+                EffectOutcome::Succeeded(ResultDigest(5)),
+            )
+            .is_ok()
         );
     }
 }

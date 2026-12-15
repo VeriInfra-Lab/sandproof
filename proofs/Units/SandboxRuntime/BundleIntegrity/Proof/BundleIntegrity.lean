@@ -53,30 +53,47 @@ theorem accepts_sealed_file_iff_ok : AcceptsSealedFileIff := by
 @[qedup.proof of := AcceptsTrustedDirectoryGuards]
 theorem accepts_trusted_directory_guards_ok : AcceptsTrustedDirectoryGuards := by
   intro is_dir uid mode expected_owner priv
-  constructor
-  · intro h
-    unfold accepts_trusted_directory at h
-    simp only [lift, bind_tc_ok] at h
-    by_cases hdir : is_dir = true
-    · simp only [hdir, ↓reduceIte] at h
-      by_cases huid0 : uid = 0#u32
-      · exact ⟨hdir, Or.inl huid0⟩
-      · have hne0 : (uid != 0#u32) = true := by simp [huid0]
-        simp only [hne0, ↓reduceIte] at h
-        by_cases huide : uid = expected_owner
-        · exact ⟨hdir, Or.inr huide⟩
-        · have hnee : (uid != expected_owner) = true := by simp [huide]
-          simp [hnee] at h
-    · simp [hdir] at h
-  · intro hpriv h
-    subst hpriv
-    unfold accepts_trusted_directory at h
-    simp only [lift, bind_tc_ok] at h
-    cases is_dir
-    · simp at h
-    · simp only [↓reduceIte] at h
-      split_ifs at h with h1 h2 h3 h4 h5 h6 h7 h8 h9 h10 h11 h12 <;>
-        simp_all
+  unfold accepts_trusted_directory
+  simp only [lift, bind_tc_ok]
+  cases is_dir
+  · simp
+  · simp only [↓reduceIte, true_and]
+    by_cases huid0 : uid = 0#u32
+    · subst huid0
+      simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, true_or]
+      by_cases hm18 : (mode &&& 18#u32) = 0#u32
+      · simp only [hm18, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, true_or, true_and]
+        cases priv
+        · simp
+        · by_cases heq : (0#u32 : Std.U32) = expected_owner
+          · simp [← heq]
+          · simp [heq]
+      · have hb18 : ((mode &&& 18#u32) != 0#u32) = true := by simp [hm18]
+        simp only [hb18, ↓reduceIte, hm18, false_or]
+        by_cases hm512 : (mode &&& 512#u32) = 0#u32
+        · simp [hm512]
+        · have hb512 : ((mode &&& 512#u32) != 0#u32) = true := by simp [hm512]
+          simp only [hb512, ↓reduceIte, ne_eq, hm512, not_false_eq_true, and_self, true_and]
+          cases priv
+          · simp
+          · by_cases heq : (0#u32 : Std.U32) = expected_owner
+            · simp [← heq]
+            · simp [heq]
+    · have hbuid0 : (uid != 0#u32) = true := by simp [huid0]
+      simp only [hbuid0, ↓reduceIte, huid0, false_or]
+      by_cases huide : uid = expected_owner
+      · have hbe : (uid != expected_owner) = false := by simp [huide]
+        simp only [hbe, Bool.false_eq_true, ↓reduceIte, huide, true_and]
+        by_cases hm18 : (mode &&& 18#u32) = 0#u32
+        · have hb18 : ((mode &&& 18#u32) != 0#u32) = false := by simp [hm18]
+          simp only [hb18, Bool.false_eq_true, ↓reduceIte, hm18, true_or, true_and]
+          cases priv
+          · simp
+          · simp [huide]
+        · have hb18 : ((mode &&& 18#u32) != 0#u32) = true := by simp [hm18]
+          simp [hb18, hm18, huid0]
+      · have hbe : (uid != expected_owner) = true := by simp [huide]
+        simp [hbe, huide]
 
 @[qedup.proof of := AcceptsSealedBundleDirIff]
 theorem accepts_sealed_bundle_dir_iff_ok : AcceptsSealedBundleDirIff := by
@@ -119,10 +136,20 @@ theorem accepts_live_handoff_header_iff_ok : AcceptsLiveHandoffHeaderIff := by
 
 @[qedup.proof of := CacheEpochPermitsInstallBlocksStale]
 theorem cache_epoch_permits_install_blocks_stale_ok : CacheEpochPermitsInstallBlocksStale := by
-  intro start_ep failed_ep hlt
-  unfold cache_epoch_permits_install
-  simp only [ok.injEq, decide_eq_false_iff_not]
-  scalar_tac
+  intro start_ep latest_failed
+  constructor
+  · cases start_ep <;> cases latest_failed
+    · simp [cache_epoch_permits_install]
+    · simp [cache_epoch_permits_install]
+    · simp [cache_epoch_permits_install]
+    · rename_i s f
+      unfold cache_epoch_permits_install
+      simp only [ok.injEq, decide_eq_true_eq]
+      constructor <;> intro h <;> scalar_tac
+  · intro s f hlt
+    unfold cache_epoch_permits_install
+    simp only [ok.injEq, decide_eq_false_iff_not]
+    scalar_tac
 
 @[qedup.proof of := MerkleChunkSpanInBounds]
 theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by

@@ -25,7 +25,7 @@ mod checkpoint;
 #[cfg(unix)]
 mod checkpoint_handoff;
 #[cfg(unix)]
-mod checkpoint_material;
+pub(crate) mod checkpoint_material;
 pub(crate) mod deltabox_guard;
 mod identity;
 mod internal_inbox;
@@ -174,6 +174,11 @@ fn validate_namespace(namespace: &str) -> Result<(), JournalError> {
 }
 
 impl ControllerJournal {
+    #[cfg(test)]
+    pub(crate) fn test_connection(&self) -> &rusqlite::Connection {
+        &self.journal.connection
+    }
+
     /// Require an uncertain prepare to belong to the exact current create
     /// operation and its saved resource plan, not just a matching VM number.
     /// # Errors
@@ -422,7 +427,10 @@ impl ControllerJournal {
         };
         Ok(record.phase == core::Phase::Starting
             && !record.terminal
-            && operation.kind == core::OperationKind::Create
+            && matches!(
+                operation.kind,
+                core::OperationKind::Create | core::OperationKind::Resume
+            )
             && action.identity.owner == identity::owner_id(record.owner)?
             && action.identity.sandbox == identity::sandbox_id(&self.namespace, *sandbox)?
             && action.identity.operation == identity::operation_id(&self.namespace, key)?
@@ -472,7 +480,9 @@ impl ControllerJournal {
             && record.terminal
             && matches!(
                 operation.kind,
-                core::OperationKind::Create | core::OperationKind::Kill
+                core::OperationKind::Create
+                    | core::OperationKind::Resume
+                    | core::OperationKind::Kill
             )
             && action.identity.owner == identity::owner_id(record.owner)?
             && action.identity.sandbox == identity::sandbox_id(&self.namespace, *sandbox)?
@@ -522,7 +532,10 @@ impl ControllerJournal {
         };
         Ok(record.phase == core::Phase::Revoking
             && record.terminal
-            && operation.kind == core::OperationKind::Create
+            && matches!(
+                operation.kind,
+                core::OperationKind::Create | core::OperationKind::Resume
+            )
             && matches!(operation.status, core::OperationStatus::Compensating(_))
             && action.identity.owner == identity::owner_id(record.owner)?
             && action.identity.sandbox == identity::sandbox_id(&self.namespace, *sandbox)?
@@ -1098,6 +1111,10 @@ fn apply_outcome<E: HostEvidence>(
             // Frozen is valid historical evidence for an OLD startup Activate,
             // but it cannot complete the new original-continue activation.
             // Apply its actual native worker transition before acknowledging it.
+            // Note: post-Kill late ObservedSuccess on continuation ActivateVm
+            // relies on core::effect::command_result_present returning false on
+            // VmStatus::Frozen for continuation ActivateVm so !command_result_present
+            // triggers ControllerInput::Worker.
             if core::capture::continuation::continuation_activation_pending(
                 &transaction.world(),
                 action.command.command(),

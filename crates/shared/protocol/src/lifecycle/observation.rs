@@ -1,7 +1,9 @@
 //! Explicit projection of one original application's current Create query.
 //! There are no native IDs, credentials, paths or invented host sequence here.
 use super::request::LifecycleOperationKind;
-use super::{AcceptedLifecycleIntent, ExpectedSession, IncarnationId, LifecycleOperation};
+use super::{
+    AcceptedLifecycleIntent, ExpectedSession, IncarnationId, LifecycleOperation, RetentionBinding,
+};
 use serde::{Deserialize, Serialize};
 
 /// A durable refusal of the original Create before native admission. This is
@@ -164,6 +166,7 @@ pub(crate) struct CreateObservationFields {
     pub original_max_lifetime_ms: u64,
     pub original_accepted_version: u64,
     pub original_expected: ExpectedSession,
+    pub original_retention: RetentionBinding,
     pub original_request_valid: bool,
     pub current_matches_original: bool,
     pub current_envelope_matches: bool,
@@ -196,6 +199,10 @@ pub(crate) fn create_refusal_matches_fields(fields: CreateObservationFields) -> 
             && fields.current_key_differs)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat decision table for Aeneas proof extraction"
+)]
 pub(crate) fn create_observation_matches_fields(
     fields: CreateObservationFields,
     readiness: &CurrentCreateReadiness,
@@ -204,11 +211,17 @@ pub(crate) fn create_observation_matches_fields(
         return false;
     };
     if !fields.request_matches
+        || !fields.original_request_valid
         || !fields.original_deployment_matches
+        || fields.original_accepted_version == 0
+        || super::authority::expected_accepted_version(fields.original_expected)
+            != Some(fields.original_accepted_version)
+        || !fields.original_retention.valid_for(4096)
         || !fields.current_envelope_matches
         || !fields.current_request_valid
         || fields.current_accepted_version < fields.original_accepted_version
-        || fields.original_accepted_version == 0
+        || super::authority::expected_accepted_version(fields.current_expected)
+            != Some(fields.current_accepted_version)
     {
         return false;
     }
@@ -229,7 +242,13 @@ pub(crate) fn create_observation_matches_fields(
                 fields.current_key_differs,
             ) && match readiness {
                 CurrentCreateReadiness::Observed { facts } => {
-                    fields.historical_create_succeeded && continued_facts(facts)
+                    fields.historical_create_succeeded
+                        && continued_facts(facts)
+                        && facts.startup_deadline_ms == fields.original_startup_deadline_ms
+                        && facts
+                            .started_at_ms
+                            .checked_add(fields.original_max_lifetime_ms)
+                            == Some(facts.max_end_at_ms)
                 }
                 CurrentCreateReadiness::NotRunning
                 | CurrentCreateReadiness::Expired
@@ -238,15 +257,15 @@ pub(crate) fn create_observation_matches_fields(
             };
         }
         if matches!(fields.current_op_kind, LifecycleOperationKind::Renew) {
-            if fields.current_accepted_version <= fields.original_accepted_version
-                || super::authority::expected_accepted_version(fields.current_expected)
-                    != Some(fields.current_accepted_version)
-            {
-                return false;
-            }
             let Some(renew_incarnation) = fields.current_renew_incarnation else {
                 return false;
             };
+            if fields.current_accepted_version <= fields.original_accepted_version
+                || !fields.current_key_differs
+                || renew_incarnation != target_incarnation
+            {
+                return false;
+            }
             return match readiness {
                 CurrentCreateReadiness::Observed { facts } => {
                     fields.historical_create_succeeded
@@ -271,6 +290,7 @@ pub(crate) fn create_observation_matches_fields(
             };
         }
         return fields.current_accepted_version > fields.original_accepted_version
+            && fields.current_key_differs
             && matches!(readiness, CurrentCreateReadiness::NotCurrent);
     }
     match readiness {
@@ -349,6 +369,7 @@ impl CreateObservation {
                 original_max_lifetime_ms,
                 original_accepted_version: original.accepted_version,
                 original_expected: original.request.binding.expected,
+                original_retention: original.retention,
                 original_request_valid: original.request.validate(&requested.node).is_ok(),
                 current_matches_original: self.current_request == *original,
                 current_envelope_matches,

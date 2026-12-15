@@ -344,8 +344,8 @@ fn policy_does_not_bypass_egress_authority_or_change_first_rejection() {
             .destination_allowed(&accepted)
     );
     assert_eq!(
-        handle_egress(&world, SID, VM, SLOT, accepted),
-        Err(AuxiliaryReject::CapabilityDenied)
+        handle_egress(&world, SID, VM, SLOT, accepted.clone()),
+        Err(AuxiliaryReject::WrongPhase)
     );
     let malformed = endpoint("01.1.1.1");
     assert_eq!(
@@ -361,12 +361,129 @@ fn policy_does_not_bypass_egress_authority_or_change_first_rejection() {
     for (vm, slot) in [(VmId(99), SLOT), (VM, NetSlotId(99))] {
         assert_eq!(
             handle_egress(&world, SID, vm, slot, malformed.clone()),
-            Err(AuxiliaryReject::CapabilityDenied)
+            Err(AuxiliaryReject::WrongPhase)
         );
     }
     assert_eq!(
         handle_egress(&world, SID, VM, SLOT, malformed.clone()),
-        Err(AuxiliaryReject::CapabilityDenied)
+        Err(AuxiliaryReject::WrongPhase)
     );
     assert_eq!(world, before);
+
+    // Also verify CapabilityDenied precedes DestinationDenied when Running with mismatched vm/slot.
+    use sandbox_controller_core::{
+        Command, ControllerInput, EffectId, EffectInput, EffectOutcome, OperationKey,
+        PublicationInput, ResultDigest, SchedulerInput, handle_controller,
+    };
+    let finish_cmd = |w: World, cmd: Command| {
+        let id = EffectId::initial(cmd);
+        let w = handle_controller(
+            &w,
+            ControllerInput::Effect(EffectInput::Dispatch(id.clone())),
+        )
+        .unwrap()
+        .next;
+        let w = handle_controller(&w, ControllerInput::Worker(id.clone()))
+            .unwrap()
+            .next;
+        handle_controller(
+            &w,
+            ControllerInput::Effect(EffectInput::Receipt(
+                id,
+                EffectOutcome::Succeeded(ResultDigest(1)),
+            )),
+        )
+        .unwrap()
+        .next
+    };
+    let key = OperationKey {
+        sandbox: SID,
+        operation: OperationId(5),
+    };
+    let mut w = finish_cmd(
+        world,
+        Command::InstallFence {
+            sandbox: SID,
+            epoch: 1,
+            terminal: false,
+        },
+    );
+    w = handle_controller(
+        &w,
+        ControllerInput::Scheduler(SchedulerInput::ReserveStartup(key)),
+    )
+    .unwrap()
+    .next;
+    let plan = w.operation_plan(key).unwrap();
+    let (live_vm, live_slot) = (plan.vm.unwrap(), plan.slot.unwrap());
+    w = handle_controller(
+        &w,
+        ControllerInput::Scheduler(SchedulerInput::DispatchPrepare(SID, live_vm, live_slot)),
+    )
+    .unwrap()
+    .next;
+    w = finish_cmd(
+        w,
+        Command::PrepareVm {
+            sandbox: SID,
+            epoch: 1,
+            generation: 1,
+            vm: live_vm,
+            slot: live_slot,
+            source: None,
+        },
+    );
+    let net_policy = w.sandbox_record(SID).unwrap().policy.clone();
+    let ws = w.sandbox_record(SID).unwrap().workspace;
+    let fp = w.sandbox_record(SID).unwrap().file_policy;
+    w = finish_cmd(
+        w,
+        Command::ConfigureNetwork {
+            sandbox: SID,
+            epoch: 1,
+            generation: 1,
+            vm: live_vm,
+            slot: live_slot,
+            policy: net_policy,
+        },
+    );
+    w = finish_cmd(
+        w,
+        Command::ApplyFilePolicy {
+            sandbox: SID,
+            epoch: 1,
+            generation: 1,
+            workspace: ws,
+            policy: fp,
+        },
+    );
+    w = finish_cmd(
+        w,
+        Command::ActivateVm {
+            sandbox: SID,
+            epoch: 1,
+            generation: 1,
+            vm: live_vm,
+        },
+    );
+    w = handle_controller(
+        &w,
+        ControllerInput::Publication(PublicationInput::Running(SID)),
+    )
+    .unwrap()
+    .next;
+    for (vm, slot) in [(VmId(99), live_slot), (live_vm, NetSlotId(99))] {
+        assert_eq!(
+            handle_egress(&w, SID, vm, slot, accepted.clone()),
+            Err(AuxiliaryReject::CapabilityDenied)
+        );
+        assert_eq!(
+            handle_egress(&w, SID, vm, slot, malformed.clone()),
+            Err(AuxiliaryReject::CapabilityDenied)
+        );
+    }
+    assert_eq!(
+        handle_egress(&w, SID, live_vm, live_slot, malformed),
+        Err(AuxiliaryReject::DestinationDenied)
+    );
 }

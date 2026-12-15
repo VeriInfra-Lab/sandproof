@@ -41,22 +41,37 @@ def PermitsCommitStartBlocksFenced : Prop :=
   permits_commit_start true = ok (core.result.Result.Err StoreError.WriteFenced) ∧
   permits_commit_start false = ok (core.result.Result.Ok ())
 
-/-- Any transport failure or late post-write health failure classifies as `FenceUnknown`,
-while code `0` with healthy post-check classifies as `Committed`. -/
+/-- Any transport failure, unrecognized code, or late post-write health failure classifies as
+`FenceUnknown`, code `0` with healthy post-check classifies as `Committed`, and codes `1..=4` map
+to their exact `StoreError` variants. -/
 @[qedup.spec id := "classify_cas_response_safety", root := "sandproof_center_store::store::classify_cas_response"]
 def ClassifyCasResponseSafety : Prop :=
   (∀ post_health,
     classify_cas_response none post_health = ok CasWriteOutcome.FenceUnknown) ∧
   classify_cas_response (some 0#i64) false = ok CasWriteOutcome.FenceUnknown ∧
   classify_cas_response (some 0#i64) true = ok CasWriteOutcome.Committed ∧
-  classify_cas_response (some 4#i64) true = ok (CasWriteOutcome.StoreErr StoreError.Conflict)
+  (∀ post_health,
+    classify_cas_response (some 1#i64) post_health =
+      ok (CasWriteOutcome.StoreErr StoreError.Missing)) ∧
+  (∀ post_health,
+    classify_cas_response (some 2#i64) post_health =
+      ok (CasWriteOutcome.StoreErr StoreError.AlreadyInitialized)) ∧
+  (∀ post_health,
+    classify_cas_response (some 3#i64) post_health =
+      ok (CasWriteOutcome.StoreErr StoreError.InvalidRecord)) ∧
+  (∀ post_health,
+    classify_cas_response (some 4#i64) post_health =
+      ok (CasWriteOutcome.StoreErr StoreError.Conflict)) ∧
+  (∀ (code : Std.I64) (post_health : Bool),
+    code ≠ 0#i64 → code ≠ 1#i64 → code ≠ 2#i64 → code ≠ 3#i64 → code ≠ 4#i64 →
+    classify_cas_response (some code) post_health = ok CasWriteOutcome.FenceUnknown)
 
 /-- `next_write_fence` guarantees unknown outcomes always raise the write fence, only
-`Committed` clears it, and ordinary CAS errors never clear an existing fence. -/
+`Committed` clears it, and ordinary CAS errors preserve the prior fence state (`prev`). -/
 @[qedup.spec id := "next_write_fence_safety", root := "sandproof_center_store::store::next_write_fence"]
 def NextWriteFenceSafety : Prop :=
   (∀ prev, next_write_fence prev CasWriteOutcome.FenceUnknown = ok true) ∧
   (∀ prev, next_write_fence prev CasWriteOutcome.Committed = ok false) ∧
-  (∀ err, next_write_fence true (CasWriteOutcome.StoreErr err) = ok true)
+  (∀ prev err, next_write_fence prev (CasWriteOutcome.StoreErr err) = ok prev)
 
 end Proofs.Units.CenterStore.Ledger

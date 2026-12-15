@@ -29,7 +29,7 @@ pub use version::{
     CheckpointMaterialVersionKey,
 };
 #[cfg(test)]
-pub(super) mod tests;
+pub(crate) mod tests;
 
 use super::{ControllerJournal, transaction::WorldTransaction};
 use crate::JournalError;
@@ -187,7 +187,7 @@ pub enum HostCheckpointMaterialReservation {
     Existing(HostCheckpointMaterialStatus),
 }
 
-fn digest(bytes: &[u8]) -> ContentDigest {
+pub(crate) fn digest(bytes: &[u8]) -> ContentDigest {
     ContentDigest::from_sha256(Sha256::digest(bytes).into())
 }
 
@@ -262,11 +262,11 @@ impl HostCheckpointMaterialPlan {
         Ok(bytes)
     }
 
-    fn key(&self) -> Result<Vec<u8>, JournalError> {
+    pub(crate) fn key(&self) -> Result<Vec<u8>, JournalError> {
         Ok(serde_json::to_vec(&self.operation)?)
     }
 
-    fn encoding(&self) -> Result<(Vec<u8>, i64), JournalError> {
+    pub(crate) fn encoding(&self) -> Result<(Vec<u8>, i64), JournalError> {
         let bytes = self.validate()?;
         let plan = serde_json::to_vec(self)?;
         if plan.len() > MAX_PLAN_BYTES {

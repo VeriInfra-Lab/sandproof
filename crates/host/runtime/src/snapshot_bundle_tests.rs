@@ -810,6 +810,7 @@ fn lru64_promotes_mru_and_evicts_least_recently_used_at_capacity_64() {
         BundleMeasurements::record_success(
             &slot,
             key,
+            DigestScheme::LinearSha256,
             sample_files(u8::try_from(i + 1).unwrap()),
             None,
         )
@@ -817,27 +818,275 @@ fn lru64_promotes_mru_and_evicts_least_recently_used_at_capacity_64() {
     }
 
     // Access keys[0] via Cache open and re-record success -> promotes keys[0] to MRU.
-    let (taken, epoch) =
-        BundleMeasurements::take_for_open(&slot, keys[0], Measurements::Cache).unwrap();
+    let (taken, epoch) = BundleMeasurements::take_for_open(
+        &slot,
+        keys[0],
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
     let taken = taken.expect("keys[0] must be cached in capacity-64 LRU");
-    BundleMeasurements::record_success(&slot, keys[0], taken.files, Some(epoch)).unwrap();
+    BundleMeasurements::record_success(
+        &slot,
+        keys[0],
+        DigestScheme::LinearSha256,
+        taken.files,
+        Some(epoch),
+    )
+    .unwrap();
 
     // Insert 65th bundle -> must evict keys[1] (now LRU), preserving keys[0] and keys[2..65].
-    BundleMeasurements::record_success(&slot, keys[64], sample_files(65), None).unwrap();
+    BundleMeasurements::record_success(
+        &slot,
+        keys[64],
+        DigestScheme::LinearSha256,
+        sample_files(65),
+        None,
+    )
+    .unwrap();
 
-    let (evicted, _) =
-        BundleMeasurements::take_for_open(&slot, keys[1], Measurements::Cache).unwrap();
+    let (evicted, _) = BundleMeasurements::take_for_open(
+        &slot,
+        keys[1],
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
     assert!(
         evicted.is_none(),
         "LRU entry keys[1] should have been evicted"
     );
 
-    let (promoted, _) =
-        BundleMeasurements::take_for_open(&slot, keys[0], Measurements::Cache).unwrap();
+    let (promoted, _) = BundleMeasurements::take_for_open(
+        &slot,
+        keys[0],
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
     assert!(promoted.is_some(), "MRU-promoted keys[0] must stay cached");
 
     for &key in &keys[2..65] {
-        let (hit, _) = BundleMeasurements::take_for_open(&slot, key, Measurements::Cache).unwrap();
+        let (hit, _) = BundleMeasurements::take_for_open(
+            &slot,
+            key,
+            DigestScheme::LinearSha256,
+            Measurements::Cache,
+        )
+        .unwrap();
         assert!(hit.is_some(), "non-LRU entry must remain cached");
     }
+}
+
+fn create_sealed_bundle_dir(root: &std::path::Path, key: [u8; 32], fill: u8) {
+    let dir = root.join(key_name("capture-", &key));
+    fs::create_dir(&dir).unwrap();
+    for (name, byte) in [
+        ("manifest.json", fill),
+        ("state.bin", fill.wrapping_add(1)),
+        ("memory.bin", fill.wrapping_add(2)),
+        ("disk-0.img", fill.wrapping_add(3)),
+    ] {
+        let path = dir.join(name);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        if name == "manifest.json" {
+            f.write_all(b"actual manifest bytes").unwrap();
+        } else {
+            f.write_all(&[byte; 17]).unwrap();
+        }
+        f.set_permissions(fs::Permissions::from_mode(0o400))
+            .unwrap();
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+}
+
+#[test]
+fn cached_bundle_separates_linear_sha256_and_merkle4m_digests() {
+    let temporary = tempfile::tempdir().unwrap();
+    fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = temporary.path().join("store");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let _cleanup = StoreCleanupGuard(root.clone());
+    let owner = rustix::process::geteuid().as_raw();
+
+    let key_linear = [51_u8; 32];
+    create_sealed_bundle_dir(&root, key_linear, 5);
+    let linear_store = SnapshotStore::open_for_owner(&root, owner)
+        .unwrap()
+        .with_digest_scheme(DigestScheme::LinearSha256);
+    let linear_expected = linear_store
+        .open_bundle_with_scheme(key_linear, TEST_LIMITS, DigestScheme::LinearSha256)
+        .unwrap()
+        .measurements();
+
+    // Opening the exact same bundle on the same store under Merkle4M must rehash,
+    // not return the cached LinearSha256 measurements.
+    let merkle_from_linear_store = linear_store
+        .open_bundle_with_scheme(key_linear, TEST_LIMITS, DigestScheme::Merkle4M)
+        .unwrap()
+        .measurements();
+    assert_ne!(
+        merkle_from_linear_store, linear_expected,
+        "Merkle4M open must not return cached LinearSha256 digests"
+    );
+
+    let merkle_fresh = SnapshotStore::open_for_owner(&root, owner)
+        .unwrap()
+        .with_digest_scheme(DigestScheme::Merkle4M)
+        .open_bundle(key_linear, TEST_LIMITS)
+        .unwrap()
+        .measurements();
+    assert_eq!(merkle_from_linear_store, merkle_fresh);
+
+    // Reverse direction: populate cache under Merkle4M, then open under LinearSha256.
+    let key_merkle = [52_u8; 32];
+    create_sealed_bundle_dir(&root, key_merkle, 7);
+    let merkle_store = SnapshotStore::open_for_owner(&root, owner)
+        .unwrap()
+        .with_digest_scheme(DigestScheme::Merkle4M);
+    let merkle_expected = merkle_store
+        .open_bundle_with_scheme(key_merkle, TEST_LIMITS, DigestScheme::Merkle4M)
+        .unwrap()
+        .measurements();
+    let linear_from_merkle_store = merkle_store
+        .open_bundle_with_scheme(key_merkle, TEST_LIMITS, DigestScheme::LinearSha256)
+        .unwrap()
+        .measurements();
+    assert_ne!(
+        linear_from_merkle_store, merkle_expected,
+        "LinearSha256 open must not return cached Merkle4M digests"
+    );
+    let linear_fresh = SnapshotStore::open_for_owner(&root, owner)
+        .unwrap()
+        .with_digest_scheme(DigestScheme::LinearSha256)
+        .open_bundle(key_merkle, TEST_LIMITS)
+        .unwrap()
+        .measurements();
+    assert_eq!(linear_from_merkle_store, linear_fresh);
+}
+
+#[test]
+fn cache_epoch_barrier_survives_64_entry_fifo_eviction() {
+    let slot = std::sync::Mutex::new(None);
+    let target_key = [1_u8; 32];
+    let files = vec![(
+        FileStamp {
+            device: 1,
+            inode: 1,
+            owner: 0,
+            group: 0,
+            mode: 0o100_400,
+            links: 1,
+            length: 17,
+            modified: (0, 0),
+            changed: (0, 0),
+        },
+        SnapshotFileMeasurement {
+            artifact: SnapshotArtifact::State,
+            length: 17,
+            sha256: [1_u8; 32],
+        },
+    )];
+
+    // Start an open before the failure, then record a failure for target_key.
+    let (_, start_epoch) = BundleMeasurements::take_for_open(
+        &slot,
+        target_key,
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
+    BundleMeasurements::record_failure(&slot, target_key);
+
+    // Evict target_key's entry from failed_epochs via 64 failures on other keys.
+    for i in 2_u8..=65_u8 {
+        BundleMeasurements::record_failure(&slot, [i; 32]);
+    }
+
+    // Stale open started before the failure must still be blocked from installing.
+    BundleMeasurements::record_success(
+        &slot,
+        target_key,
+        DigestScheme::LinearSha256,
+        files.clone(),
+        Some(start_epoch),
+    )
+    .unwrap();
+    let (stale_hit, fresh_epoch) = BundleMeasurements::take_for_open(
+        &slot,
+        target_key,
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
+    assert!(
+        stale_hit.is_none(),
+        "64-entry FIFO eviction of failed_epochs must not defeat the cache epoch barrier"
+    );
+
+    // A fresh open started after all failures is still permitted to install.
+    BundleMeasurements::record_success(
+        &slot,
+        target_key,
+        DigestScheme::LinearSha256,
+        files,
+        Some(fresh_epoch),
+    )
+    .unwrap();
+    let (fresh_hit, _) = BundleMeasurements::take_for_open(
+        &slot,
+        target_key,
+        DigestScheme::LinearSha256,
+        Measurements::Cache,
+    )
+    .unwrap();
+    assert!(fresh_hit.is_some());
+}
+
+#[test]
+fn sealed_file_bundle_dir_and_verify_unchanged_reject_special_mode_bits() {
+    let owner = rustix::process::geteuid().as_raw();
+    for special in [0o4000_u32, 0o2000, 0o1000] {
+        let file_facts = crate::snapshot_policy::SnapshotFileFacts {
+            owner,
+            mode: 0o100_400 | special,
+            regular: true,
+            links: 1,
+            length: 17,
+        };
+        assert!(
+            !crate::snapshot_policy::accepts_sealed_file(file_facts, owner, 17),
+            "accepts_sealed_file must reject special mode bit {special:#o}"
+        );
+        assert!(
+            !crate::snapshot_policy::accepts_sealed_bundle_dir(owner, 0o040_500 | special, owner),
+            "accepts_sealed_bundle_dir must reject special mode bit {special:#o}"
+        );
+    }
+
+    let temporary = tempfile::tempdir().unwrap();
+    fs::set_permissions(temporary.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let root = temporary.path().join("store");
+    fs::create_dir(&root).unwrap();
+    fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+    let _cleanup = StoreCleanupGuard(root.clone());
+    let key = [61_u8; 32];
+    create_sealed_bundle_dir(&root, key, 3);
+    let store = SnapshotStore::open_for_owner(&root, owner).unwrap();
+    let bundle = store.open_bundle(key, TEST_LIMITS).unwrap();
+    let bundle_dir = root.join(key_name("capture-", &key));
+    // Adding sticky bit (0o1500) to the sealed bundle directory must fail verify_unchanged.
+    fs::set_permissions(&bundle_dir, fs::Permissions::from_mode(0o1500)).unwrap();
+    let err = bundle.verify_unchanged();
+    fs::set_permissions(&bundle_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(
+        err.is_err(),
+        "verify_unchanged must reject special mode bits on sealed bundle directory"
+    );
 }

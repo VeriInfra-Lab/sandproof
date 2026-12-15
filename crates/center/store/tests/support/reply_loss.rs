@@ -12,6 +12,15 @@ use std::{
 };
 // Controlled proxy changes only delivery of an actual Redis reply. It neither
 // implements nor mocks the authority store. Frames/threads have fixed budgets.
+fn set_redis_config(target: SocketAddrV4, key: &str, value: &str) {
+    let _: () = redis::cmd("CONFIG")
+        .arg("SET")
+        .arg(key)
+        .arg(value)
+        .query(&mut connect(target))
+        .unwrap();
+}
+
 pub(crate) struct ReplyLoss {
     pub(crate) address: SocketAddrV4,
     pub(crate) armed: Arc<AtomicU8>,
@@ -71,12 +80,7 @@ impl ReplyLoss {
                     if fault == 2 {
                         // Real noeviction refusal after the adapter's health
                         // check, not a fabricated Redis error response.
-                        let _: () = redis::cmd("CONFIG")
-                            .arg("SET")
-                            .arg("maxmemory")
-                            .arg(1)
-                            .query(&mut connect(target))
-                            .unwrap();
+                        set_redis_config(target, "maxmemory", "1");
                     }
                     let started = Instant::now();
                     if let Err(error) = upstream.get_mut().write_all(&request) {
@@ -90,6 +94,12 @@ impl ReplyLoss {
                             break;
                         }
                     };
+                    if fault == 4 {
+                        // Degrade AOF durability right after CAS commits (:0)
+                        // and before the client runs its post-write check.
+                        assert_eq!(reply, b":0\r\n");
+                        set_redis_config(target, "appendfsync", "everysec");
+                    }
                     if fault == 3 {
                         // The actual Redis commit has replied. Hold its reply
                         // until the caller observes its unchanged read timeout.
@@ -145,6 +155,14 @@ impl ReplyLoss {
     pub(crate) fn lose_after(&self, preceding_writes: usize) {
         self.skip_writes.store(preceding_writes, Ordering::SeqCst);
         self.armed.store(1, Ordering::SeqCst);
+    }
+    #[allow(
+        dead_code,
+        reason = "used by C1 post-write persistence regression test"
+    )]
+    pub(crate) fn degrade_persistence_after(&self, preceding_writes: usize) {
+        self.skip_writes.store(preceding_writes, Ordering::SeqCst);
+        self.armed.store(4, Ordering::SeqCst);
     }
 }
 impl Drop for ReplyLoss {

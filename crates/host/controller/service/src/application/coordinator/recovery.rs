@@ -568,46 +568,72 @@ pub(super) fn release_reclaimed_slots<H: ControllerHost>(
     let world = inner.journal.world().map_err(map_journal)?;
     let reclaimed = reclaimed_sandboxes(&world);
     for (context, phase) in inner.journal.host_slot_inventory().map_err(map_journal)? {
-        let sandbox = context.binding.sandbox;
-        if phase == core::maintenance::slots::HostSlotPhase::Free {
+        let resources_reclaimed = reclaimed.contains(&context.binding.sandbox);
+        if phase == core::maintenance::slots::HostSlotPhase::Free || !resources_reclaimed {
             continue;
         }
-        if !reclaimed.contains(&sandbox) {
-            continue;
-        }
-        inner.revoke_data(sandbox);
-        let drained = inner
-            .data_revocations
-            .get(&sandbox.0)
-            .is_none_or(|signals| {
-                signals
-                    .iter()
-                    .all(|sender| *sender.borrow() && sender.receiver_count() == 0)
-            })
-            && inner
-                .data_drains
-                .get(&sandbox.0)
-                .is_none_or(DataLease::routes_dropped);
-        let known_exit = inner
-            .data_drains
-            .get(&sandbox.0)
-            .is_none_or(DataLease::drained)
-            || (drained && host_routes_drained(inner.host.as_ref(), &context));
-        if !drained
-            || !known_exit
-            || inner
-                .journal
-                .host_slot_release_pinned(sandbox)
-                .map_err(map_journal)?
-        {
+        if !try_release_reclaimed_slot(inner, context, resources_reclaimed)? {
             pending += 1;
-            continue;
         }
-        let Inner { journal, host, .. } = inner;
-        match journal.release_host_slot(
-            context,
-            |context| {
-                host.release_host_slot(context).map_err(|error| {
+    }
+    prune_drained_data_routes(inner);
+    Ok(pending)
+}
+
+fn try_release_reclaimed_slot<H: ControllerHost>(
+    inner: &mut Inner<H>,
+    context: crate::HostSlotContext,
+    resources_reclaimed: bool,
+) -> Result<bool, ApplicationError> {
+    let sandbox = context.binding.sandbox;
+    inner.revoke_data(sandbox);
+    let watches_dropped = super::execution::watches_revoked_and_empty(inner, sandbox);
+    let lease_sc = inner
+        .data_drains
+        .get(&sandbox.0)
+        .map(DataLease::strong_count);
+    let lease_unk = inner
+        .data_drains
+        .get(&sandbox.0)
+        .is_some_and(DataLease::is_unknown);
+    let branch_routes_dropped = inner.branch_data_pins.get(&sandbox.0).is_none_or(|pins| {
+        pins.values()
+            .all(super::branching::BranchPins::routes_dropped)
+    });
+    let branch_drained = inner
+        .branch_data_pins
+        .get(&sandbox.0)
+        .is_none_or(|pins| pins.values().all(super::branching::BranchPins::drained));
+    let routes_dropped = watches_dropped
+        && lease_sc.is_none_or(crate::application::data_drain::lease_routes_dropped)
+        && branch_routes_dropped;
+    let known_exit = lease_sc
+        .is_none_or(|sc| crate::application::data_drain::lease_drained(sc, lease_unk))
+        && branch_drained;
+    let host_drained =
+        !known_exit && routes_dropped && host_routes_drained(inner.host.as_ref(), &context);
+    let release_pinned = inner
+        .journal
+        .host_slot_release_pinned(sandbox)
+        .map_err(map_journal)?;
+    if !super::execution::permits_slot_release_drain(
+        resources_reclaimed,
+        watches_dropped,
+        lease_sc,
+        lease_unk,
+        host_drained,
+        release_pinned,
+    ) || !branch_routes_dropped
+        || (!branch_drained && !host_drained)
+    {
+        return Ok(false);
+    }
+    let Inner { journal, host, .. } = inner;
+    match journal.release_host_slot_with_save_backing(
+        context,
+        |context| {
+            host.release_host_slot_with_save_backing(context)
+                .map_err(|error| {
                     FaultRecord::application(
                         FaultStage::ReleaseSlot,
                         &error,
@@ -616,27 +642,31 @@ pub(super) fn release_reclaimed_slots<H: ControllerHost>(
                     .emit();
                     WorkerTransportError::ReplyLost
                 })
-            },
-            &mut NeverCrash,
-        ) {
-            Ok(()) => {
-                inner.data_revocations.remove(&sandbox.0);
-                inner.restored_data_revocations.remove(&sandbox.0);
-                inner.data_drains.remove(&sandbox.0);
-                inner.original_data_drains.remove(&sandbox.0);
-            }
-            Err(error) if error.is_local_recovery_failure() => {
-                FaultRecord::journal(
-                    FaultStage::ReleaseSlot,
-                    &error,
-                    FaultContext::slot(&context),
-                )
-                .emit();
-                pending += 1;
-            }
-            Err(error) => return Err(map_journal(error)),
+        },
+        &mut NeverCrash,
+    ) {
+        Ok(()) => {
+            inner.data_revocations.remove(&sandbox.0);
+            inner.restored_data_revocations.remove(&sandbox.0);
+            inner.data_drains.remove(&sandbox.0);
+            inner.original_data_drains.remove(&sandbox.0);
+            inner.branch_data_pins.remove(&sandbox.0);
+            Ok(true)
         }
+        Err(error) if error.is_local_recovery_failure() => {
+            FaultRecord::journal(
+                FaultStage::ReleaseSlot,
+                &error,
+                FaultContext::slot(&context),
+            )
+            .emit();
+            Ok(false)
+        }
+        Err(error) => Err(map_journal(error)),
     }
+}
+
+fn prune_drained_data_routes<H: ControllerHost>(inner: &mut Inner<H>) {
     let drained: Vec<_> = inner
         .data_revocations
         .iter()
@@ -647,7 +677,15 @@ pub(super) fn release_reclaimed_slots<H: ControllerHost>(
                 && inner
                     .data_drains
                     .get(sandbox)
-                    .is_none_or(DataLease::drained))
+                    .is_none_or(DataLease::drained)
+                && inner
+                    .restored_data_revocations
+                    .get(sandbox)
+                    .is_none_or(|routes| {
+                        routes
+                            .values()
+                            .all(super::checkpoint_sdk_data::RestoredDataPins::drained)
+                    }))
             .then_some(*sandbox)
         })
         .collect();
@@ -657,7 +695,6 @@ pub(super) fn release_reclaimed_slots<H: ControllerHost>(
         inner.data_drains.remove(&sandbox);
         inner.original_data_drains.remove(&sandbox);
     }
-    Ok(pending)
 }
 
 // Recovery is serialized by ControllerApplication's mutex. The optional sandbox filter

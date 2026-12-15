@@ -30,6 +30,19 @@ def ValidBootIdByteSpec : Prop :=
       (valid_boot_id_byte idx b = ok true ↔
         ((48 ≤ b.val ∧ b.val ≤ 57) ∨ (97 ≤ b.val ∧ b.val ≤ 102))))
 
+/-- Canonical `boot_id` byte-slice validation enforces exact length `36` and
+the canonical UUID byte invariant at every position `0 ≤ i < 36`. -/
+@[qedup.spec id := "valid_boot_id_bytes_iff", root := "sandbox_runtime::linux::helper_gate::valid_boot_id_bytes"]
+def ValidBootIdBytesIff : Prop :=
+  ∀ (bytes : Slice Std.U8),
+    valid_boot_id_bytes bytes = ok true ↔
+      (bytes.length = 36 ∧
+       ∀ (i : Nat), i < 36 →
+         (i = 8 ∨ i = 13 ∨ i = 18 ∨ i = 23 → bytes[i]! = 45#u8) ∧
+         (i ≠ 8 → i ≠ 13 → i ≠ 18 → i ≠ 23 →
+           (48 ≤ (bytes[i]!).val ∧ (bytes[i]!).val ≤ 57) ∨
+           (97 ≤ (bytes[i]!).val ∧ (bytes[i]!).val ≤ 102)))
+
 /-- `require_source` accepts a `StopVm` source iff the expected identity is valid,
 the 3-tuple `(pid, start_time_ticks, boot_id)` matches exactly, AND the host `boot_id`
 has not changed (rebooted). -/

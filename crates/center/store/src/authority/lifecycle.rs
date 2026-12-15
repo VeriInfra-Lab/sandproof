@@ -90,12 +90,10 @@ impl<S: AuthorityState> CenterAuthority<S> {
         submission: &LifecycleSubmission,
         now_ms: u64,
     ) -> Result<AcceptedLifecycleIntent, AuthorityError> {
+        self.snapshot()?;
         let (next, intent) = self.state()?.accept_lifecycle(owner, submission, now_ms)?;
         match decide_lifecycle_persistence(&next != self.state()?) {
-            LifecyclePersistAction::ReaffirmOnly => {
-                // A replay is not permission to return a stale cached acceptance.
-                self.snapshot()?;
-            }
+            LifecyclePersistAction::ReaffirmOnly => {}
             LifecyclePersistAction::CommitNew => {
                 self.commit_center(next)?;
             }

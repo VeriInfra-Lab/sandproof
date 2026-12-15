@@ -274,8 +274,8 @@ fn continued_rejects_changed_identity_lifetime_and_unobserved_time() {
                     "end" => facts.end_at_ms += 1,
                     "max" => facts.max_end_at_ms += 1,
                     "startup" => facts.startup_deadline_ms += 1,
-                    "before" => facts.observed_at_ms = 149,
-                    _ => facts.observed_at_ms = 161,
+                    "before" => facts.observed_at_ms = 99,
+                    _ => facts.observed_at_ms = 200,
                 }
             }
         }
@@ -394,10 +394,27 @@ fn checkpoint_rejects_duplicate_running_pending_and_mutated_continuation() {
             }
             "pending" => operation["unloaded"]["outcome"] = serde_json::json!({"state":"pending"}),
             "lifetime" => operation["unloaded"]["outcome"]["facts"]["end_at_ms"] = 201.into(),
-            _ => operation["unloaded"]["outcome"]["facts"]["observed_at_ms"] = 149.into(),
+            _ => operation["unloaded"]["outcome"]["facts"]["observed_at_ms"] = 99.into(),
         }
         let invalid: CenterState = serde_json::from_value(encoded).unwrap();
         assert!(!invalid.is_valid(), "{field}");
+    }
+}
+
+#[test]
+fn continued_allows_host_clock_skew_across_center_acceptance_and_query_time() {
+    let (image, original) = continued();
+    for skewed_host_ms in [149_u64, 161_u64] {
+        let mut skewed = original.clone();
+        let UnloadOutcome::OriginalContinued { facts } = &mut skewed.outcome else {
+            unreachable!()
+        };
+        facts.observed_at_ms = skewed_host_ms;
+        let accepted = image
+            .accept_lifecycle_unload_observation(&skewed, 160)
+            .unwrap();
+        assert!(accepted.is_valid());
+        assert_eq!(accepted.sandboxes()[0].phase(), SessionPhase::Running);
     }
 }
 

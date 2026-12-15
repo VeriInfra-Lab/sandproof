@@ -88,15 +88,15 @@ def BeginPauseTransitionsToPausing : Prop :=
 
 /-- 5. `begin_kill` moves the sandbox to `Phase.Revoking` with `terminal = true`, closes
 `desired` authority, strips resume authority from `effective`, and records `OperationKind.Kill`
-at `Pending`. -/
+at `Pending`, preserving all other sandboxes in `world.sandboxes`. -/
 @[qedup.spec id := "begin_kill_sets_revoking_and_closes_authority", root := "sandbox_controller_core::transition::begin_kill"]
 def BeginKillSetsRevokingAndClosesAuthority : Prop :=
   ∀ (world next : World) (sandbox : SandboxId) (record : SandboxRecord)
     (opId : OperationId) (epoch : Std.U64),
     begin_kill world sandbox record opId epoch = ok next →
-    ∃ baseSandboxes updated eff,
+    ∃ updated eff,
       Authority.without_resume record.effective = ok eff ∧
-      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId baseSandboxes sandbox updated =
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
         ok next.sandboxes ∧
       updated.phase = Phase.Revoking ∧
       updated.terminal = true ∧
@@ -123,15 +123,20 @@ def HandleKillRejectsDestroyedOrTerminal : Prop :=
     handle_kill world input = ok (core.result.Result.Err Reject.Terminal)
 
 /-- 7. `handle_publish_running` rejects down controller, missing sandbox, non-`Starting`
-phase, `terminal = true`, missing VM/slot, or non-`Executing` VM, and whenever accepted it
-atomically publishes `Phase.Running`, `terminal = false`, `Authority.Running` on both `desired`
-and `effective`, activates the net slot, and marks `current_operation` `Succeeded`. -/
+phase, `terminal = true`, missing VM/slot, non-`Executing` VM, or unclosed slots, and whenever
+accepted it atomically publishes `Phase.Running`, `terminal = false`, `Authority.Running` on both
+`desired` and `effective`, activates the net slot, and marks `current_operation` `Succeeded`. -/
 @[qedup.spec id := "handle_publish_running_contract", root := "sandbox_controller_core::publication::handle_publish_running"]
 def HandlePublishRunningContract : Prop :=
   (∀ (world : World) (sandbox : SandboxId),
     world.controller_up = false →
     handle_publish_running world sandbox =
       ok (core.result.Result.Err PublicationReject.ControllerDown)) ∧
+  (∀ (world : World) (sandbox : SandboxId),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox = ok none →
+    handle_publish_running world sandbox =
+      ok (core.result.Result.Err PublicationReject.SandboxNotFound)) ∧
   (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
     world.controller_up = true →
     store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
@@ -156,6 +161,71 @@ def HandlePublishRunningContract : Prop :=
     record.current_vm = none →
     handle_publish_running world sandbox =
       ok (core.result.Result.Err PublicationReject.VmNotFound)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord) (vmId : VmId),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Starting →
+    record.terminal = false →
+    record.current_vm = some vmId →
+    store.Store.get VmId.Insts.CoreCmpPartialEqVmId world.vms vmId = ok none →
+    handle_publish_running world sandbox =
+      ok (core.result.Result.Err PublicationReject.VmNotFound)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord) (vmId : VmId) (vm : Vm),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Starting →
+    record.terminal = false →
+    record.current_vm = some vmId →
+    store.Store.get VmId.Insts.CoreCmpPartialEqVmId world.vms vmId = ok (some vm) →
+    vm.owner = record.owner →
+    vm.sandbox = sandbox →
+    vm.generation = record.generation →
+    vm.status ≠ VmStatus.Executing →
+    handle_publish_running world sandbox =
+      ok (core.result.Result.Err PublicationReject.ResourceNotReady)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord) (vmId : VmId) (vm : Vm),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Starting →
+    record.terminal = false →
+    record.current_vm = some vmId →
+    store.Store.get VmId.Insts.CoreCmpPartialEqVmId world.vms vmId = ok (some vm) →
+    vm.owner = record.owner →
+    vm.sandbox = sandbox →
+    vm.generation = record.generation →
+    vm.status = VmStatus.Executing →
+    record.net_slot = none →
+    handle_publish_running world sandbox =
+      ok (core.result.Result.Err PublicationReject.SlotNotFound)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord)
+    (vmId : VmId) (vm : Vm) (slotId : NetSlotId) (slot : NetSlot),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Starting →
+    record.terminal = false →
+    record.current_vm = some vmId →
+    store.Store.get VmId.Insts.CoreCmpPartialEqVmId world.vms vmId = ok (some vm) →
+    vm.owner = record.owner →
+    vm.sandbox = sandbox →
+    vm.generation = record.generation →
+    vm.status = VmStatus.Executing →
+    record.net_slot = some slotId →
+    store.Store.get NetSlotId.Insts.CoreCmpPartialEqNetSlotId world.net_slots slotId =
+      ok (some slot) →
+    slot.owner = record.owner →
+    slot.sandbox = sandbox →
+    slot.generation = record.generation →
+    slot.vm = vmId →
+    slot.policy = record.policy →
+    slot.configured = true →
+    slot.active = false →
+    indexed_slots_closed world sandbox = ok false →
+    handle_publish_running world sandbox =
+      ok (core.result.Result.Err PublicationReject.ResourcesNotClosed)) ∧
   (∀ (world : World) (sandbox : SandboxId) (decision : PublicationDecision),
     handle_publish_running world sandbox = ok (core.result.Result.Ok decision) →
     ∃ record vmId vm slotId slot updated activeSlot,
@@ -187,12 +257,22 @@ def HandlePublishRunningContract : Prop :=
       store.Store.put NetSlotId.Insts.CoreCmpPartialEqNetSlotId world.net_slots slotId activeSlot =
         ok decision.next.net_slots)
 
-/-- 8. `handle_publish_paused` rejects non-`Pausing` or `terminal = true` sandboxes and
-missing/non-durable snapshots, and whenever accepted it atomically transitions to
-`Phase.Paused`, clears `current_vm` and `net_slot`, records `durable_snapshot = some source`,
-installs `Authority.Paused`, and marks `current_operation` `Succeeded`. -/
+/-- 8. `handle_publish_paused` rejects down controller, missing sandbox, non-`Pausing` or
+`terminal = true` sandboxes, missing/non-durable/mutable snapshots, missing fence, or missing VM,
+and whenever accepted it atomically transitions to `Phase.Paused`, clears `current_vm` and
+`net_slot`, records `durable_snapshot = some source`, installs `Authority.Paused`, and marks
+`current_operation` `Succeeded`. -/
 @[qedup.spec id := "handle_publish_paused_contract", root := "sandbox_controller_core::publication::handle_publish_paused"]
 def HandlePublishPausedContract : Prop :=
+  (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource),
+    world.controller_up = false →
+    handle_publish_paused world sandbox source =
+      ok (core.result.Result.Err PublicationReject.ControllerDown)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox = ok none →
+    handle_publish_paused world sandbox source =
+      ok (core.result.Result.Err PublicationReject.SandboxNotFound)) ∧
   (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource) (record : SandboxRecord),
     world.controller_up = true →
     store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
@@ -208,6 +288,74 @@ def HandlePublishPausedContract : Prop :=
     record.terminal = true →
     handle_publish_paused world sandbox source =
       ok (core.result.Result.Err PublicationReject.TerminalMismatch)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Pausing →
+    record.terminal = false →
+    store.Store.get SnapshotId.Insts.CoreCmpPartialEqSnapshotId world.snapshots source.snapshot =
+      ok none →
+    handle_publish_paused world sandbox source =
+      ok (core.result.Result.Err PublicationReject.SnapshotNotFound)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource)
+    (record : SandboxRecord) (snap : Snapshot),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Pausing →
+    record.terminal = false →
+    store.Store.get SnapshotId.Insts.CoreCmpPartialEqSnapshotId world.snapshots source.snapshot =
+      ok (some snap) →
+    snap.owner = record.owner →
+    snap.sandbox = sandbox →
+    snap.source_generation = record.generation →
+    snap.workspace = record.workspace →
+    snap.manifest = source.manifest →
+    (snap.stage ≠ SnapshotStage.Durable ∨ snap.immutable = false) →
+    handle_publish_paused world sandbox source =
+      ok (core.result.Result.Err PublicationReject.ResourceNotReady)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource)
+    (record : SandboxRecord) (snap : Snapshot),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Pausing →
+    record.terminal = false →
+    store.Store.get SnapshotId.Insts.CoreCmpPartialEqSnapshotId world.snapshots source.snapshot =
+      ok (some snap) →
+    snap.owner = record.owner →
+    snap.sandbox = sandbox →
+    snap.source_generation = record.generation →
+    snap.workspace = record.workspace →
+    snap.manifest = source.manifest →
+    snap.stage = SnapshotStage.Durable →
+    snap.immutable = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox ≠
+      ok (some { epoch := record.epoch, terminal := false }) →
+    handle_publish_paused world sandbox source =
+      ok (core.result.Result.Err PublicationReject.FenceNotInstalled)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource)
+    (record : SandboxRecord) (snap : Snapshot),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Pausing →
+    record.terminal = false →
+    store.Store.get SnapshotId.Insts.CoreCmpPartialEqSnapshotId world.snapshots source.snapshot =
+      ok (some snap) →
+    snap.owner = record.owner →
+    snap.sandbox = sandbox →
+    snap.source_generation = record.generation →
+    snap.workspace = record.workspace →
+    snap.manifest = source.manifest →
+    snap.stage = SnapshotStage.Durable →
+    snap.immutable = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+      ok (some { epoch := record.epoch, terminal := false }) →
+    record.current_vm = none →
+    handle_publish_paused world sandbox source =
+      ok (core.result.Result.Err PublicationReject.VmNotFound)) ∧
   (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource)
     (decision : PublicationDecision),
     handle_publish_paused world sandbox source = ok (core.result.Result.Ok decision) →
@@ -234,17 +382,40 @@ def HandlePublishPausedContract : Prop :=
         ok decision.next.sandboxes)
 
 /-- 9. `publish_destroyed_closure_guard` rejects unclosed indexed VMs/slots, missing stop
-receipts, non-`Kill` operations, non-pending/unknown statuses, and ledger mismatches before
-`Destroyed` publication. -/
+receipts, unresolved effects (`no_unresolved_effects`), non-`Kill` operations, non-pending/unknown
+statuses, and ledger mismatches before `Destroyed` publication. -/
 @[qedup.spec id := "publish_destroyed_closure_guard_rejects_unclosed", root := "sandbox_controller_core::publication::publish_destroyed_closure_guard"]
 def PublishDestroyedClosureGuardRejectsUnclosed : Prop :=
-  ∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    indexed_vms_closed world sandbox = ok false →
+    publish_destroyed_closure_guard world sandbox record =
+      ok (core.result.Result.Err PublicationReject.ResourcesNotClosed)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    indexed_vms_closed world sandbox = ok true →
+    indexed_stops_succeeded world sandbox = ok false →
+    publish_destroyed_closure_guard world sandbox record =
+      ok (core.result.Result.Err PublicationReject.StopReceiptsMissing)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    indexed_vms_closed world sandbox = ok true →
+    indexed_stops_succeeded world sandbox = ok true →
+    indexed_slots_closed world sandbox = ok false →
+    publish_destroyed_closure_guard world sandbox record =
+      ok (core.result.Result.Err PublicationReject.ResourcesNotClosed)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    indexed_vms_closed world sandbox = ok true →
+    indexed_stops_succeeded world sandbox = ok true →
+    indexed_slots_closed world sandbox = ok true →
+    no_unresolved_effects world sandbox = ok false →
+    publish_destroyed_closure_guard world sandbox record =
+      ok (core.result.Result.Err PublicationReject.ResourcesNotClosed)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
     publish_destroyed_closure_guard world sandbox record =
       ok (core.result.Result.Ok PUnit.unit) →
     ∃ op ledger,
       indexed_vms_closed world sandbox = ok true ∧
       indexed_stops_succeeded world sandbox = ok true ∧
       indexed_slots_closed world sandbox = ok true ∧
+      no_unresolved_effects world sandbox = ok true ∧
       record.current_operation = some op ∧
       op.kind = OperationKind.Kill ∧
       (op.status = OperationStatus.Pending ∨ op.status = OperationStatus.OutcomeUnknown) ∧
@@ -252,7 +423,7 @@ def PublishDestroyedClosureGuardRejectsUnclosed : Prop :=
         world.operations { sandbox := sandbox, operation := op.id } = ok (some ledger) ∧
       ledger.sandbox = sandbox ∧
       ledger.operation = op ∧
-      ledger.result = none
+      ledger.result = none)
 
 /-- 10. `publish_destroyed` sets `Phase.Destroyed`, `terminal = true`, clears `current_vm` and
 `net_slot`, closes both `desired` and `effective` authority, and marks `Succeeded`. -/
@@ -272,12 +443,157 @@ def PublishDestroyedMarksDestroyedTerminalAndClosed : Prop :=
       (∀ op, record.current_operation = some op →
         updated.current_operation = some { op with status := OperationStatus.Succeeded })
 
-/-- 11. `handle_publish_failure` rejects non-`Revoking` or non-`terminal` sandboxes (including
-ordinary pause failures that preserve the live VM) and `Kill` operations, and whenever accepted
-it marks the sandbox `Destroyed`/`terminal = true` with closed authority and sets the operation
-status to `OperationStatus.Failed failure` (never `Succeeded`). -/
+/-- 10b. `handle_publish_destroyed` rejects down controller, missing sandbox, non-`Revoking` or
+non-`terminal` sandboxes, missing terminal fence/prerequisite (unless discharged via
+`terminal_closed`), unclosed indexed VMs/slots, missing stop receipts, and unresolved effects,
+and whenever accepted it atomically transitions to `Phase.Destroyed` with `terminal = true` and
+closed authority. -/
+@[qedup.spec id := "handle_publish_destroyed_contract", root := "sandbox_controller_core::publication::handle_publish_destroyed"]
+def HandlePublishDestroyedContract : Prop :=
+  (∀ (world : World) (sandbox : SandboxId),
+    world.controller_up = false →
+    handle_publish_destroyed world sandbox =
+      ok (core.result.Result.Err PublicationReject.ControllerDown)) ∧
+  (∀ (world : World) (sandbox : SandboxId),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox = ok none →
+    handle_publish_destroyed world sandbox =
+      ok (core.result.Result.Err PublicationReject.SandboxNotFound)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase ≠ Phase.Revoking →
+    handle_publish_destroyed world sandbox =
+      ok (core.result.Result.Err PublicationReject.WrongPhase)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = false →
+    handle_publish_destroyed world sandbox =
+      ok (core.result.Result.Err PublicationReject.TerminalMismatch)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    maintenance.released_execution.terminal_closed world sandbox = ok false →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox ≠
+      ok (some { epoch := record.epoch, terminal := true }) →
+    handle_publish_destroyed world sandbox =
+      ok (core.result.Result.Err PublicationReject.FenceNotInstalled)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    (maintenance.released_execution.terminal_closed world sandbox = ok true ∨
+      (maintenance.released_execution.terminal_closed world sandbox = ok false ∧
+        store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+          ok (some { epoch := record.epoch, terminal := true }) ∧
+        effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true)) →
+    indexed_vms_closed world sandbox = ok false →
+    handle_publish_destroyed world sandbox =
+      ok (core.result.Result.Err PublicationReject.ResourcesNotClosed)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    (maintenance.released_execution.terminal_closed world sandbox = ok true ∨
+      (maintenance.released_execution.terminal_closed world sandbox = ok false ∧
+        store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+          ok (some { epoch := record.epoch, terminal := true }) ∧
+        effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true)) →
+    indexed_vms_closed world sandbox = ok true →
+    indexed_stops_succeeded world sandbox = ok false →
+    handle_publish_destroyed world sandbox =
+      ok (core.result.Result.Err PublicationReject.StopReceiptsMissing)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    (maintenance.released_execution.terminal_closed world sandbox = ok true ∨
+      (maintenance.released_execution.terminal_closed world sandbox = ok false ∧
+        store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+          ok (some { epoch := record.epoch, terminal := true }) ∧
+        effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true)) →
+    indexed_vms_closed world sandbox = ok true →
+    indexed_stops_succeeded world sandbox = ok true →
+    indexed_slots_closed world sandbox = ok false →
+    handle_publish_destroyed world sandbox =
+      ok (core.result.Result.Err PublicationReject.ResourcesNotClosed)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    (maintenance.released_execution.terminal_closed world sandbox = ok true ∨
+      (maintenance.released_execution.terminal_closed world sandbox = ok false ∧
+        store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+          ok (some { epoch := record.epoch, terminal := true }) ∧
+        effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true)) →
+    indexed_vms_closed world sandbox = ok true →
+    indexed_stops_succeeded world sandbox = ok true →
+    indexed_slots_closed world sandbox = ok true →
+    no_unresolved_effects world sandbox = ok false →
+    handle_publish_destroyed world sandbox =
+      ok (core.result.Result.Err PublicationReject.ResourcesNotClosed)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (decision : PublicationDecision),
+    handle_publish_destroyed world sandbox = ok (core.result.Result.Ok decision) →
+    ∃ record op ledger updated,
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+        ok (some record) ∧
+      record.phase = Phase.Revoking ∧
+      record.terminal = true ∧
+      indexed_vms_closed world sandbox = ok true ∧
+      indexed_stops_succeeded world sandbox = ok true ∧
+      indexed_slots_closed world sandbox = ok true ∧
+      no_unresolved_effects world sandbox = ok true ∧
+      record.current_operation = some op ∧
+      op.kind = OperationKind.Kill ∧
+      (op.status = OperationStatus.Pending ∨ op.status = OperationStatus.OutcomeUnknown) ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operations { sandbox := sandbox, operation := op.id } = ok (some ledger) ∧
+      ledger.sandbox = sandbox ∧
+      ledger.operation = op ∧
+      ledger.result = none ∧
+      updated.phase = Phase.Destroyed ∧
+      updated.terminal = true ∧
+      updated.current_vm = none ∧
+      updated.net_slot = none ∧
+      updated.desired = Authority.Closed ∧
+      updated.effective = Authority.Closed ∧
+      updated.current_operation = some { op with status := OperationStatus.Succeeded } ∧
+      decision.event = PublicationEvent.PublishDestroyed sandbox ∧
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
+        ok decision.next.sandboxes)
+
+/-- 11. `handle_publish_failure` rejects down controller, missing sandbox, non-`Revoking` or
+non-`terminal` sandboxes (including ordinary pause failures that preserve the live VM), missing
+terminal fence/prerequisite, unclosed VMs/slots/planned resources, missing stop receipts, wrong
+operation status, and `Kill` operations, and whenever accepted it marks the sandbox
+`Destroyed`/`terminal = true` with closed authority and sets the operation status to
+`OperationStatus.Failed failure` (never `Succeeded`). -/
 @[qedup.spec id := "handle_publish_failure_contract", root := "sandbox_controller_core::publication::handle_publish_failure"]
 def HandlePublishFailureContract : Prop :=
+  (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind),
+    world.controller_up = false →
+    handle_publish_failure world sandbox failure =
+      ok (core.result.Result.Err PublicationReject.ControllerDown)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox = ok none →
+    handle_publish_failure world sandbox failure =
+      ok (core.result.Result.Err PublicationReject.SandboxNotFound)) ∧
   (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind) (record : SandboxRecord),
     world.controller_up = true →
     store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
@@ -293,6 +609,90 @@ def HandlePublishFailureContract : Prop :=
     record.terminal = false →
     handle_publish_failure world sandbox failure =
       ok (core.result.Result.Err PublicationReject.TerminalMismatch)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox ≠
+      ok (some { epoch := record.epoch, terminal := true }) →
+    handle_publish_failure world sandbox failure =
+      ok (core.result.Result.Err PublicationReject.FenceNotInstalled)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+      ok (some { epoch := record.epoch, terminal := true }) →
+    effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true →
+    indexed_vms_closed world sandbox = ok false →
+    handle_publish_failure world sandbox failure =
+      ok (core.result.Result.Err PublicationReject.ResourcesNotClosed)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+      ok (some { epoch := record.epoch, terminal := true }) →
+    effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true →
+    indexed_vms_closed world sandbox = ok true →
+    indexed_stops_succeeded world sandbox = ok false →
+    handle_publish_failure world sandbox failure =
+      ok (core.result.Result.Err PublicationReject.StopReceiptsMissing)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind) (record : SandboxRecord),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+      ok (some { epoch := record.epoch, terminal := true }) →
+    effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true →
+    indexed_vms_closed world sandbox = ok true →
+    indexed_stops_succeeded world sandbox = ok true →
+    indexed_slots_closed world sandbox = ok false →
+    handle_publish_failure world sandbox failure =
+      ok (core.result.Result.Err PublicationReject.ResourcesNotClosed)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind)
+    (record : SandboxRecord) (op : Operation),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+      ok (some { epoch := record.epoch, terminal := true }) →
+    effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true →
+    indexed_vms_closed world sandbox = ok true →
+    indexed_stops_succeeded world sandbox = ok true →
+    indexed_slots_closed world sandbox = ok true →
+    record.current_operation = some op →
+    op.status ≠ OperationStatus.Compensating failure →
+    handle_publish_failure world sandbox failure =
+      ok (core.result.Result.Err PublicationReject.WrongOperationStatus)) ∧
+  (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind)
+    (record : SandboxRecord) (op : Operation),
+    world.controller_up = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+      ok (some record) →
+    record.phase = Phase.Revoking →
+    record.terminal = true →
+    store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+      ok (some { epoch := record.epoch, terminal := true }) →
+    effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true →
+    indexed_vms_closed world sandbox = ok true →
+    indexed_stops_succeeded world sandbox = ok true →
+    indexed_slots_closed world sandbox = ok true →
+    record.current_operation = some op →
+    op.status = OperationStatus.Compensating failure →
+    op.kind = OperationKind.Kill →
+    handle_publish_failure world sandbox failure =
+      ok (core.result.Result.Err PublicationReject.WrongOperationKind)) ∧
   (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind)
     (decision : PublicationDecision),
     handle_publish_failure world sandbox failure = ok (core.result.Result.Ok decision) →

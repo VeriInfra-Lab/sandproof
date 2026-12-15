@@ -647,8 +647,6 @@ impl ControllerJournal {
         crashes: &mut impl crate::CrashInjector,
     ) -> Result<crate::LifecycleWorkState, JournalError> {
         let (limits, compute) = capacity;
-        let state = self.lifecycle_work_state(intent, context)?;
-        let local = state.local.ok_or(JournalError::UnresolvedAction)?;
         let tx = crate::controller::transaction::WorldTransaction::begin(
             &mut self.journal.connection,
             &self.committed_world,
@@ -657,6 +655,8 @@ impl ControllerJournal {
         let mut inbox = super::super::codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
         super::super::authenticated(&inbox, intent, context)?;
         let (s, e) = inbox.find(intent)?.ok_or(JournalError::Conflict)?;
+        let state = inbox.state(s, e);
+        let local = state.local.ok_or(JournalError::UnresolvedAction)?;
         let mut sources = codec::load(&tx)?.ok_or(JournalError::UnsupportedStore)?;
         let LifecycleOperation::Resume {
             source_incarnation,

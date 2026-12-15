@@ -53,11 +53,14 @@ private lemma mul_16_1024_ok :
   | div => rw [hm] at hSpec; simp at hSpec
 
 private lemma mul_16k_1024_ok {i3 : Std.Usize} (hi3 : i3.val = 16384) :
-    ∃ i4 : Std.Usize, (i3 * 1024#usize : Result Std.Usize) = ok i4 := by
+    ∃ i4 : Std.Usize, (i3 * 1024#usize : Result Std.Usize) = ok i4 ∧ i4.val = 16 * 1024 * 1024 := by
   have h2 : i3.val * (1024#usize : Std.Usize).val ≤ UScalar.max .Usize := by scalar_tac
   have hSpec := UScalar.mul_bv_spec (x := i3) (y := (1024#usize : Std.Usize)) h2
   cases hm : (i3 * 1024#usize : Result Std.Usize) using Result.cases with
-  | ret v => exact ⟨v, rfl⟩
+  | ret v =>
+    rw [hm] at hSpec
+    simp at hSpec
+    exact ⟨v, rfl, by scalar_tac⟩
   | vis i k => rw [hm] at hSpec; simp at hSpec
   | div => rw [hm] at hSpec; simp at hSpec
 
@@ -102,7 +105,7 @@ theorem check_center_bounds_sound_ok : CheckCenterBoundsSound := by
   by_cases h17 : sandboxes_len > core.convert.num.FromUsizeU16.from b.max_sandboxes; · simp [h17] at hOk
   rw [if_neg h17] at hOk
   rcases mul_16_1024_ok with ⟨vA, hA, hvA⟩
-  rcases mul_16k_1024_ok hvA with ⟨r16m, hr16m⟩
+  rcases mul_16k_1024_ok hvA with ⟨r16m, hr16m, hr16m_val⟩
   rw [hA, bind_tc_ok, hr16m, bind_tc_ok] at hOk
   by_cases h18 : required_bytes > r16m; · simp [h18] at hOk
   rw [if_neg h18] at hOk
@@ -110,7 +113,7 @@ theorem check_center_bounds_sound_ok : CheckCenterBoundsSound := by
   have hHw := (checked_add_u64_is_some_iff operation_highwater future_live).mp hOk
   have hCastNodes := from_usize_u16_val b.max_nodes
   have hCastSb := from_usize_u16_val b.max_sandboxes
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, rfl, ?_, ?_, ?_, ?_, ?_, hHw⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, rfl, ?_, ?_, ?_, ?_, ?_, ?_, hHw⟩
   all_goals scalar_tac
 
 @[qedup.proof of := CheckCenterBoundsRejectsHighwaterOverflow]
@@ -160,7 +163,7 @@ theorem check_center_bounds_rejects_highwater_overflow_ok :
   by_cases h17 : sandboxes_len > core.convert.num.FromUsizeU16.from b.max_sandboxes; · simp [h17]
   rw [if_neg h17]
   rcases mul_16_1024_ok with ⟨vA, hA, hvA⟩
-  rcases mul_16k_1024_ok hvA with ⟨r16m, hr16m⟩
+  rcases mul_16k_1024_ok hvA with ⟨r16m, hr16m, _⟩
   rw [hA, bind_tc_ok, hr16m, bind_tc_ok]
   by_cases h18 : required_bytes > r16m <;> simp [h18, hNone]
 
@@ -168,13 +171,21 @@ theorem check_center_bounds_rejects_highwater_overflow_ok :
 theorem check_allocation_input_guards_ok : CheckAllocationInputGuards := by
   intro state_valid create_valid options_len max_options_bytes startup_deadline_ms
     now_ms sandboxes_len max_sandboxes
-  constructor
+  have hCastOpt := cast_usize_u32_val max_options_bytes
+  have hCastSb := from_usize_u16_val max_sandboxes
+  refine ⟨?_, ?_, ?_⟩
   · intro hBad
     unfold check_allocation_input
     simp only [lift, bind_tc_ok]
-    rcases hBad with hS | hC | hD
+    rcases hBad with hS | hC | hOpt | hD
     · simp [hS]
     · cases state_valid <;> simp [hC]
+    · cases state_valid
+      · simp
+      · cases create_valid
+        · simp
+        · have hO : options_len > UScalar.cast .Usize max_options_bytes := by scalar_tac
+          simp [hO]
     · cases state_valid
       · simp
       · cases create_valid
@@ -186,11 +197,36 @@ theorem check_allocation_input_guards_ok : CheckAllocationInputGuards := by
   · intro ⟨hS, hC, hOpt, hDead, hFull⟩
     unfold check_allocation_input
     simp only [hS, hC, lift, bind_tc_ok, ↓reduceIte]
-    have hCastOpt := cast_usize_u32_val max_options_bytes
-    have hCastSb := from_usize_u16_val max_sandboxes
     have hNoOpt : ¬(options_len > UScalar.cast .Usize max_options_bytes) := by scalar_tac
     have hGe : sandboxes_len ≥ core.convert.num.FromUsizeU16.from max_sandboxes := by scalar_tac
     rw [if_neg hNoOpt, if_neg hDead, if_pos hGe]
+  · constructor
+    · intro hOk
+      unfold check_allocation_input at hOk
+      simp only [lift, bind_tc_ok] at hOk
+      cases state_valid
+      · simp at hOk
+      · cases create_valid
+        · simp at hOk
+        · simp only [↓reduceIte] at hOk
+          by_cases hO : options_len > UScalar.cast .Usize max_options_bytes
+          · simp [hO] at hOk
+          · rw [if_neg hO] at hOk
+            by_cases hD : startup_deadline_ms ≤ now_ms
+            · simp [hD] at hOk
+            · rw [if_neg hD] at hOk
+              by_cases hFull : sandboxes_len ≥ core.convert.num.FromUsizeU16.from max_sandboxes
+              · simp [hFull] at hOk
+              · exact ⟨rfl, rfl, by scalar_tac, by scalar_tac, by scalar_tac⟩
+    · rintro ⟨hS, hC, hOpt, hDead, hSpace⟩
+      subst hS hC
+      unfold check_allocation_input
+      simp only [lift, bind_tc_ok, ↓reduceIte]
+      have hNoOpt : ¬(options_len > UScalar.cast .Usize max_options_bytes) := by scalar_tac
+      have hNotDead : ¬(startup_deadline_ms ≤ now_ms) := by scalar_tac
+      have hNotFull : ¬(sandboxes_len ≥ core.convert.num.FromUsizeU16.from max_sandboxes) := by
+        scalar_tac
+      simp [hNoOpt, hNotDead, hNotFull]
 
 @[qedup.proof of := ReserveAllocationNumbersMonotoneAndSafe]
 theorem reserve_allocation_numbers_monotone_and_safe_ok :

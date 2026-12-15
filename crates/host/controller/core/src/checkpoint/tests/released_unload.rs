@@ -282,3 +282,256 @@ fn released_execution_closure_cannot_discharge_an_old_unknown_or_a_new_generatio
         .is_err()
     );
 }
+
+#[test]
+fn m5_released_execution_accepts_prior_retried_attempts_and_obsolete_committed_capture() {
+    use crate::maintenance::released_execution::{ReleasedExecution, valid_basis};
+    let finish_effect = |world: &World, id: EffectId| {
+        let w = step(
+            world,
+            ControllerInput::Effect(EffectInput::Dispatch(id.clone())),
+        );
+        let w = step(&w, ControllerInput::Worker(id.clone()));
+        step(
+            &w,
+            ControllerInput::Effect(EffectInput::Receipt(
+                id,
+                EffectOutcome::Succeeded(ResultDigest(1)),
+            )),
+        )
+    };
+
+    // Case 1: prior failed retryable attempt on terminal fence + current attempt OutcomeUnknown
+    let (world, binding) = unloaded();
+    let world = accept_kill(&release(&world, 0, binding));
+    let fence0 = effect(&world, binding.sandbox, |c| {
+        matches!(c, Command::InstallFence { terminal: true, .. })
+    });
+    let world = step(
+        &world,
+        ControllerInput::Effect(EffectInput::Dispatch(fence0.clone())),
+    );
+    let world = step(
+        &world,
+        ControllerInput::Effect(EffectInput::Receipt(
+            fence0.clone(),
+            EffectOutcome::Failed(FailureKind::ResourceFailure),
+        )),
+    );
+    let world = step(
+        &world,
+        ControllerInput::Effect(EffectInput::Retry(
+            fence0.logical.clone(),
+            FailureKind::ResourceFailure,
+        )),
+    );
+    let fence1 = EffectId {
+        logical: fence0.logical,
+        attempt: 1,
+    };
+    let world = step(
+        &world,
+        ControllerInput::Effect(EffectInput::Dispatch(fence1.clone())),
+    );
+    let world = step(
+        &world,
+        ControllerInput::Effect(EffectInput::Timeout(fence1)),
+    );
+    let basis = ReleasedExecution {
+        key: OperationKey {
+            sandbox: binding.sandbox,
+            operation: OperationId(3),
+        },
+        epoch: world.sandbox_record(binding.sandbox).unwrap().epoch,
+        position: HostSlotId(0),
+        expected_previous: None,
+        binding,
+        release_input_sequence: 1,
+    };
+    assert!(valid_basis(&world, basis));
+    let closed = step(
+        &world,
+        ControllerInput::Maintenance(MaintenanceInput::CloseReleasedExecution(basis)),
+    );
+    let destroyed = step(
+        &closed,
+        ControllerInput::Publication(PublicationInput::Destroyed(binding.sandbox)),
+    );
+    assert_eq!(
+        destroyed.sandbox_record(binding.sandbox).unwrap().phase,
+        Phase::Destroyed
+    );
+
+    // Case 2: OriginalContinue leaves an obsolete Committed FreezeVm from an earlier Pause.
+    let (live_world, live_binding) = live();
+    let p1 = step(
+        &live_world,
+        ControllerInput::Request(Request::Pause(PauseRequest {
+            actor: Actor::Tenant(OWNER),
+            sandbox: live_binding.sandbox,
+            operation: OperationId(10),
+        })),
+    );
+    let p1_epoch = p1.sandbox_record(live_binding.sandbox).unwrap().epoch;
+    let p1_fence = effect(
+        &p1,
+        live_binding.sandbox,
+        |c| matches!(c, Command::InstallFence { epoch, terminal: false, .. } if *epoch == p1_epoch),
+    );
+    let p1 = finish_effect(&p1, p1_fence);
+    let p1_key = OperationKey {
+        sandbox: live_binding.sandbox,
+        operation: OperationId(10),
+    };
+    let p1 = step(
+        &p1,
+        ControllerInput::Scheduler(SchedulerInput::ReservePauseSnapshot(p1_key)),
+    );
+    // FreezeVm is now Committed (not dispatched). Compensate and PrepareOriginalContinue!
+    let p1 = step(
+        &p1,
+        ControllerInput::Request(Request::Compensate(CompensationRequest {
+            sandbox: live_binding.sandbox,
+            failure: FailureKind::Cancelled,
+            evidence: None,
+        })),
+    );
+    let cont_id = crate::capture::OriginalContinueIdentity {
+        key: p1_key,
+        epoch: p1_epoch,
+        generation: live_binding.generation,
+        vm: live_binding.vm,
+    };
+    let p1 = step(
+        &p1,
+        ControllerInput::Capture(crate::capture::CaptureInput::PrepareOriginalContinue {
+            identity: cont_id,
+            end_receipt: crate::capture::CaptureWorkEndReceipt {
+                work_binding: [3; 32],
+                end_binding: [4; 32],
+                end: crate::capture::CaptureWorkEnd::NeverReleased { seal: None },
+            },
+        }),
+    );
+    let act = effect(&p1, live_binding.sandbox, |c| {
+        *c == cont_id.activation_command()
+    });
+    let p1 = finish_effect(&p1, act);
+    let running = step(
+        &p1,
+        ControllerInput::Capture(crate::capture::CaptureInput::PublishOriginalContinued {
+            identity: cont_id,
+        }),
+    );
+    // Now run a second Pause -> Unload -> Cleanup -> Release -> Kill -> CloseReleasedExecution!
+    let p2 = step(
+        &running,
+        ControllerInput::Request(Request::Pause(PauseRequest {
+            actor: Actor::Tenant(OWNER),
+            sandbox: live_binding.sandbox,
+            operation: OperationId(11),
+        })),
+    );
+    let p2_epoch = p2.sandbox_record(live_binding.sandbox).unwrap().epoch;
+    let p2_fence = effect(
+        &p2,
+        live_binding.sandbox,
+        |c| matches!(c, Command::InstallFence { epoch, terminal: false, .. } if *epoch == p2_epoch),
+    );
+    let p2 = finish_effect(&p2, p2_fence);
+    let p2 = step(
+        &p2,
+        ControllerInput::Scheduler(SchedulerInput::ReservePauseSnapshot(OperationKey {
+            sandbox: live_binding.sandbox,
+            operation: OperationId(11),
+        })),
+    );
+    let p2_freeze = effect(
+        &p2,
+        live_binding.sandbox,
+        |c| matches!(c, Command::FreezeVm { epoch, .. } if *epoch == p2_epoch),
+    );
+    let p2 = finish_effect(&p2, p2_freeze);
+    let p2_target = p2
+        .operation_plan(OperationKey {
+            sandbox: live_binding.sandbox,
+            operation: OperationId(11),
+        })
+        .unwrap()
+        .target_snapshot
+        .unwrap();
+    let p2 = step(
+        &p2,
+        ControllerInput::Scheduler(SchedulerInput::SealSnapshot(
+            live_binding.sandbox,
+            p2_target.snapshot,
+            p2_target.manifest,
+        )),
+    );
+    let p2_seal = effect(
+        &p2,
+        live_binding.sandbox,
+        |c| matches!(c, Command::SealSnapshot { epoch, .. } if *epoch == p2_epoch),
+    );
+    let p2 = finish_effect(&p2, p2_seal);
+    let p2 = step(
+        &p2,
+        ControllerInput::Scheduler(SchedulerInput::CommitSnapshot(
+            live_binding.sandbox,
+            p2_target.snapshot,
+        )),
+    );
+    let p2_commit = effect(
+        &p2,
+        live_binding.sandbox,
+        |c| matches!(c, Command::CommitSnapshot { epoch, .. } if *epoch == p2_epoch),
+    );
+    let p2 = finish_effect(&p2, p2_commit);
+    let p2_stop = effect(
+        &p2,
+        live_binding.sandbox,
+        |c| matches!(c, Command::StopVm { epoch, .. } if *epoch == p2_epoch),
+    );
+    let p2 = finish_effect(&p2, p2_stop);
+    let paused = step(
+        &p2,
+        ControllerInput::Publication(PublicationInput::Paused(live_binding.sandbox, p2_target)),
+    );
+    let cleaned = cleanup(&paused, live_binding);
+    let released = release(&cleaned, 0, live_binding);
+    let killed = step(
+        &released,
+        ControllerInput::Request(Request::Kill(KillRequest {
+            actor: Actor::Tenant(OWNER),
+            sandbox: live_binding.sandbox,
+            operation: OperationId(12),
+        })),
+    );
+    let basis2 = ReleasedExecution {
+        key: OperationKey {
+            sandbox: live_binding.sandbox,
+            operation: OperationId(12),
+        },
+        epoch: killed.sandbox_record(live_binding.sandbox).unwrap().epoch,
+        position: HostSlotId(0),
+        expected_previous: None,
+        binding: live_binding,
+        release_input_sequence: 1,
+    };
+    assert!(valid_basis(&killed, basis2));
+    let closed2 = step(
+        &killed,
+        ControllerInput::Maintenance(MaintenanceInput::CloseReleasedExecution(basis2)),
+    );
+    let destroyed2 = step(
+        &closed2,
+        ControllerInput::Publication(PublicationInput::Destroyed(live_binding.sandbox)),
+    );
+    assert_eq!(
+        destroyed2
+            .sandbox_record(live_binding.sandbox)
+            .unwrap()
+            .phase,
+        Phase::Destroyed
+    );
+}

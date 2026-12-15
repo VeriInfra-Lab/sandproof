@@ -103,10 +103,19 @@ def ValidateRetirementManifestIff : Prop :=
          facts.files_empty = true ∧
          facts.has_process = false ∧
          facts.uplink_intent = false) ∧
+       (facts.has_private_netns = false →
+         facts.has_network_or_uplink_file = false ∧
+         facts.has_namespace = false ∧
+         facts.unlaunched_network_absence = false ∧
+         facts.uplink_intent = false) ∧
+       (facts.uplink_intent = false →
+         facts.has_uplink_prepared_file = false) ∧
        (facts.has_process = true →
          facts.process_resource_id_matches = true ∧
          facts.process_pid ≠ 0#u32 ∧
-         facts.process_start_time_ticks ≠ 0#u64))
+         facts.process_pid.val ≤ 2147483647 ∧
+         facts.process_start_time_ticks ≠ 0#u64 ∧
+         facts.process_boot_id_valid = true))
 
 /-- Physical path check rejects any live VM process, non-absent jail, remaining
 private netns or cgroup path, or remaining uplink resources. -/

@@ -56,15 +56,20 @@ pub(crate) const BUNDLE_CACHE_CAPACITY: usize = 64;
 #[derive(Clone)]
 pub(super) struct CachedBundle {
     pub(super) directory_key: [u8; 32],
+    pub(super) digest_scheme: DigestScheme,
     pub(super) files: Vec<(FileStamp, SnapshotFileMeasurement)>,
 }
 
 impl CachedBundle {
     fn find(
         &self,
+        scheme: DigestScheme,
         artifact: SnapshotArtifact,
         stamp: &FileStamp,
     ) -> Option<SnapshotFileMeasurement> {
+        if self.digest_scheme != scheme {
+            return None;
+        }
         self.files
             .iter()
             .find(|(previous, measurement)| previous == stamp && measurement.artifact == artifact)
@@ -81,6 +86,7 @@ pub(crate) struct BundleMeasurements {
     entries: VecDeque<CachedBundle>,
     epoch: u64,
     failed_epochs: VecDeque<([u8; 32], u64)>,
+    min_evicted_failed_epoch: u64,
 }
 
 impl BundleMeasurements {
@@ -90,6 +96,7 @@ impl BundleMeasurements {
             entries: VecDeque::with_capacity(BUNDLE_CACHE_CAPACITY),
             epoch: 0,
             failed_epochs: VecDeque::with_capacity(BUNDLE_CACHE_CAPACITY),
+            min_evicted_failed_epoch: 0,
         }
     }
 
@@ -101,26 +108,20 @@ impl BundleMeasurements {
     }
 
     pub(super) fn evict_key(&mut self, directory_key: [u8; 32]) {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|entry| entry.directory_key == directory_key)
-        {
-            self.entries.remove(pos);
-        }
+        self.entries
+            .retain(|entry| entry.directory_key != directory_key);
         self.sync_mru_key();
     }
 
     fn insert_mru(
         &mut self,
         directory_key: [u8; 32],
+        digest_scheme: DigestScheme,
         files: Vec<(FileStamp, SnapshotFileMeasurement)>,
     ) {
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .position(|entry| entry.directory_key == directory_key)
-        {
+        if let Some(pos) = self.entries.iter().position(|entry| {
+            entry.directory_key == directory_key && entry.digest_scheme == digest_scheme
+        }) {
             self.entries.remove(pos);
         }
         if self.entries.len() >= BUNDLE_CACHE_CAPACITY {
@@ -128,6 +129,7 @@ impl BundleMeasurements {
         }
         self.entries.push_back(CachedBundle {
             directory_key,
+            digest_scheme,
             files,
         });
         self.directory_key = directory_key;
@@ -136,6 +138,7 @@ impl BundleMeasurements {
     fn take_for_open(
         slot: &Mutex<Option<Self>>,
         directory_key: [u8; 32],
+        digest_scheme: DigestScheme,
         source: Measurements<'_>,
     ) -> Result<(Option<CachedBundle>, u64), RuntimeError> {
         let mut guard = slot
@@ -147,7 +150,9 @@ impl BundleMeasurements {
         let removed = cache
             .entries
             .iter()
-            .position(|entry| entry.directory_key == directory_key)
+            .position(|entry| {
+                entry.directory_key == directory_key && entry.digest_scheme == digest_scheme
+            })
             .and_then(|pos| cache.entries.remove(pos));
         cache.sync_mru_key();
         let start_epoch = cache.epoch;
@@ -164,13 +169,9 @@ impl BundleMeasurements {
             return;
         };
         let cache = guard.get_or_insert_with(Self::new);
-        if let Some(pos) = cache
+        cache
             .entries
-            .iter()
-            .position(|entry| entry.directory_key == directory_key)
-        {
-            cache.entries.remove(pos);
-        }
+            .retain(|entry| entry.directory_key != directory_key);
         cache.epoch = cache.epoch.saturating_add(1);
         let failure_epoch = cache.epoch;
         if let Some(pos) = cache
@@ -180,8 +181,10 @@ impl BundleMeasurements {
         {
             cache.failed_epochs.remove(pos);
         }
-        if cache.failed_epochs.len() >= BUNDLE_CACHE_CAPACITY {
-            cache.failed_epochs.pop_front();
+        if cache.failed_epochs.len() >= BUNDLE_CACHE_CAPACITY
+            && let Some((_, evicted_epoch)) = cache.failed_epochs.pop_front()
+        {
+            cache.min_evicted_failed_epoch = cache.min_evicted_failed_epoch.max(evicted_epoch);
         }
         cache
             .failed_epochs
@@ -192,6 +195,7 @@ impl BundleMeasurements {
     pub(super) fn record_success(
         slot: &Mutex<Option<Self>>,
         directory_key: [u8; 32],
+        digest_scheme: DigestScheme,
         files: Vec<(FileStamp, SnapshotFileMeasurement)>,
         start_epoch: Option<u64>,
     ) -> Result<(), RuntimeError> {
@@ -205,10 +209,15 @@ impl BundleMeasurements {
             .filter(|(key, _)| *key == directory_key)
             .map(|(_, failed_at)| *failed_at)
             .max();
-        if !crate::snapshot_policy::cache_epoch_permits_install(start_epoch, latest_failed) {
+        let min_evicted =
+            (cache.min_evicted_failed_epoch > 0).then_some(cache.min_evicted_failed_epoch);
+        if !crate::snapshot_policy::cache_epoch_permits_install(
+            start_epoch,
+            latest_failed.or(min_evicted),
+        ) {
             return Ok(());
         }
-        cache.insert_mru(directory_key, files);
+        cache.insert_mru(directory_key, digest_scheme, files);
         Ok(())
     }
 }
@@ -425,9 +434,13 @@ impl SnapshotStore {
         limits: BundleReadLimits,
         scheme: DigestScheme,
     ) -> Result<SnapshotBundle, RuntimeError> {
-        self.open_bundle_with_batch(directory_key, limits, Measurements::Cache, |items| {
-            measure_uncached_parallel_with_scheme(items, scheme)
-        })
+        self.open_bundle_with_batch(
+            directory_key,
+            limits,
+            scheme,
+            Measurements::Cache,
+            |items| measure_uncached_parallel_with_scheme(items, scheme),
+        )
     }
 
     pub(crate) fn open_bundle_after_capture(
@@ -441,15 +454,20 @@ impl SnapshotStore {
             && let Ok(bundle) = self.open_bundle_with_batch(
                 directory_key,
                 limits,
+                scheme,
                 Measurements::Live(handoff),
                 |items| measure_uncached_parallel_with_scheme(items, scheme),
             )
         {
             return Ok(bundle);
         }
-        self.open_bundle_with_batch(directory_key, limits, Measurements::Fresh, |items| {
-            measure_uncached_parallel_with_scheme(items, scheme)
-        })
+        self.open_bundle_with_batch(
+            directory_key,
+            limits,
+            scheme,
+            Measurements::Fresh,
+            |items| measure_uncached_parallel_with_scheme(items, scheme),
+        )
     }
 
     #[cfg(test)]
@@ -492,7 +510,7 @@ impl SnapshotStore {
         )
             -> Result<(SnapshotFileMeasurement, FileStamp), RuntimeError>,
     ) -> Result<SnapshotBundle, RuntimeError> {
-        self.open_bundle_with_batch(directory_key, limits, source, |items| {
+        self.open_bundle_with_batch(directory_key, limits, self.digest_scheme, source, |items| {
             items
                 .iter_mut()
                 .map(|(artifact, file)| measure_file(file, *artifact))
@@ -504,6 +522,7 @@ impl SnapshotStore {
         &self,
         directory_key: [u8; 32],
         limits: BundleReadLimits,
+        scheme: DigestScheme,
         source: Measurements<'_>,
         measure_batch: impl FnOnce(
             &mut [(SnapshotArtifact, &mut File)],
@@ -513,11 +532,16 @@ impl SnapshotStore {
         // Consume any cached entry for this key before dropping the lock so
         // every error leaves this key invalidated and an older concurrent open
         // cannot reinstall a result after another open failed.
-        let (cached, start_epoch) =
-            BundleMeasurements::take_for_open(&self.verified_bundle, directory_key, source)?;
+        let (cached, start_epoch) = BundleMeasurements::take_for_open(
+            &self.verified_bundle,
+            directory_key,
+            scheme,
+            source,
+        )?;
         let result = self.open_bundle_inner(
             directory_key,
             limits,
+            scheme,
             source,
             cached.as_ref(),
             measure_batch,
@@ -532,6 +556,7 @@ impl SnapshotStore {
                 BundleMeasurements::record_success(
                     &self.verified_bundle,
                     directory_key,
+                    scheme,
                     files,
                     Some(start_epoch),
                 )?;
@@ -548,6 +573,7 @@ impl SnapshotStore {
         &self,
         directory_key: [u8; 32],
         limits: BundleReadLimits,
+        scheme: DigestScheme,
         source: Measurements<'_>,
         cached: Option<&CachedBundle>,
         measure_batch: impl FnOnce(
@@ -612,7 +638,7 @@ impl SnapshotStore {
                 ))
             } else {
                 cached
-                    .and_then(|entry| entry.find(artifact, &stamp))
+                    .and_then(|entry| entry.find(scheme, artifact, &stamp))
                     .map(|measurement| (measurement, stamp))
             };
             opened_files.push((artifact, file));
@@ -776,7 +802,11 @@ impl SnapshotBundle {
             &self.directory,
         )?;
         let directory = self.directory.metadata()?;
-        if directory.uid() != self.owner || directory.mode() & 0o777 != 0o500 {
+        if !crate::snapshot_policy::accepts_sealed_bundle_dir(
+            directory.uid(),
+            directory.mode(),
+            self.owner,
+        ) {
             return Err(invalid("bundle directory changed"));
         }
         names_only(&self.directory)?;

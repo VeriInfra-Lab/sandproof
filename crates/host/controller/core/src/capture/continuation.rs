@@ -900,6 +900,40 @@ pub(crate) fn historical_freeze_after_continue(world: &World, command: &Command)
             })
     })
 }
+pub(crate) fn historical_activation_before_later_freeze(
+    world: &World,
+    sandbox: crate::SandboxId,
+    epoch: Epoch,
+    generation: Generation,
+    vm: VmId,
+) -> bool {
+    let Some(machine) = world.vm_record(vm) else {
+        return false;
+    };
+    if machine.sandbox != sandbox
+        || machine.generation != generation
+        || machine.status != VmStatus::Frozen
+    {
+        return false;
+    }
+    world.effects.entries().iter().any(|(id, status)| {
+        matches!(
+            id.command(),
+            Command::FreezeVm {
+                sandbox: s,
+                epoch: later_epoch,
+                generation: g,
+                vm: v,
+            } if *s == sandbox && *later_epoch > epoch && *g == generation && *v == vm
+        ) && matches!(
+            status,
+            EffectStatus::Dispatched
+                | EffectStatus::OutcomeUnknown
+                | EffectStatus::Acknowledged(EffectOutcome::Succeeded(_))
+        )
+    })
+}
+
 /// Exact possible execution after Destroy remains accountable against the old
 /// plan; it never authorizes a late continuation publication or a new dispatch.
 pub(crate) fn activation_bound_in_current_abort(world: &World, effect: &EffectId) -> bool {

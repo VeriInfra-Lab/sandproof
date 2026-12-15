@@ -113,7 +113,7 @@ fn lifecycle_lost_actual_cas_reply_fences_every_projection_and_recovers_same_key
     let fixture = Engine::new();
     let proxy = ReplyLoss::new(fixture.address);
     let mut authority = initialize(&fixture, proxy.address);
-    proxy.lose_after(0);
+    proxy.lose_after(1);
     assert_eq!(
         authority.accept_lifecycle(&"1".try_into().unwrap(), &input("1"), 10),
         Err(AuthorityError::Store(StoreError::OutcomeUnknown))
@@ -145,7 +145,7 @@ fn lifecycle_changed_full_input_never_commits_and_corrupt_or_missing_block_never
     authority
         .accept_lifecycle(&"1".try_into().unwrap(), &input("1"), 10)
         .unwrap();
-    let revision = fixture.revision();
+    let before = fixture.durable_block();
     let mut wrong = input("1");
     let LifecycleSubmission::Create { parameters, .. } = &mut wrong else {
         unreachable!()
@@ -157,7 +157,7 @@ fn lifecycle_changed_full_input_never_commits_and_corrupt_or_missing_block_never
             sandproof_center_core::DecisionError::Conflict
         ))
     );
-    assert_eq!(fixture.revision(), revision);
+    assert_eq!(fixture.durable_block().1, before.1);
     fixture.field("payload", b"corrupted");
     assert!(authority.lifecycle_dispatch_batch().is_err());
     assert!(
@@ -177,6 +177,64 @@ fn lifecycle_changed_full_input_never_commits_and_corrupt_or_missing_block_never
             fixture.lease()
         ),
         Err(StoreError::Missing)
+    ));
+}
+
+#[test]
+fn recover_enforces_permits_attach_before_reaffirm() {
+    let fixture = Engine::new();
+    let proxy = ReplyLoss::new(fixture.address);
+    let mut authority = initialize(&fixture, proxy.address);
+    proxy.lose_after(0);
+    assert_eq!(
+        authority.snapshot(),
+        Err(AuthorityError::Store(StoreError::OutcomeUnknown))
+    );
+    let mut oversized_value = serde_json::to_value(configured()).unwrap();
+    oversized_value["bounds"]["max_sandboxes"] = 8.into();
+    let oversized: CenterState = serde_json::from_value(oversized_value).unwrap();
+    assert!(oversized.is_valid());
+    let encoded = serde_json::to_vec(&oversized).unwrap();
+    assert!(encoded.len() <= configured().required_authority_bytes());
+    assert!(oversized.required_authority_bytes() > configured().required_authority_bytes());
+    fixture.field("payload", encoded);
+    let revision_before = fixture.revision();
+    assert_eq!(
+        authority.recover(),
+        Err(AuthorityError::Store(StoreError::Configuration))
+    );
+    assert_eq!(fixture.revision(), revision_before);
+}
+
+#[test]
+fn accept_lifecycle_reaffirms_before_decision_like_sibling_methods() {
+    let fixture = Engine::new();
+    let state = configured();
+    let config = Engine::config(state.required_authority_bytes())
+        .with_health_check_ttl(Duration::ZERO)
+        .unwrap();
+    let mut authority = center_authority_with_config(&fixture, fixture.address, config, &state);
+    authority
+        .accept_lifecycle(&"1".try_into().unwrap(), &input("1"), 10)
+        .unwrap();
+    let _: () = redis::cmd("CONFIG")
+        .arg("SET")
+        .arg("maxmemory")
+        .arg(1)
+        .query(&mut connect(fixture.address))
+        .unwrap();
+    let mut wrong = input("1");
+    let LifecycleSubmission::Create { parameters, .. } = &mut wrong else {
+        unreachable!()
+    };
+    parameters.timeout_ms += 1;
+    assert_eq!(
+        authority.accept_lifecycle(&"1".try_into().unwrap(), &wrong, 10),
+        Err(AuthorityError::Store(StoreError::Configuration))
+    );
+    assert!(matches!(
+        authority.state(),
+        Err(AuthorityError::RecoveryRequired)
     ));
 }
 

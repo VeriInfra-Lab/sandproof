@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// Command-specific component evidence; never used as production observation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct TestHostEvidence {
+pub(crate) struct TestHostEvidence {
     resource: sandproof_protocol::ResourceRef,
     command: core::Command,
 }
@@ -27,7 +27,7 @@ impl HostEvidence for TestHostEvidence {
     clippy::unnecessary_wraps,
     reason = "same worker signature as original workflow"
 )]
-pub(super) fn worker(
+pub(crate) fn worker(
     action: &WorkAction<core::EffectId>,
 ) -> Result<WorkReceipt<TestHostEvidence>, WorkerTransportError> {
     Ok(WorkReceipt {

@@ -43,6 +43,78 @@ pub fn valid_basis(world: &World, basis: ReleasedExecution) -> bool {
         && remaining_effects_closed(world, basis)
 }
 
+fn expected_previous_valid(expected: Option<VmId>, current: VmId) -> bool {
+    match expected {
+        Some(old) => old.0 < current.0,
+        None => true,
+    }
+}
+
+fn released_operation_row_ok(
+    row: &crate::SandboxRecord,
+    operation: crate::Operation,
+    ledger: &crate::OperationLedgerRecord,
+    basis: ReleasedExecution,
+) -> bool {
+    let before = row.phase == Phase::Revoking
+        && matches!(
+            operation.status,
+            OperationStatus::Pending | OperationStatus::OutcomeUnknown
+        )
+        && ledger.result.is_none();
+    let after = row.phase == Phase::Destroyed
+        && operation.status == OperationStatus::Succeeded
+        && ledger.result == Some(OperationResult::Destroyed);
+    (before || after)
+        && row.terminal
+        && row.owner == basis.binding.owner
+        && row.generation == basis.binding.generation
+        && basis.binding.sandbox == basis.key.sandbox
+        && row.epoch == basis.epoch
+        && row.current_vm.is_none()
+        && row.net_slot.is_none()
+        && row.desired == Authority::Closed
+        && row.effective == Authority::Closed
+}
+
+fn released_operation_ledger_ok(
+    operation: crate::Operation,
+    ledger: &crate::OperationLedgerRecord,
+    basis: ReleasedExecution,
+) -> bool {
+    operation.id == basis.key.operation
+        && operation.kind == OperationKind::Kill
+        && operation.epoch == basis.epoch
+        && ledger.operation == operation
+        && ledger.sandbox == basis.key.sandbox
+        && ledger.input
+            == (OperationInput::Kill {
+                generation: basis.binding.generation,
+            })
+}
+
+fn released_operation_plan_ok(
+    plan: &crate::OperationPlan,
+    max_host_slots: u64,
+    basis: ReleasedExecution,
+) -> bool {
+    let header_ok = plan.key == basis.key
+        && plan.epoch == basis.epoch
+        && plan.sealed
+        && plan.generation == basis.binding.generation
+        && plan.capture.is_none()
+        && plan.vm.is_none()
+        && plan.slot.is_none()
+        && plan.restore_from.is_none()
+        && plan.target_snapshot.is_none();
+    header_ok
+        && basis.release_input_sequence != 0
+        && basis.position.0 < max_host_slots
+        && expected_previous_valid(basis.expected_previous, basis.binding.vm)
+        && plan.stop_vms.contains(&basis.binding.vm)
+        && plan.close_slots.contains(&basis.binding.network)
+}
+
 fn current_operation_valid(world: &World, basis: ReleasedExecution) -> bool {
     let Some(row) = world.sandbox_record(basis.key.sandbox) else {
         return false;
@@ -59,54 +131,31 @@ fn current_operation_valid(world: &World, basis: ReleasedExecution) -> bool {
     let Some(state) = world.maintenance_state() else {
         return false;
     };
-    let before = row.phase == Phase::Revoking
-        && matches!(
-            operation.status,
-            OperationStatus::Pending | OperationStatus::OutcomeUnknown
-        )
-        && ledger.result.is_none();
-    let after = row.phase == Phase::Destroyed
-        && operation.status == OperationStatus::Succeeded
-        && ledger.result == Some(OperationResult::Destroyed);
-    if !(before || after)
-        || !row.terminal
-        || row.owner != basis.binding.owner
-        || row.generation != basis.binding.generation
-        || basis.binding.sandbox != basis.key.sandbox
-        || row.epoch != basis.epoch
-        || row.current_vm.is_some()
-        || row.net_slot.is_some()
-        || row.desired != Authority::Closed
-        || row.effective != Authority::Closed
-        || operation.id != basis.key.operation
-        || operation.kind != OperationKind::Kill
-        || operation.epoch != basis.epoch
-        || ledger.operation != operation
-        || ledger.sandbox != basis.key.sandbox
-        || ledger.input
-            != (OperationInput::Kill {
-                generation: basis.binding.generation,
-            })
-        || plan.key != basis.key
-        || plan.epoch != basis.epoch
-        || !plan.sealed
-        || plan.generation != basis.binding.generation
-        || plan.capture.is_some()
-        || plan.vm.is_some()
-        || plan.slot.is_some()
-        || plan.restore_from.is_some()
-        || plan.target_snapshot.is_some()
-        || basis.release_input_sequence == 0
-        || basis.position.0 >= state.max_host_slots
-        || basis
-            .expected_previous
-            .is_some_and(|old| old >= basis.binding.vm)
-        || !plan.stop_vms.contains(&basis.binding.vm)
-        || !plan.close_slots.contains(&basis.binding.network)
-    {
+    released_operation_row_ok(row, operation, ledger, basis)
+        && released_operation_ledger_ok(operation, ledger, basis)
+        && released_operation_plan_ok(plan, state.max_host_slots, basis)
+}
+
+fn released_vm_ok(world: &World, row: &crate::SandboxRecord, basis: ReleasedExecution) -> bool {
+    let Some(vm) = world.vm_record(basis.binding.vm) else {
         return false;
-    }
-    true
+    };
+    vm.owner == row.owner
+        && vm.sandbox == basis.key.sandbox
+        && vm.generation == row.generation
+        && vm.status == VmStatus::Reclaimed
+}
+
+fn released_slot_ok(world: &World, row: &crate::SandboxRecord, basis: ReleasedExecution) -> bool {
+    let Some(slot) = world.slot_record(basis.binding.network) else {
+        return false;
+    };
+    slot.owner == row.owner
+        && slot.sandbox == basis.key.sandbox
+        && slot.generation == row.generation
+        && slot.vm == basis.binding.vm
+        && slot.reclaimed
+        && !slot.active
 }
 
 fn released_resources_valid(world: &World, basis: ReleasedExecution) -> bool {
@@ -119,36 +168,18 @@ fn released_resources_valid(world: &World, basis: ReleasedExecution) -> bool {
     let Some(source) = row.durable_snapshot else {
         return false;
     };
-    if world.vm_record(basis.binding.vm).is_none_or(|vm| {
-        vm.owner != row.owner
-            || vm.sandbox != basis.key.sandbox
-            || vm.generation != row.generation
-            || vm.status != VmStatus::Reclaimed
-    }) || world.slot_record(basis.binding.network).is_none_or(|slot| {
-        slot.owner != row.owner
-            || slot.sandbox != basis.key.sandbox
-            || slot.generation != row.generation
-            || slot.vm != basis.binding.vm
-            || !slot.reclaimed
-            || slot.active
-    }) || super::unload_history::completed_pause_epoch(world, basis.binding, basis.epoch, source)
-        .is_none()
+    if !released_vm_ok(world, row, basis)
+        || !released_slot_ok(world, row, basis)
+        || super::unload_history::completed_pause_epoch(world, basis.binding, basis.epoch, source)
+            .is_none()
     {
         return false;
     }
     let resources = world.resource_index(basis.key.sandbox);
     if plan.stop_vms != resources.vms
         || plan.close_slots != resources.slots
-        || resources.vms.iter().any(|id| {
-            world
-                .vm_record(*id)
-                .is_none_or(|v| v.status != VmStatus::Reclaimed)
-        })
-        || resources.slots.iter().any(|id| {
-            world
-                .slot_record(*id)
-                .is_none_or(|s| !s.reclaimed || s.active)
-        })
+        || !all_vms_reclaimed(world, &resources.vms)
+        || !all_slots_reclaimed_inactive(world, &resources.slots)
         || !crate::publication::indexed_stops_succeeded(world, basis.key.sandbox)
     {
         return false;
@@ -156,41 +187,89 @@ fn released_resources_valid(world: &World, basis: ReleasedExecution) -> bool {
     true
 }
 
-fn remaining_effects_closed(world: &World, basis: ReleasedExecution) -> bool {
-    // Only this exact metadata-only terminal fence may be unresolved. No
-    // physical action from an older or newer execution is discharged here.
-    let command = basis.command();
-    world.effect_ids().iter().all(|id| {
-        if id.command().sandbox() != basis.key.sandbox {
-            return true;
-        }
-        let Some(logical) = world.logical_effect(&id.logical) else {
+fn all_vms_reclaimed(world: &World, vms: &[VmId]) -> bool {
+    let mut index = 0;
+    while index < vms.len() {
+        let Some(vm) = world.vm_record(vms[index]) else {
             return false;
         };
-        if *id.command() == command {
-            logical.origin == EffectOrigin::Operation(basis.key)
-                && logical.current_attempt == id.attempt
-                && matches!(
-                    world.effect_status(id),
-                    Some(
-                        EffectStatus::Committed
-                            | EffectStatus::Dispatched
-                            | EffectStatus::OutcomeUnknown
-                    )
-                )
-                && (logical.result.is_none()
-                    || logical.result == Some(LogicalEffectResult::ReleasedExecution(basis)))
-        } else {
-            !matches!(
+        if vm.status != VmStatus::Reclaimed {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn all_slots_reclaimed_inactive(world: &World, slots: &[crate::NetSlotId]) -> bool {
+    let mut index = 0;
+    while index < slots.len() {
+        let Some(slot) = world.slot_record(slots[index]) else {
+            return false;
+        };
+        if !slot.reclaimed || slot.active {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn effect_closed_for_basis(world: &World, basis: ReleasedExecution, id: &EffectId) -> bool {
+    if id.command().sandbox() != basis.key.sandbox {
+        return true;
+    }
+    let Some(logical) = world.logical_effect(&id.logical) else {
+        return false;
+    };
+    if id.attempt > logical.current_attempt {
+        return false;
+    }
+    if id.attempt < logical.current_attempt {
+        return matches!(
+            world.effect_status(id),
+            Some(EffectStatus::Acknowledged(crate::EffectOutcome::Failed(failure)))
+                if failure.retryable()
+        );
+    }
+    if *id.command() == basis.command() {
+        logical.origin == EffectOrigin::Operation(basis.key)
+            && matches!(
                 world.effect_status(id),
-                None | Some(
+                Some(
                     EffectStatus::Committed
                         | EffectStatus::Dispatched
                         | EffectStatus::OutcomeUnknown
                 )
-            ) && logical.result.is_some()
+            )
+            && (logical.result.is_none()
+                || logical.result == Some(LogicalEffectResult::ReleasedExecution(basis)))
+    } else {
+        let obsolete_committed = world.effect_status(id) == Some(EffectStatus::Committed)
+            && crate::capture::continuation::capture_dispatch_permanently_revoked(world, id)
+            && logical.result.is_none();
+        let closed_ordinary = !matches!(
+            world.effect_status(id),
+            None | Some(
+                EffectStatus::Committed | EffectStatus::Dispatched | EffectStatus::OutcomeUnknown
+            )
+        ) && logical.result.is_some();
+        obsolete_committed || closed_ordinary
+    }
+}
+
+fn remaining_effects_closed(world: &World, basis: ReleasedExecution) -> bool {
+    // Only this exact metadata-only terminal fence may be unresolved. No
+    // physical action from an older or newer execution is discharged here.
+    let effects = world.effect_ids();
+    let mut index = 0;
+    while index < effects.len() {
+        if !effect_closed_for_basis(world, basis, &effects[index]) {
+            return false;
         }
-    })
+        index += 1;
+    }
+    true
 }
 
 #[must_use]

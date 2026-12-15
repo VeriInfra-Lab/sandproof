@@ -32,24 +32,11 @@ fn require_source(
     record: &ProcessRecord,
     expected: &RuntimeProcessIdentity,
 ) -> Result<(), RuntimeError> {
-    expected.validate_fields()?;
+    let expected_valid = expected.validate_fields().is_ok();
     let source = record.source_identity()?;
-    if !accepts_stop_source_identity(
-        true,
-        source.pid,
-        source.start_time_ticks,
-        expected.pid,
-        expected.start_time_ticks,
-        source.boot_id == expected.boot_id,
-        true,
-    ) {
-        return Err(RuntimeError::IdentityMismatch(
-            "stop original process binding",
-        ));
-    }
     let host_boot = super::helper_gate::boot_id()?;
     if !accepts_stop_source_identity(
-        true,
+        expected_valid,
         source.pid,
         source.start_time_ticks,
         expected.pid,
@@ -57,28 +44,56 @@ fn require_source(
         source.boot_id == expected.boot_id,
         host_boot == expected.boot_id,
     ) {
-        return Err(RuntimeError::IdentityMismatch(
-            "stop original host boot changed",
-        ));
+        let message = if expected_valid
+            && source.pid == expected.pid
+            && source.start_time_ticks == expected.start_time_ticks
+            && source.boot_id == expected.boot_id
+        {
+            "stop original host boot changed"
+        } else {
+            "stop original process binding"
+        };
+        return Err(RuntimeError::IdentityMismatch(message));
     }
     Ok(())
 }
 
+fn stop_verified_pidfd(
+    record: &ProcessRecord,
+    pidfd: &std::os::fd::OwnedFd,
+    mut send_signal: impl FnMut(&std::os::fd::OwnedFd, Signal) -> Result<(), rustix::io::Errno>,
+    mut wait_exit: impl FnMut(&std::os::fd::OwnedFd, Duration) -> Result<bool, RuntimeError>,
+) -> Result<Observation, RuntimeError> {
+    match send_signal(pidfd, Signal::TERM) {
+        Ok(()) => {}
+        Err(rustix::io::Errno::SRCH) if wait_exit(pidfd, Duration::ZERO)? => {
+            return Ok(exited(record));
+        }
+        Err(error) => return Err(errno_to_io(error).into()),
+    }
+    if !wait_exit(pidfd, TERM_GRACE)? {
+        match send_signal(pidfd, Signal::KILL) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::SRCH) if wait_exit(pidfd, Duration::ZERO)? => {
+                return Ok(exited(record));
+            }
+            Err(error) => return Err(errno_to_io(error).into()),
+        }
+        if !wait_exit(pidfd, STOP_TIMEOUT)? {
+            return Err(RuntimeError::TimedOut("exact VM process exit"));
+        }
+    }
+    Ok(exited(record))
+}
+
 pub(super) fn stop_record(record: &ProcessRecord) -> Result<Observation, RuntimeError> {
     if let Some(pidfd) = verified_process(record)? {
-        pidfd_send_signal(&pidfd, Signal::TERM).map_err(errno_to_io)?;
-        if !wait_pidfd_exit(&pidfd, TERM_GRACE)? {
-            match pidfd_send_signal(&pidfd, Signal::KILL) {
-                Ok(()) => {}
-                Err(rustix::io::Errno::SRCH) if wait_pidfd_exit(&pidfd, Duration::ZERO)? => {
-                    return Ok(exited(record));
-                }
-                Err(error) => return Err(errno_to_io(error).into()),
-            }
-            if !wait_pidfd_exit(&pidfd, STOP_TIMEOUT)? {
-                return Err(RuntimeError::TimedOut("exact VM process exit"));
-            }
-        }
+        return stop_verified_pidfd(
+            record,
+            &pidfd,
+            |fd, sig| pidfd_send_signal(fd, sig),
+            wait_pidfd_exit,
+        );
     }
     Ok(exited(record))
 }

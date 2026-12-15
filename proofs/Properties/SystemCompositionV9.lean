@@ -307,6 +307,7 @@ scheduler abort-dispatch guards (`L3:KernelProved`, 0 external axioms). -/
     "unit:controller_core::state_machine#handle_publish_paused_contract",
     "unit:controller_core::state_machine#publish_destroyed_closure_guard_rejects_unclosed",
     "unit:controller_core::state_machine#publish_destroyed_marks_destroyed_terminal_and_closed",
+    "unit:controller_core::state_machine#handle_publish_destroyed_contract",
     "unit:controller_core::state_machine#handle_publish_failure_contract",
     "unit:controller_core::state_machine#not_current_vm_check_iff",
     "unit:controller_core::state_machine#not_current_slot_check_iff",
@@ -324,6 +325,7 @@ def V9ControllerStateMachineSafety : Prop :=
   HandlePublishPausedContract ∧
   PublishDestroyedClosureGuardRejectsUnclosed ∧
   PublishDestroyedMarksDestroyedTerminalAndClosed ∧
+  HandlePublishDestroyedContract ∧
   HandlePublishFailureContract ∧
   NotCurrentVmCheckIff ∧
   NotCurrentSlotCheckIff ∧
@@ -341,6 +343,7 @@ theorem v9_controller_state_machine_safety_ok : V9ControllerStateMachineSafety :
    handle_publish_paused_contract_ok,
    publish_destroyed_closure_guard_rejects_unclosed_ok,
    publish_destroyed_marks_destroyed_terminal_and_closed_ok,
+   handle_publish_destroyed_contract_ok,
    handle_publish_failure_contract_ok,
    not_current_vm_check_iff_ok,
    not_current_slot_check_iff_ok,

@@ -129,7 +129,7 @@ pub(in crate::controller) fn stage_test_inputs(
     );
 }
 
-pub(in crate::controller) fn plan(id: &str, sequence: u64) -> HostCheckpointMaterialPlan {
+pub(crate) fn plan(id: &str, sequence: u64) -> HostCheckpointMaterialPlan {
     let deployment = sandproof_protocol::DeploymentId::try_from("deployment").unwrap();
     HostCheckpointMaterialPlan {
         operation: OperationKey {
@@ -1045,7 +1045,7 @@ fn source_space_error_keeps_original_reservation() {
     );
 }
 
-fn save_intent_for_plan(
+pub(crate) fn save_intent_for_plan(
     source: &HostCheckpointMaterialPlan,
     budget: u64,
 ) -> sandproof_protocol::checkpoint::host::SaveIntent {
@@ -2852,7 +2852,7 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
     }
 }
 
-fn material_version(
+pub(crate) fn material_version(
     plan: &HostCheckpointMaterialPlan,
     format: CheckpointMaterialFormat,
     runtime: &[u8],

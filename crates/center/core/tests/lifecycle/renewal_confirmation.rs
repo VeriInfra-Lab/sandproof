@@ -304,3 +304,231 @@ fn zero_is_a_real_removed_sample_and_new_optional_fields_are_not_missing_default
         .remove("previous_effective_end_at_ms");
     assert!(serde_json::from_value::<CenterState>(missing).is_err());
 }
+
+#[test]
+fn unload_unloaded_and_resume_survive_sdk_renewal_compaction() {
+    use sandproof_protocol::lifecycle::{
+        ContentDigest, CurrentReadyFacts, CurrentResumeReadiness, ResumeObservation,
+        UnloadObservation, UnloadOutcome, UnloadedFacts,
+    };
+
+    let (state, original) = running(8);
+    let owner = original.request.binding.key.owner.clone();
+    let session = original.request.binding.session.clone();
+    let (pending, v2) = renew(&state, &original, 150, 6, false, true);
+    let applied = apply(&pending, &original, &v2, 6150, 150);
+    let confirmed = applied
+        .confirm_lifecycle_renewal(&ack(&applied, &v2))
+        .unwrap();
+
+    let mut unload_sub = followup(&original, 2, false);
+    let LifecycleSubmission::Unload {
+        expected_version, ..
+    } = &mut unload_sub
+    else {
+        unreachable!()
+    };
+    *expected_version = v2.accepted_version;
+    let (unloading, v3) = confirmed
+        .accept_lifecycle(&owner, &unload_sub, 160)
+        .unwrap();
+    let LifecycleOperation::Unload {
+        source_incarnation,
+        capture,
+    } = v3.request.operation
+    else {
+        unreachable!()
+    };
+    let prior = unloading.sandboxes()[0].last_running().unwrap();
+    let unload_obs = UnloadObservation {
+        request: v3.clone(),
+        outcome: UnloadOutcome::Unloaded {
+            facts: UnloadedFacts {
+                source_incarnation,
+                capture,
+                manifest_digest: ContentDigest::from_sha256([7; 32]),
+                material_bytes: 7,
+                started_at_ms: prior.started_at_ms,
+                end_at_ms: prior.end_at_ms,
+                max_end_at_ms: prior.max_end_at_ms,
+                startup_deadline_ms: prior.startup_deadline_ms,
+            },
+        },
+    };
+    let unloaded = unloading
+        .accept_lifecycle_unload_observation(&unload_obs, 170)
+        .unwrap();
+
+    let mut resume_key = original.request.binding.key.clone();
+    resume_key.sequence = 3.try_into().unwrap();
+    let (resuming, v4) = unloaded
+        .accept_lifecycle(
+            &owner,
+            &LifecycleSubmission::Resume {
+                key: resume_key,
+                session: session.clone(),
+                expected_version: v3.accepted_version,
+            },
+            180,
+        )
+        .unwrap();
+    let resumed = resuming
+        .accept_lifecycle_resume_observation(&ResumeObservation {
+            request: v4.clone(),
+            current_request: v4,
+            readiness: CurrentResumeReadiness::Observed {
+                facts: CurrentReadyFacts {
+                    started_at_ms: prior.started_at_ms,
+                    end_at_ms: 6150,
+                    max_end_at_ms: prior.max_end_at_ms,
+                    startup_deadline_ms: prior.startup_deadline_ms,
+                    observed_at_ms: 185,
+                },
+            },
+        })
+        .unwrap();
+
+    let (pending_v5, v5) = renew(&resumed, &original, 190, 7, false, true);
+    let mut v5_obs = ResumeObservation {
+        request: resumed.sandboxes()[0]
+            .current_execution_origin()
+            .unwrap()
+            .clone(),
+        current_request: v5.clone(),
+        readiness: CurrentResumeReadiness::Observed {
+            facts: CurrentReadyFacts {
+                started_at_ms: prior.started_at_ms,
+                end_at_ms: 7190,
+                max_end_at_ms: prior.max_end_at_ms,
+                startup_deadline_ms: prior.startup_deadline_ms,
+                observed_at_ms: 190,
+            },
+        },
+    };
+    let applied_v5 = pending_v5
+        .accept_lifecycle_resume_observation(&v5_obs)
+        .unwrap();
+    let compacted = applied_v5
+        .confirm_lifecycle_renewal(&ack(&applied_v5, &v5))
+        .unwrap();
+    assert!(compacted.is_valid());
+    assert!(compacted.pending_lifecycle().is_empty());
+    assert_eq!(compacted.sandboxes()[0].compacted_sdk_through, Some(2));
+    assert_eq!(
+        compacted.sandboxes()[0]
+            .current_running()
+            .unwrap()
+            .end_at_ms,
+        7190
+    );
+    let roundtrip: CenterState =
+        serde_json::from_slice(&serde_json::to_vec(&compacted).unwrap()).unwrap();
+    assert!(roundtrip.is_valid());
+    assert_eq!(roundtrip, compacted);
+    v5_obs.readiness = CurrentResumeReadiness::Observed {
+        facts: CurrentReadyFacts {
+            started_at_ms: prior.started_at_ms,
+            end_at_ms: 7190,
+            max_end_at_ms: prior.max_end_at_ms,
+            startup_deadline_ms: prior.startup_deadline_ms,
+            observed_at_ms: 195,
+        },
+    };
+    assert_eq!(
+        compacted.accept_lifecycle_resume_observation(&v5_obs),
+        Ok(compacted.clone())
+    );
+}
+
+#[test]
+fn unload_original_continued_survives_sdk_renewal_compaction() {
+    use sandproof_protocol::lifecycle::{UnloadObservation, UnloadOutcome};
+
+    let (state, original) = running(8);
+    let owner = original.request.binding.key.owner.clone();
+    let (pending, v2) = renew(&state, &original, 150, 6, false, true);
+    let applied = apply(&pending, &original, &v2, 6150, 150);
+    let confirmed = applied
+        .confirm_lifecycle_renewal(&ack(&applied, &v2))
+        .unwrap();
+
+    let mut unload_sub = followup(&original, 2, false);
+    let LifecycleSubmission::Unload {
+        expected_version, ..
+    } = &mut unload_sub
+    else {
+        unreachable!()
+    };
+    *expected_version = v2.accepted_version;
+    let (unloading, v3) = confirmed
+        .accept_lifecycle(&owner, &unload_sub, 160)
+        .unwrap();
+    let mut continued_facts = unloading.sandboxes()[0].last_running().unwrap().clone();
+    continued_facts.observed_at_ms = 170;
+    let continued = unloading
+        .accept_lifecycle_unload_observation(
+            &UnloadObservation {
+                request: v3,
+                outcome: UnloadOutcome::OriginalContinued {
+                    facts: continued_facts,
+                },
+            },
+            170,
+        )
+        .unwrap();
+
+    let (pending_v4, v4) = renew(&continued, &original, 180, 7, false, true);
+    let applied_v4 = apply(&pending_v4, &original, &v4, 7180, 180);
+    let compacted = applied_v4
+        .confirm_lifecycle_renewal(&ack(&applied_v4, &v4))
+        .unwrap();
+    assert!(compacted.is_valid());
+    assert!(compacted.pending_lifecycle().is_empty());
+    assert_eq!(compacted.sandboxes()[0].compacted_sdk_through, Some(2));
+    assert_eq!(
+        compacted.sandboxes()[0]
+            .current_running()
+            .unwrap()
+            .end_at_ms,
+        7180
+    );
+    let roundtrip: CenterState =
+        serde_json::from_slice(&serde_json::to_vec(&compacted).unwrap()).unwrap();
+    assert!(roundtrip.is_valid());
+    assert_eq!(roundtrip, compacted);
+}
+
+#[test]
+fn pending_lifecycle_retains_unconfirmed_sdk_renewal_across_original_continued() {
+    use sandproof_protocol::lifecycle::{UnloadObservation, UnloadOutcome};
+
+    let (state, original) = running(8);
+    let owner = original.request.binding.key.owner.clone();
+    let (pending, sdk) = renew(&state, &original, 150, 6, false, true);
+    let applied = apply(&pending, &original, &sdk, 6150, 150);
+    assert_eq!(applied.sandboxes()[0].unconfirmed_sdk_renewal(), Some(&sdk));
+
+    let mut unload_sub = followup(&original, 2, false);
+    let LifecycleSubmission::Unload {
+        expected_version, ..
+    } = &mut unload_sub
+    else {
+        unreachable!()
+    };
+    *expected_version = sdk.accepted_version;
+    let (unloading, unload_intent) = applied.accept_lifecycle(&owner, &unload_sub, 160).unwrap();
+    let mut continued_facts = unloading.sandboxes()[0].last_running().unwrap().clone();
+    continued_facts.observed_at_ms = 170;
+    let continued = unloading
+        .accept_lifecycle_unload_observation(
+            &UnloadObservation {
+                request: unload_intent.clone(),
+                outcome: UnloadOutcome::OriginalContinued {
+                    facts: continued_facts,
+                },
+            },
+            170,
+        )
+        .unwrap();
+    assert_eq!(continued.pending_lifecycle(), vec![unload_intent]);
+}

@@ -201,3 +201,42 @@ fn conflicting_detached_lifetime_cannot_replace_the_saved_original() {
     assert_eq!(state.sandboxes()[0].current_running(), Some(&facts));
     assert_eq!(state.identity_frontiers(), (1, 1));
 }
+
+#[test]
+fn reconcile_superseded_during_record_does_not_abort_round_or_mask_refusal() {
+    let mut f = fixture();
+    Arc::get_mut(&mut f.app).unwrap().config.reply_timeout = Duration::from_secs(2);
+    let (entered, observed) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    *f.host.record_gate.lock().unwrap() = Some(NetworkGate {
+        entered,
+        release: resume,
+    });
+    let app = Arc::clone(&f.app);
+    let creator = std::thread::spawn(move || app.create("1", command()));
+    observed.recv_timeout(Duration::from_secs(2)).unwrap();
+    let intent = f.host.last.lock().unwrap().clone().unwrap();
+
+    // Concurrently commit CreateRefusal -> Destroy + Cleaned while record_lifecycle
+    // was in flight, so is_resumed_execution sees Busy instead of Create.
+    let refusal = CreateObservation {
+        request: intent.clone(),
+        current_request: intent,
+        historical_create_succeeded: false,
+        readiness: CurrentCreateReadiness::Refused {
+            reason: CreateRefusalReason::Capacity,
+        },
+    };
+    {
+        let mut auth = f.app.authority.lock().unwrap();
+        let destroy = auth.accept_lifecycle_create_refusal(&refusal).unwrap();
+        let terminal = TerminalLifecycleObservation {
+            request: destroy,
+            status: TerminalStatus::Cleaned,
+        };
+        auth.accept_lifecycle_terminal_observation(&terminal, f.clock.0.load(Ordering::SeqCst))
+            .unwrap();
+    }
+    release.send(()).unwrap();
+    assert_eq!(creator.join().unwrap(), Err(PortError::QuotaExceeded));
+}

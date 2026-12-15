@@ -422,6 +422,7 @@ impl<T: ControlState> RedisLedger<T> {
             .arg(expected.map_or(&[][..], |value| value.encoded.as_slice()));
         let query_code = self.query::<i64>(&mut command, deadline, Phase::Cas).ok();
         let post_health_ok = if query_code == Some(0) {
+            self.last_healthy_at = None;
             self.check_health(deadline).is_ok()
         } else {
             false

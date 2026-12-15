@@ -23,6 +23,7 @@ pub(super) struct Host {
     pub(super) terminals: Arc<Mutex<Vec<TerminalLifecycleObservation>>>,
     pub(super) fence_after_send: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub(super) gate: Arc<Mutex<Option<NetworkGate>>>,
+    pub(super) record_gate: Arc<Mutex<Option<NetworkGate>>>,
     pub(super) late_response: Arc<Mutex<Option<CreateObservation>>>,
     pub(super) late_terminal: Arc<Mutex<Option<TerminalLifecycleObservation>>>,
 }
@@ -49,6 +50,7 @@ impl Default for Host {
             terminals: Arc::new(Mutex::new(Vec::new())),
             fence_after_send: Arc::new(Mutex::new(None)),
             gate: Arc::new(Mutex::new(None)),
+            record_gate: Arc::new(Mutex::new(None)),
             late_response: Arc::new(Mutex::new(None)),
             late_terminal: Arc::new(Mutex::new(None)),
         }
@@ -118,12 +120,19 @@ impl HostPort for Host {
             })
             .max_by_key(|r| r.accepted_version)
             .unwrap();
-        Ok(RecordedLifecycleIntent {
+        let recorded = RecordedLifecycleIntent {
             intent: intent.clone(),
             current_session_version: latest.accepted_version,
             current: latest == intent,
             terminal: false,
-        })
+        };
+        drop(records);
+        let gate = self.record_gate.lock().unwrap().take();
+        if let Some(gate) = gate {
+            gate.entered.send(()).unwrap();
+            gate.release.recv().unwrap();
+        }
+        Ok(recorded)
     }
     fn observe_checkpoint_create(
         &self,

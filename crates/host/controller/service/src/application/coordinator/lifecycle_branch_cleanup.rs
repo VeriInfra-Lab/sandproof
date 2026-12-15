@@ -64,7 +64,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .and_then(|pins| pins.get(request.member.target.sandbox.as_str()))
                 .is_some_and(|pin| {
                     !pin.matches_restored_member(&request.member, target_incarnation)
-                        || !pin.drained()
+                        || !pin.routes_dropped()
                 })
             {
                 return Err(ApplicationError::Busy);

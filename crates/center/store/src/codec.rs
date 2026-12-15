@@ -39,8 +39,7 @@ impl Write for BoundedWriter {
 }
 
 pub(crate) fn encode<T: ControlState>(state: &T, limit: usize) -> Result<Vec<u8>, StoreError> {
-    state.check_supported_profiles()?;
-    encode_preconditions(true, state.is_valid())?;
+    encode_preconditions(state.check_supported_profiles().is_ok(), state.is_valid())?;
     let mut writer = BoundedWriter {
         bytes: Vec::new(),
         limit,

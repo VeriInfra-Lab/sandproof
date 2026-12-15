@@ -185,7 +185,9 @@ theorem normalized_renewal_end_clamped_ok :
     change ∃ req : Std.U128, UScalar.add i i2 = ok req ∧ req.val = i.val + i2.val
     simp only [UScalar.add]
     exact u128_tryMk_of_le (i.val + i2.val) hadd_bound
-  rcases hadd with ⟨req, hreq_eq, _⟩
+  rcases hadd with ⟨req, hreq_eq, hreq_val⟩
+  have hreq_eq_nat : req.val = now_ms.val + seconds.val * 1000 := by
+    rw [hreq_val, hi_val, hi2_val, hi1_val, h1000]
   rw [hi2_eq, bind_tc_ok, hreq_eq, bind_tc_ok]
   simp only [
     core.cmp.Ord.min.trait_default,
@@ -195,14 +197,18 @@ theorem normalized_renewal_end_clamped_ok :
     core.cmp.impls.PartialOrdU128.lt,
     bind_tc_ok]
   split_ifs with hlt
-  · have hle : i3.val ≤ UScalar.cMax .U64 := by
+  · have hlt_val : maximum_ms.val < now_ms.val + seconds.val * 1000 := by
+      simp only [decide_eq_true_eq] at hlt
+      omega
+    have hle : i3.val ≤ UScalar.cMax .U64 := by
       rw [hi3_val]
       exact hmax
     simp only [U64.Insts.CoreConvertTryFromU128TryFromIntError.try_from, hle, ↓reduceDIte,
       bind_tc_ok]
     refine ⟨Std.U64.ofNat i3.val hle, rfl, ?_⟩
     rw [u64_of_nat_val i3.val hle, hi3_val]
-  · have hreq_le : req.val ≤ i3.val := by
+    omega
+  · have hreq_le : now_ms.val + seconds.val * 1000 ≤ maximum_ms.val := by
       simp only [decide_eq_true_eq] at hlt
       omega
     have hle : req.val ≤ UScalar.cMax .U64 := by
@@ -210,7 +216,7 @@ theorem normalized_renewal_end_clamped_ok :
     simp only [U64.Insts.CoreConvertTryFromU128TryFromIntError.try_from, hle, ↓reduceDIte,
       bind_tc_ok]
     refine ⟨Std.U64.ofNat req.val hle, rfl, ?_⟩
-    rw [u64_of_nat_val req.val hle]
+    rw [u64_of_nat_val req.val hle, hreq_eq_nat]
     omega
 
 end Proofs.Units.CenterCore.Leaf

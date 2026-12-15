@@ -50,4 +50,81 @@ theorem compute_running_lifetime_missing_start_is_corrupt_ok :
     core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
     core.convert.FromSame.from, bind_tc_ok]
 
+@[qedup.proof of := ComputeRunningLifetimeCreateRejects]
+theorem compute_running_lifetime_create_rejects_ok :
+    ComputeRunningLifetimeCreateRejects := by
+  intro lifetime origin now_ms hStarted
+  refine ⟨?_, ?_, ?_⟩
+  · intro hBadClock
+    unfold compute_running_lifetime
+    rw [hStarted]
+    simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok]
+    by_cases hNeg : now_ms < 0#i64
+    · rw [if_pos hNeg]
+    · rw [if_neg hNeg]
+      by_cases hBeforeOrigin : now_ms < origin
+      · rw [if_pos hBeforeOrigin]
+      · rw [if_neg hBeforeOrigin]
+        have hWatchdog : now_ms ≥ lifetime.startup_deadline_ms := by
+          rcases hBadClock with h | h | h
+          · exact absurd h hNeg
+          · exact absurd h hBeforeOrigin
+          · exact h
+        rw [if_pos hWatchdog]
+  · intro hNonNeg hAfterOrigin hBeforeWatchdog hSubNone
+    unfold compute_running_lifetime
+    rw [hStarted]
+    simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok]
+    rw [if_neg hNonNeg, if_neg hAfterOrigin, if_neg hBeforeWatchdog]
+    rcases hSubNone with hSub1 | ⟨dur, hSub1, hSub2⟩
+    · rw [hSub1]
+      simp [lift, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+    · rw [hSub1, hSub2]
+      simp [lift, core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+  · intro dur maxDur hNonNeg hAfterOrigin hBeforeWatchdog hSub1 hSub2 hAddNone
+    unfold compute_running_lifetime
+    rw [hStarted]
+    simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok]
+    rw [if_neg hNonNeg, if_neg hAfterOrigin, if_neg hBeforeWatchdog]
+    rw [hSub1, hSub2]
+    rcases hAddNone with hAdd1 | ⟨newDl, hAdd1, hAdd2⟩
+    · simp [lift, hSub1, hSub2, hAdd1, core.option.Option.ok_or,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+    · simp [lift, hSub1, hSub2, hAdd1, hAdd2, core.option.Option.ok_or,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+
+@[qedup.proof of := ComputeRunningLifetimeCreateRefreshes]
+theorem compute_running_lifetime_create_refreshes_ok :
+    ComputeRunningLifetimeCreateRefreshes := by
+  intro lifetime origin now_ms dur maxDur newDl newMax hStarted
+    hNonNeg hAfterOrigin hBeforeWatchdog hSub1 hSub2 hAdd1 hAdd2
+  unfold compute_running_lifetime
+  rw [hStarted]
+  simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok]
+  rw [if_neg hNonNeg, if_neg hAfterOrigin, if_neg hBeforeWatchdog]
+  simp [lift, hSub1, hSub2, hAdd1, hAdd2, bind_tc_ok]
+
+@[qedup.proof of := ComputeRunningLifetimeRejectsPauseAndKill]
+theorem compute_running_lifetime_rejects_pause_and_kill_ok :
+    ComputeRunningLifetimeRejectsPauseAndKill := by
+  intro lifetime origin now_ms hStarted
+  constructor <;>
+  · unfold compute_running_lifetime
+    rw [hStarted]
+    simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok]
+    by_cases hNeg : now_ms < 0#i64
+    · rw [if_pos hNeg]
+    · rw [if_neg hNeg]
+      by_cases hBeforeOrigin : now_ms < origin
+      · rw [if_pos hBeforeOrigin]
+      · rw [if_neg hBeforeOrigin]
+
 end Proofs.Units.ControllerService.InboxAdmission

@@ -27,7 +27,7 @@ fn binding() -> OperationBinding {
             window: RequestWindowId::try_from(1).unwrap(),
             sequence: RequestSequence::try_from(1).unwrap(),
         },
-        expected: ExpectedSession::Version(0),
+        expected: ExpectedSession::Version(1),
     }
 }
 
@@ -158,6 +158,11 @@ fn explicit_absence_is_distinct_from_numeric_version_zero() {
     );
     let mut request = unload();
     assert_eq!(request.validate(&node()), Ok(()));
+    request.binding.expected = ExpectedSession::Version(0);
+    assert_eq!(
+        request.validate(&node()),
+        Err(ValidationError::InvalidExpectation)
+    );
     request.binding.expected = ExpectedSession::Absent;
     assert_eq!(
         request.validate(&node()),
@@ -216,7 +221,7 @@ fn replay_compares_complete_original_input() {
     other.binding.key.owner = TenantId::try_from("other-owner").unwrap();
     assert!(!other.replay_matches(&original));
     let mut other = original.clone();
-    other.binding.expected = ExpectedSession::Version(1);
+    other.binding.expected = ExpectedSession::Version(2);
     assert!(!other.replay_matches(&original));
     let mut other = original.clone();
     other.operation = LifecycleOperation::Unload {

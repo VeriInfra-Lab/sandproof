@@ -437,7 +437,9 @@ fn unload_during_detached_observation_prevents_returning_old_running() {
         .unload_lifecycle("8", &accepted.session, &request)
         .unwrap();
     release.complete();
-    assert_eq!(query.join().unwrap(), Err(PortError::Conflict));
+    let raced_view = query.join().unwrap().unwrap();
+    assert_eq!(raced_view.phase, PublicSessionPhase::Unloading);
+    assert_eq!(raced_view.operation, unload.key);
     let view = app.query_lifecycle("8", &accepted.session).unwrap();
     assert_eq!(view.phase, PublicSessionPhase::Unloading);
     assert_eq!(view.operation, unload.key);
@@ -697,7 +699,9 @@ fn destroy_is_committed_while_observation_waits_and_never_revived_by_old_ready()
         Err(PortError::Conflict)
     );
     release.complete();
-    assert_eq!(query.join().unwrap(), Err(PortError::Conflict));
+    let raced_view = query.join().unwrap().unwrap();
+    assert_eq!(raced_view.phase, PublicSessionPhase::Terminating);
+    assert_eq!(raced_view.operation, termination.key);
     let view = app.query_lifecycle("8", &accepted.session).unwrap();
     assert_eq!(view.phase, PublicSessionPhase::Terminating);
     assert_eq!(view.operation, termination.key);

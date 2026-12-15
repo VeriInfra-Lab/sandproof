@@ -83,7 +83,10 @@ pub enum MaintenanceReject {
 impl World {
     #[must_use]
     pub fn maintenance_state(&self) -> Option<&MaintenanceState> {
-        self.maintenance.as_ref()
+        match &self.maintenance {
+            Some(state) => Some(state),
+            None => None,
+        }
     }
 }
 

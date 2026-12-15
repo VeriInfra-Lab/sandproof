@@ -29,14 +29,14 @@ fn original() -> (AcceptedLifecycleIntent, AuthenticatedCenterContext) {
                     window: 1.try_into().unwrap(),
                     sequence: 1.try_into().unwrap(),
                 },
-                expected: ExpectedSession::Version(0),
+                expected: ExpectedSession::Version(1),
             },
             operation: LifecycleOperation::Unload {
                 source_incarnation: IncarnationId::try_from(1).unwrap(),
                 capture: CaptureId::try_from(1).unwrap(),
             },
         },
-        accepted_version: 1,
+        accepted_version: 2,
         center: center.clone(),
         retention: RetentionBinding {
             slot: 1,
@@ -153,7 +153,7 @@ fn all_registered_envelope_fields_remain_correlated() {
         |i| i.center.deployment = "foreign".try_into().unwrap(),
         |i| i.retention.slot = 2,
         |i| i.retention.window = 2.try_into().unwrap(),
-        |i| i.accepted_version = 2,
+        |i| i.accepted_version = 3,
         |i| i.request.binding.key.owner = "other-owner".try_into().unwrap(),
         |i| i.request.binding.key.sequence = 2.try_into().unwrap(),
         |i| i.request.binding.key.window = 2.try_into().unwrap(),
@@ -182,7 +182,7 @@ fn current_version_flags_do_not_certify_terminal_truth() {
     assert!(view.matches(&intent));
     view.current = false;
     assert!(!view.matches(&intent));
-    view.current_session_version = 2;
+    view.current_session_version = 3;
     assert!(view.matches(&intent));
     view.current = true;
     assert!(!view.matches(&intent));

@@ -77,6 +77,8 @@ mod lifecycle_pending;
 mod maintenance;
 mod physical_storage;
 pub(super) mod recovery;
+#[cfg(test)]
+mod regression_tests;
 mod template_commands;
 pub use maintenance::MaintenanceReport;
 

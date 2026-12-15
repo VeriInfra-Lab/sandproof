@@ -58,6 +58,9 @@ pub type SourceProbe = Box<
         > + Send,
 >;
 
+pub type DataGateDrainedHook =
+    Box<dyn FnMut(&HostSlotContext) -> Result<bool, ApplicationError> + Send>;
+
 #[derive(Default)]
 pub struct State {
     pub live_branch_relay: Option<u16>,
@@ -116,6 +119,10 @@ pub struct State {
         sandproof_protocol::lifecycle::ContentDigest,
     )>,
     pub continued_exit_hook: Option<Box<dyn FnOnce() + Send>>,
+    pub data_gate_drained_result: Option<bool>,
+    pub data_gate_drained_checks: usize,
+    pub data_gate_drained_hook: Option<DataGateDrainedHook>,
+    pub save_backing_on_release: Option<sandproof_controller_service::HostSaveBacking>,
 }
 pub struct TestHost(pub Arc<Mutex<State>>);
 impl WorkEvidence for TestHost {
@@ -365,6 +372,17 @@ impl HostSlots for TestHost {
         }
         Ok(())
     }
+    fn release_host_slot_with_save_backing(
+        &self,
+        context: &HostSlotContext,
+    ) -> Result<Option<sandproof_controller_service::HostSaveBacking>, ApplicationError> {
+        self.release_host_slot(context)?;
+        let state = self.0.lock().unwrap();
+        Ok(state
+            .save_backing_on_release
+            .clone()
+            .filter(|backing| backing.slot == *context))
+    }
     fn release_host_slot(&self, context: &HostSlotContext) -> Result<(), ApplicationError> {
         let blocked = self.0.lock().unwrap().block_release.take();
         if let Some((entered, release)) = blocked {
@@ -463,8 +481,22 @@ impl DataRelay for TestHost {
         Ok(self.0.lock().unwrap().live_branch_relay != Some(port.get()))
     }
 
-    fn data_gate_drained(&self, _: &HostSlotContext) -> Result<bool, ApplicationError> {
-        Ok(true)
+    fn data_gate_drained(&self, context: &HostSlotContext) -> Result<bool, ApplicationError> {
+        let hook = {
+            let mut state = self.0.lock().unwrap();
+            state.data_gate_drained_checks += 1;
+            state.data_gate_drained_hook.take()
+        };
+        if let Some(mut hook) = hook {
+            hook(context)
+        } else {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .data_gate_drained_result
+                .unwrap_or(true))
+        }
     }
 }
 impl HostCapacity for TestHost {

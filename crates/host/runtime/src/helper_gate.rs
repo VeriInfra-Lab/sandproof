@@ -130,12 +130,22 @@ pub(crate) fn valid_process_identity_fields(
     pid != 0 && pid <= i32::MAX as u32 && start_time_ticks != 0 && boot_id_valid
 }
 
-fn valid_boot_id(value: &str) -> bool {
-    value.len() == 36
-        && value
-            .bytes()
-            .enumerate()
-            .all(|(index, byte)| valid_boot_id_byte(index, byte))
+pub(crate) fn valid_boot_id_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() != 36 {
+        return false;
+    }
+    let mut index = 0;
+    while index < 36 {
+        if !valid_boot_id_byte(index, bytes[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+pub(super) fn valid_boot_id(value: &str) -> bool {
+    valid_boot_id_bytes(value.as_bytes())
 }
 
 pub(super) fn boot_id() -> Result<String, RuntimeError> {

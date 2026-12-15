@@ -3,12 +3,14 @@
 
 use super::{
     NetworkRecord, ProcessRecord, ResourceMarker, Runtime, RuntimeConfig, RuntimeError,
-    check_trusted_path, path_present, read_trusted_record, verified_process,
+    check_trusted_path, errno_to_io, path_present, read_trusted_record, verified_process,
 };
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, open, openat, statat, unlinkat};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
+    ffi::OsStr,
     fs::{self, File, Metadata},
     io::{self, Read},
     os::unix::fs::MetadataExt,
@@ -86,10 +88,14 @@ pub(crate) struct RetirementManifestFacts {
     pub process_resource_id_matches: bool,
     pub process_pid: u32,
     pub process_start_time_ticks: u64,
+    pub process_boot_id_valid: bool,
     pub has_namespace: bool,
     pub namespace_inode: u64,
     pub unlaunched_network_absence: bool,
     pub uplink_intent: bool,
+    pub has_private_netns: bool,
+    pub has_network_or_uplink_file: bool,
+    pub has_uplink_prepared_file: bool,
     pub has_save_backing: bool,
     pub save_backing_nonzero: bool,
 }
@@ -264,10 +270,24 @@ pub(crate) fn validate_retirement_manifest_facts(facts: RetirementManifestFacts)
     if !facts.has_claim && (!facts.files_empty || facts.has_process || facts.uplink_intent) {
         return false;
     }
+    if !facts.has_private_netns
+        && (facts.has_network_or_uplink_file
+            || facts.has_namespace
+            || facts.unlaunched_network_absence
+            || facts.uplink_intent)
+    {
+        return false;
+    }
+    if !facts.uplink_intent && facts.has_uplink_prepared_file {
+        return false;
+    }
     if facts.has_process
         && (!facts.process_resource_id_matches
-            || facts.process_pid == 0
-            || facts.process_start_time_ticks == 0)
+            || !super::helper_gate::valid_process_identity_fields(
+                facts.process_pid,
+                facts.process_start_time_ticks,
+                facts.process_boot_id_valid,
+            ))
     {
         return false;
     }
@@ -377,33 +397,79 @@ impl RetiredFile {
             change_nanoseconds: self.change_nanoseconds,
         }
     }
-    fn capture(path: &Path, console: bool) -> Result<Self, RuntimeError> {
-        let metadata = fs::symlink_metadata(path)?;
-        if !retired_file_capture_valid(metadata.is_file(), metadata.nlink(), metadata.mode()) {
+    fn capture_at(
+        dir: &File,
+        name: &str,
+        console: bool,
+    ) -> Result<(Self, bool, u64), RuntimeError> {
+        let file = File::from(
+            openat(
+                dir,
+                name,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(errno_to_io)?,
+        );
+        let metadata = file.metadata()?;
+        let observed_is_file = metadata.is_file();
+        let observed_nlink = metadata.nlink();
+        if !retired_file_capture_valid(observed_is_file, observed_nlink, metadata.mode()) {
             return Err(RuntimeError::IdentityMismatch(
                 "retirement file type or permissions",
+            ));
+        }
+        let entry = statat(dir, name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno_to_io)?;
+        if entry.st_dev != metadata.dev() || entry.st_ino != metadata.ino() {
+            return Err(RuntimeError::IdentityMismatch(
+                "retirement file entry replaced",
             ));
         }
         let digest = if console {
             None
         } else {
-            Some(record_digest(path)?)
+            Some(record_digest_file(&file, &metadata)?)
         };
-        Ok(Self {
-            identity: FileIdentity::from_metadata(&metadata),
-            size: metadata.len(),
-            change_seconds: metadata.ctime(),
-            change_nanoseconds: metadata.ctime_nsec(),
-            digest,
-        })
+        Ok((
+            Self {
+                identity: FileIdentity::from_metadata(&metadata),
+                size: metadata.len(),
+                change_seconds: metadata.ctime(),
+                change_nanoseconds: metadata.ctime_nsec(),
+                digest,
+            },
+            observed_is_file,
+            observed_nlink,
+        ))
     }
-    fn verify(&self, path: &Path) -> Result<(), RuntimeError> {
-        let current = Self::capture(path, self.digest.is_none())?;
+
+    #[cfg(test)]
+    fn capture(path: &Path, console: bool) -> Result<Self, RuntimeError> {
+        let parent = path.parent().ok_or(RuntimeError::InvalidId)?;
+        let name = path
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or(RuntimeError::InvalidId)?;
+        let dir = File::from(
+            open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(errno_to_io)?,
+        );
+        let (captured, _, _) = Self::capture_at(&dir, name, console)?;
+        Ok(captured)
+    }
+
+    fn verify_at(&self, dir: &File, name: &str) -> Result<(), RuntimeError> {
+        let (current, observed_is_file, observed_nlink) =
+            Self::capture_at(dir, name, self.digest.is_none())?;
         if !retired_file_birth_matches(
             self.birth_stamp(),
             current.birth_stamp(),
-            true,
-            1,
+            observed_is_file,
+            observed_nlink,
             current.digest == self.digest,
         ) {
             return Err(RuntimeError::IdentityMismatch(
@@ -414,9 +480,8 @@ impl RetiredFile {
     }
 }
 
-fn record_digest(path: &Path) -> Result<[u8; 32], RuntimeError> {
-    let file = File::open(path)?;
-    if !record_bytes_within_bound(file.metadata()?.len(), 0, MAX_CLAIM_RECORD_BYTES) {
+fn record_digest_file(file: &File, before: &Metadata) -> Result<[u8; 32], RuntimeError> {
+    if !record_bytes_within_bound(before.len(), 0, MAX_CLAIM_RECORD_BYTES) {
         return Err(RuntimeError::IdentityMismatch(
             "retirement record exceeds byte bound",
         ));
@@ -432,6 +497,17 @@ fn record_digest(path: &Path) -> Result<[u8; 32], RuntimeError> {
     if !record_bytes_within_bound(0, read_len, MAX_CLAIM_RECORD_BYTES) {
         return Err(RuntimeError::IdentityMismatch(
             "retirement record grew beyond byte bound",
+        ));
+    }
+    let after = file.metadata()?;
+    if after.dev() != before.dev()
+        || after.ino() != before.ino()
+        || after.len() != before.len()
+        || after.ctime() != before.ctime()
+        || after.ctime_nsec() != before.ctime_nsec()
+    {
+        return Err(RuntimeError::IdentityMismatch(
+            "retirement file mutated during digest read",
         ));
     }
     Ok(Sha256::digest(bytes).into())
@@ -508,21 +584,24 @@ impl RetirementManifest {
     }
 }
 
-fn capture_claim_files(claim_path: &Path) -> Result<BTreeMap<String, RetiredFile>, RuntimeError> {
+fn capture_claim_files(claim_dir: &File) -> Result<BTreeMap<String, RetiredFile>, RuntimeError> {
     let mut files = BTreeMap::new();
-    for entry in fs::read_dir(claim_path)? {
-        let entry = entry?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| RuntimeError::InvalidId)?;
+    for entry in Dir::read_from(claim_dir).map_err(errno_to_io)? {
+        let entry = entry.map_err(errno_to_io)?;
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let name = std::str::from_utf8(raw)
+            .map_err(|_| RuntimeError::InvalidId)?
+            .to_owned();
         if !known_claim_file(name.as_str()) {
             return Err(RuntimeError::IdentityMismatch(
                 "unknown retirement claim entry",
             ));
         }
         let is_console = name == "console.log";
-        let file = RetiredFile::capture(&entry.path(), is_console)?;
+        let (file, _, _) = RetiredFile::capture_at(claim_dir, &name, is_console)?;
         if !retired_file_entry_valid(is_console, file.identity.owner, file.digest.is_some()) {
             return Err(RuntimeError::IdentityMismatch("retirement file owner"));
         }
@@ -583,14 +662,22 @@ impl Runtime {
         };
         if path_present(&claim_path)? {
             check_trusted_path(&claim_path)?;
-            let metadata = fs::symlink_metadata(&claim_path)?;
+            let claim_dir = File::from(
+                open(
+                    &claim_path,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(errno_to_io)?,
+            );
+            let metadata = claim_dir.metadata()?;
             if !metadata.is_dir() || metadata.mode() & 0o077 != 0 {
                 return Err(RuntimeError::IdentityMismatch(
                     "retirement claim type or permissions",
                 ));
             }
             manifest.claim = Some(FileIdentity::from_metadata(&metadata));
-            manifest.files = capture_claim_files(&claim_path)?;
+            manifest.files = capture_claim_files(&claim_dir)?;
             if manifest.files.contains_key("record.json") {
                 let process = self.read_record(id)?;
                 manifest.save_backing = self.retired_save_backing(id, &process)?;
@@ -631,16 +718,19 @@ impl Runtime {
         }
         self.require_cgroup_absent(id)?;
         if self.config.private_netns.is_none()
-            && manifest
-                .files
-                .keys()
-                .any(|name| name.starts_with("network") || name.starts_with("uplink"))
+            && manifest.files.keys().any(|name| {
+                let stem = name.strip_prefix(".staging-").unwrap_or(name);
+                stem.starts_with("network") || stem.starts_with("uplink")
+            })
         {
             return Err(RuntimeError::IdentityMismatch(
                 "recorded private network cannot be disabled for retirement",
             ));
         }
-        if !manifest.uplink_intent && manifest.files.contains_key("uplink-prepared.json") {
+        if !manifest.uplink_intent
+            && (manifest.files.contains_key("uplink-prepared.json")
+                || manifest.files.contains_key(".staging-uplink-prepared.json"))
+        {
             return Err(RuntimeError::IdentityMismatch(
                 "prepared uplink lost its intent",
             ));
@@ -708,7 +798,7 @@ impl Runtime {
     ) -> Result<(), RuntimeError> {
         self.verify_retirement_physical(id, manifest)?;
         let claim = self.config.chroot_base.join(".claims").join(id);
-        verify_claim(&claim, manifest)?;
+        let _ = verify_claim(&claim, manifest)?;
         if manifest.uplink_intent {
             self.purge_retired_conntrack(id, gate)?;
         } else {
@@ -771,9 +861,15 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
-        self.verify_retirement_physical(id, manifest)?;
-        self.verify_retired_claim_and_flows(id)?;
-        if !retirement_observation_ok(true, true, false, true) {
+        let manifest_valid = self.retirement_manifest_facts_valid(id, manifest)?;
+        let physical_clear = self.observe_retirement_physical(id, manifest)?;
+        let (_, claim_present, conntrack_absent) = self.observe_retired_claim_and_flows(id)?;
+        if !retirement_observation_ok(
+            manifest_valid,
+            physical_clear,
+            claim_present,
+            conntrack_absent,
+        ) {
             return Err(RuntimeError::IdentityMismatch(
                 "retirement observation incomplete",
             ));
@@ -781,23 +877,38 @@ impl Runtime {
         Ok(())
     }
 
-    fn verify_retired_claim_and_flows(&self, id: &str) -> Result<(), RuntimeError> {
+    fn observe_retired_claim_and_flows(
+        &self,
+        id: &str,
+    ) -> Result<(bool, bool, bool), RuntimeError> {
         let claim_present = path_present(&self.config.chroot_base.join(".claims").join(id))?;
-        if !retired_claim_and_flows_clear(claim_present, true) {
-            return Err(RuntimeError::IdentityMismatch("retired claim still exists"));
-        }
-        self.require_retired_conntrack_absent(id)?;
-        if !retired_claim_and_flows_clear(claim_present, true) {
-            return Err(RuntimeError::IdentityMismatch("retired flows still exist"));
+        let conntrack_absent = match self.require_retired_conntrack_absent(id) {
+            Ok(()) => true,
+            Err(RuntimeError::IdentityMismatch(_)) => false,
+            Err(error) => return Err(error),
+        };
+        let clear = retired_claim_and_flows_clear(claim_present, conntrack_absent);
+        Ok((clear, claim_present, conntrack_absent))
+    }
+
+    fn verify_retired_claim_and_flows(&self, id: &str) -> Result<(), RuntimeError> {
+        let (clear, claim_present, _) = self.observe_retired_claim_and_flows(id)?;
+        if !clear {
+            let message = if claim_present {
+                "retired claim still exists"
+            } else {
+                "retired flows still exist"
+            };
+            return Err(RuntimeError::IdentityMismatch(message));
         }
         Ok(())
     }
 
-    fn validate_retirement_manifest(
+    fn retirement_manifest_facts_valid(
         &self,
         id: &str,
         manifest: &RetirementManifest,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<bool, RuntimeError> {
         self.validate_network_id(id)?;
         let facts = RetirementManifestFacts {
             version: manifest.version,
@@ -838,6 +949,10 @@ impl Runtime {
                 .process
                 .as_ref()
                 .map_or(0, |process| process.start_time_ticks),
+            process_boot_id_valid: manifest
+                .process
+                .as_ref()
+                .is_some_and(|process| super::helper_gate::valid_boot_id(&process.boot_id)),
             has_namespace: manifest.namespace.is_some(),
             namespace_inode: manifest
                 .namespace
@@ -845,12 +960,27 @@ impl Runtime {
                 .map_or(0, |namespace| namespace.inode),
             unlaunched_network_absence: manifest.unlaunched_network_absence,
             uplink_intent: manifest.uplink_intent,
+            has_private_netns: self.config.private_netns.is_some(),
+            has_network_or_uplink_file: manifest.files.keys().any(|name| {
+                let stem = name.strip_prefix(".staging-").unwrap_or(name);
+                stem.starts_with("network") || stem.starts_with("uplink")
+            }),
+            has_uplink_prepared_file: manifest.files.contains_key("uplink-prepared.json")
+                || manifest.files.contains_key(".staging-uplink-prepared.json"),
             has_save_backing: manifest.save_backing.is_some(),
             save_backing_nonzero: manifest
                 .save_backing
                 .is_some_and(|backing| backing != [0; 32]),
         };
-        if !validate_retirement_manifest_facts(facts) {
+        Ok(validate_retirement_manifest_facts(facts))
+    }
+
+    fn validate_retirement_manifest(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+    ) -> Result<(), RuntimeError> {
+        if !self.retirement_manifest_facts_valid(id, manifest)? {
             return Err(RuntimeError::IdentityMismatch(
                 "retirement manifest context",
             ));
@@ -858,16 +988,35 @@ impl Runtime {
         Ok(())
     }
 
+    fn observe_retirement_physical(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+    ) -> Result<bool, RuntimeError> {
+        let (paths_ok, uid_unheld) = self.observe_retirement_locations(id, manifest)?;
+        let has_namespace = manifest.namespace.is_some();
+        let namespace_unheld = match &manifest.namespace {
+            Some(namespace) => match require_namespace_unheld(Path::new("/proc"), namespace) {
+                Ok(()) => true,
+                Err(RuntimeError::IdentityMismatch(_)) => false,
+                Err(error) => return Err(error),
+            },
+            None => false,
+        };
+        Ok(retirement_physical_clear(
+            paths_ok,
+            uid_unheld,
+            has_namespace,
+            namespace_unheld,
+        ))
+    }
+
     fn verify_retirement_physical(
         &self,
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
-        self.verify_retirement_locations(id, manifest)?;
-        if let Some(namespace) = &manifest.namespace {
-            require_namespace_unheld(Path::new("/proc"), namespace)?;
-        }
-        if !retirement_physical_clear(true, true, manifest.namespace.is_some(), true) {
+        if !self.observe_retirement_physical(id, manifest)? {
             return Err(RuntimeError::IdentityMismatch(
                 "retirement physical resources remain",
             ));
@@ -875,17 +1024,79 @@ impl Runtime {
         Ok(())
     }
 
+    fn observe_retirement_locations(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+    ) -> Result<(bool, bool), RuntimeError> {
+        let (paths_ok, _) = self.observe_retirement_paths(id, manifest)?;
+        // The original position remains closed and its helper gate is held.
+        // UID absence supplements, rather than replaces, the exact process,
+        // namespace-holder, backing and exclusive-incarnation obligations.
+        let uid_unheld = match super::uid_retirement::require_host_uid_unheld(self.config.vm_uid) {
+            Ok(()) => true,
+            Err(RuntimeError::IdentityMismatch(_)) => false,
+            Err(error) => return Err(error),
+        };
+        Ok((paths_ok, uid_unheld))
+    }
+
     fn verify_retirement_locations(
         &self,
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
-        self.verify_retirement_paths(id, manifest)?;
-        // The original position remains closed and its helper gate is held.
-        // UID absence supplements, rather than replaces, the exact process,
-        // namespace-holder, backing and exclusive-incarnation obligations.
-        super::uid_retirement::require_host_uid_unheld(self.config.vm_uid)?;
+        let (paths_ok, uid_unheld) = self.observe_retirement_locations(id, manifest)?;
+        if !paths_ok || !uid_unheld {
+            return Err(RuntimeError::IdentityMismatch(
+                "retirement physical resources remain",
+            ));
+        }
         Ok(())
+    }
+
+    fn observe_retirement_paths(
+        &self,
+        id: &str,
+        manifest: &RetirementManifest,
+    ) -> Result<(bool, &'static str), RuntimeError> {
+        let process_live = match &manifest.process {
+            Some(process) => verified_process(process)?.is_some(),
+            None => false,
+        };
+        let jail_absent = self.observe_jail(id)? == super::JailObservation::Absent;
+        let netns_present = match self.config.private_netns.as_deref() {
+            Some(path) => path_present(path)?,
+            None => false,
+        };
+        let cgroup_present = match self
+            .config
+            .host_resources
+            .as_ref()
+            .map(|settings| settings.cgroup_parent.join(id))
+            .as_deref()
+        {
+            Some(path) => path_present(path)?,
+            None => false,
+        };
+        let uplink_absent = self.uplink_resources_absent(id)?;
+        let ok = retirement_paths_absent(
+            process_live,
+            jail_absent,
+            netns_present,
+            cgroup_present,
+            uplink_absent,
+        );
+        let reason = if process_live {
+            "retirement process is live"
+        } else if !jail_absent {
+            "retirement jail is not absent"
+        } else if !uplink_absent {
+            "retirement uplink remains"
+        } else {
+            "retirement physical resource remains"
+        };
+        Ok((ok, reason))
     }
 
     fn verify_retirement_paths(
@@ -893,41 +1104,9 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
-        if let Some(process) = &manifest.process {
-            let process_live = verified_process(process)?.is_some();
-            if !retirement_paths_absent(process_live, true, false, false, true) {
-                return Err(RuntimeError::IdentityMismatch("retirement process is live"));
-            }
-        }
-        let jail_absent = self.observe_jail(id)? == super::JailObservation::Absent;
-        if !retirement_paths_absent(false, jail_absent, false, false, true) {
-            return Err(RuntimeError::IdentityMismatch(
-                "retirement jail is not absent",
-            ));
-        }
-        let namespace = self.config.private_netns.as_deref();
-        let cgroup = self
-            .config
-            .host_resources
-            .as_ref()
-            .map(|settings| settings.cgroup_parent.join(id));
-        if let Some(path) = namespace
-            && !retirement_paths_absent(false, true, path_present(path)?, false, true)
-        {
-            return Err(RuntimeError::IdentityMismatch(
-                "retirement physical resource remains",
-            ));
-        }
-        if let Some(path) = cgroup.as_deref()
-            && !retirement_paths_absent(false, true, false, path_present(path)?, true)
-        {
-            return Err(RuntimeError::IdentityMismatch(
-                "retirement physical resource remains",
-            ));
-        }
-        let uplink_absent = self.uplink_resources_absent(id)?;
-        if !retirement_paths_absent(false, true, false, false, uplink_absent) {
-            return Err(RuntimeError::IdentityMismatch("retirement uplink remains"));
+        let (ok, reason) = self.observe_retirement_paths(id, manifest)?;
+        if !ok {
+            return Err(RuntimeError::IdentityMismatch(reason));
         }
         Ok(())
     }
@@ -936,7 +1115,10 @@ impl Runtime {
 fn manifest_has_launch_or_uplink_marker(manifest: &RetirementManifest) -> bool {
     manifest.files.keys().any(|name| {
         let name = name.strip_prefix(".staging-").unwrap_or(name);
-        name == "record.json" || name == "failed-prepare.json" || name.starts_with("uplink-")
+        name == "record.json"
+            || name == "failed-prepare.json"
+            || name == "network.json"
+            || name.starts_with("uplink-")
     })
 }
 
@@ -1033,12 +1215,33 @@ fn require_not_namespace_holder(
     Ok(())
 }
 
-fn verify_claim(path: &Path, manifest: &RetirementManifest) -> Result<bool, RuntimeError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
+fn verify_claim_at(
+    parent_dir: &File,
+    claim_name: &str,
+    manifest: &RetirementManifest,
+) -> Result<Option<File>, RuntimeError> {
+    let claim_dir = match openat(
+        parent_dir,
+        claim_name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(RuntimeError::IdentityMismatch(
+                "retirement claim identity changed",
+            ));
+        }
+        Err(error) => return Err(errno_to_io(error).into()),
     };
+    let metadata = claim_dir.metadata()?;
+    let entry = statat(parent_dir, claim_name, AtFlags::SYMLINK_NOFOLLOW).map_err(errno_to_io)?;
+    if entry.st_dev != metadata.dev() || entry.st_ino != metadata.ino() {
+        return Err(RuntimeError::IdentityMismatch(
+            "retirement claim identity changed",
+        ));
+    }
     let claim_matches = match manifest.claim.as_ref() {
         Some(identity) => claim_dir_identity_matches(
             true,
@@ -1053,43 +1256,79 @@ fn verify_claim(path: &Path, manifest: &RetirementManifest) -> Result<bool, Runt
             "retirement claim identity changed",
         ));
     }
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| RuntimeError::InvalidId)?;
+    for entry in Dir::read_from(&claim_dir).map_err(errno_to_io)? {
+        let entry = entry.map_err(errno_to_io)?;
+        let raw = entry.file_name().to_bytes();
+        if raw == b"." || raw == b".." {
+            continue;
+        }
+        let name = std::str::from_utf8(raw)
+            .map_err(|_| RuntimeError::InvalidId)?
+            .to_owned();
         let file = manifest
             .files
             .get(&name)
             .ok_or(RuntimeError::IdentityMismatch(
                 "unrecorded retirement entry",
             ))?;
-        file.verify(&entry.path())?;
+        file.verify_at(&claim_dir, &name)?;
     }
-    Ok(true)
+    Ok(Some(claim_dir))
+}
+
+fn open_claim_parent(path: &Path) -> Result<Option<(File, String)>, RuntimeError> {
+    let parent = path.parent().ok_or(RuntimeError::InvalidId)?;
+    let claim_name = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or(RuntimeError::InvalidId)?
+        .to_owned();
+    let parent_dir = match open(
+        parent,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR) => {
+            return Err(RuntimeError::IdentityMismatch(
+                "retirement claim identity changed",
+            ));
+        }
+        Err(error) => return Err(errno_to_io(error).into()),
+    };
+    Ok(Some((parent_dir, claim_name)))
+}
+
+fn verify_claim(path: &Path, manifest: &RetirementManifest) -> Result<bool, RuntimeError> {
+    let Some((parent_dir, claim_name)) = open_claim_parent(path)? else {
+        return Ok(false);
+    };
+    Ok(verify_claim_at(&parent_dir, &claim_name, manifest)?.is_some())
 }
 
 fn retire_claim(path: &Path, manifest: &RetirementManifest) -> Result<(), RuntimeError> {
-    if !verify_claim(path, manifest)? {
+    let Some((parent_dir, claim_name)) = open_claim_parent(path)? else {
+        return Ok(());
+    };
+    let Some(claim_dir) = verify_claim_at(&parent_dir, &claim_name, manifest)? else {
         // An earlier process may have removed the entry then crashed before
         // syncing its parent. Absence alone is not durable completion.
-        let parent = path.parent().ok_or(RuntimeError::InvalidId)?;
-        if parent.exists() {
-            File::open(parent)?.sync_all()?;
-        }
+        parent_dir.sync_all()?;
         return Ok(());
-    }
+    };
     for (name, file) in &manifest.files {
-        let target = path.join(name);
-        if path_present(&target)? {
-            file.verify(&target)?;
-            fs::remove_file(target)?;
+        match file.verify_at(&claim_dir, name) {
+            Ok(()) => {
+                unlinkat(&claim_dir, name.as_str(), AtFlags::empty()).map_err(errno_to_io)?;
+            }
+            Err(RuntimeError::Io(error)) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
         }
     }
-    File::open(path)?.sync_all()?;
-    fs::remove_dir(path)?;
-    File::open(path.parent().ok_or(RuntimeError::InvalidId)?)?.sync_all()?;
+    claim_dir.sync_all()?;
+    unlinkat(&parent_dir, claim_name.as_str(), AtFlags::REMOVEDIR).map_err(errno_to_io)?;
+    parent_dir.sync_all()?;
     Ok(())
 }
 
@@ -1236,6 +1475,8 @@ mod tests {
             "record.json",
             ".staging-record.json",
             "failed-prepare.json",
+            "network.json",
+            ".staging-network.json",
             "uplink-intent.json",
             ".staging-uplink-prepared.json",
         ] {
@@ -1610,5 +1851,86 @@ mod tests {
         file.set_len(MAX_CLAIM_RECORD_BYTES + 1).unwrap();
         assert!(RetiredFile::capture(&record, false).is_err());
         assert!(RetiredFile::capture(&record, true).is_ok());
+    }
+
+    #[test]
+    fn validate_retirement_manifest_enforces_private_netns_uplink_and_process_identity() {
+        let (temp, base) = fixture();
+        let entry = base.files["network.json"].clone();
+        let runtime = Runtime {
+            config: config(temp.path()),
+        };
+
+        // 1. private_netns: None must reject network* / uplink* claim files.
+        let mut net_manifest = base.clone();
+        net_manifest.claim = None;
+        net_manifest.files.clear();
+        net_manifest
+            .files
+            .insert(".staging-network.json".into(), entry.clone());
+        assert!(
+            runtime
+                .validate_retirement_manifest(ID, &net_manifest)
+                .is_err(),
+            "private_netns: None must reject .staging-network.json"
+        );
+
+        // 2. uplink_intent: false must reject uplink-prepared.json.
+        let mut uplink_manifest = base.clone();
+        uplink_manifest.config.private_netns = Some(PathBuf::from(format!("/run/netns/{ID}")));
+        uplink_manifest.claim = None;
+        uplink_manifest.files.clear();
+        uplink_manifest
+            .files
+            .insert("uplink-prepared.json".into(), entry.clone());
+        assert!(
+            runtime
+                .validate_retirement_manifest(ID, &uplink_manifest)
+                .is_err(),
+            "uplink_intent: false must reject uplink-prepared.json"
+        );
+
+        // 3. process.pid > i32::MAX and invalid boot_id must be rejected.
+        let mut proc_manifest = base;
+        proc_manifest.config.private_netns = Some(PathBuf::from(format!("/run/netns/{ID}")));
+        proc_manifest.namespace = Some(NamespaceIdentity {
+            device: 1,
+            inode: 2,
+        });
+        proc_manifest.process = Some(ProcessRecord {
+            resource_id: ID.into(),
+            pid: (i32::MAX as u32) + 1,
+            start_time_ticks: 10,
+            boot_id: "01234567-89ab-cdef-0123-456789abcdef".into(),
+            launch_cpu_domain: vec![0],
+        });
+        assert!(
+            runtime
+                .validate_retirement_manifest(ID, &proc_manifest)
+                .is_err(),
+            "process.pid > i32::MAX must be rejected"
+        );
+
+        proc_manifest.process.as_mut().unwrap().pid = 100;
+        proc_manifest.process.as_mut().unwrap().boot_id = "not-a-valid-boot-id".into();
+        assert!(
+            runtime
+                .validate_retirement_manifest(ID, &proc_manifest)
+                .is_err(),
+            "invalid process.boot_id must be rejected"
+        );
+    }
+
+    #[test]
+    fn retired_file_capture_and_retire_claim_reject_symlinks_via_dirfd() {
+        let (temp, manifest) = fixture();
+        let claim = temp.path().join(".claims").join(ID);
+        let link = temp.path().join("symlink-target");
+        fs::write(&link, b"target").unwrap();
+        fs::remove_file(claim.join("network.json")).unwrap();
+        std::os::unix::fs::symlink(&link, claim.join("network.json")).unwrap();
+        assert!(RetiredFile::capture(&claim.join("network.json"), false).is_err());
+        assert!(retire_claim(&claim, &manifest).is_err());
+        assert!(link.exists());
     }
 }

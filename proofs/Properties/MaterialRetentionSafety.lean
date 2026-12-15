@@ -54,11 +54,15 @@ and `LifecycleKernel`. -/
     "unit:controller_service::retirement#preserves_saved_facts_settled_stays_settled",
     "unit:controller_service::retirement#preserves_saved_facts_retiring_cannot_clear",
     "unit:controller_service::retirement#permits_terminal_retirement_requires_closure",
+    "unit:controller_service::retirement#permits_terminal_retirement_iff",
     "unit:controller_service::retirement#successor_capture_eligible_requires_registered_pause",
     "unit:controller_service::restore_claim#permits_new_restore_record_forbids_retired",
     "unit:controller_service::inbox_admission#compute_running_lifetime_resume_never_refreshes",
     "unit:controller_service::inbox_admission#compute_running_lifetime_resume_rejects_expired",
     "unit:controller_service::inbox_admission#compute_running_lifetime_missing_start_is_corrupt",
+    "unit:controller_service::inbox_admission#compute_running_lifetime_create_rejects",
+    "unit:controller_service::inbox_admission#compute_running_lifetime_create_refreshes",
+    "unit:controller_service::inbox_admission#compute_running_lifetime_rejects_pause_and_kill",
     "unit:center_core::transitions#decide_terminal_observation_guards"
   ],
   stack := "pure_lean"]
@@ -77,11 +81,15 @@ def V9MaterialRetentionSafety : Prop :=
   PreservesSavedFactsSettledStaysSettled ∧
   PreservesSavedFactsRetiringCannotClear ∧
   PermitsTerminalRetirementRequiresClosure ∧
+  PermitsTerminalRetirementIff ∧
   SuccessorCaptureEligibleRequiresRegisteredPause ∧
   PermitsNewRestoreRecordForbidsRetired ∧
   ComputeRunningLifetimeResumeNeverRefreshes ∧
   ComputeRunningLifetimeResumeRejectsExpired ∧
   ComputeRunningLifetimeMissingStartIsCorrupt ∧
+  ComputeRunningLifetimeCreateRejects ∧
+  ComputeRunningLifetimeCreateRefreshes ∧
+  ComputeRunningLifetimeRejectsPauseAndKill ∧
   DecideTerminalObservationGuards
 
 @[qedup.proof of := V9MaterialRetentionSafety]
@@ -100,11 +108,15 @@ theorem v9_material_retention_safety_ok : V9MaterialRetentionSafety :=
    preserves_saved_facts_settled_stays_settled_ok,
    preserves_saved_facts_retiring_cannot_clear_ok,
    permits_terminal_retirement_requires_closure_ok,
+   permits_terminal_retirement_iff_ok,
    successor_capture_eligible_requires_registered_pause_ok,
    permits_new_restore_record_forbids_retired_ok,
    compute_running_lifetime_resume_never_refreshes_ok,
    compute_running_lifetime_resume_rejects_expired_ok,
    compute_running_lifetime_missing_start_is_corrupt_ok,
+   compute_running_lifetime_create_rejects_ok,
+   compute_running_lifetime_create_refreshes_ok,
+   compute_running_lifetime_rejects_pause_and_kill_ok,
    decide_terminal_observation_guards_ok⟩
 
 /-- Formal rejection of Counterexample M3 (premature material deletion while pins/release are open,

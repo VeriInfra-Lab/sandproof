@@ -77,7 +77,8 @@ theorem validate_retirement_manifest_iff_ok : ValidateRetirementManifestIff := b
   intro facts
   unfold validate_retirement_manifest_facts
   rcases facts with ⟨ver, rid, cfg, hs, ak, av, hc, co, fe, hr, ha, hn, hni, hui,
-    sreg, srem, hlm, hp, prid, ppid, pst, hns, nsino, una, ui, hsb, sbnz⟩
+    sreg, srem, hlm, hp, prid, ppid, pst, pbid, hns, nsino, una, ui,
+    hpnet, hnouf, hupf, hsb, sbnz⟩
   dsimp only
   have hsb_ok :
       ∃ b : Bool,
@@ -93,6 +94,28 @@ theorem validate_retirement_manifest_iff_ok : ValidateRetirementManifestIff := b
     unfold permits_unlaunched_namespace_absence_facts
     cases hp <;> cases hns <;> cases ha <;> cases hni <;> cases hlm <;> simp
   obtain ⟨b_una, hb_una, hb_una_iff⟩ := huna_ok
+  have hpid_ok :
+      ∃ b : Bool,
+        linux.helper_gate.valid_process_identity_fields ppid pst pbid = ok b ∧
+          (b = true ↔
+            ppid.val ≠ 0 ∧ ppid.val ≤ 2147483647 ∧ pst.val ≠ 0 ∧ pbid = true) := by
+    unfold linux.helper_gate.valid_process_identity_fields
+    have hi : IScalar.hcast .U32 core.num.I32.MAX = 2147483647#u32 := by decide
+    simp only [hi, lift, bind_tc_ok]
+    by_cases hpid0 : ppid = 0#u32
+    · simp [hpid0]
+    · by_cases hpidMax : ppid ≤ 2147483647#u32
+      · by_cases hpst : pst = 0#u64
+        · simp [hpid0, hpidMax, hpst]
+        · cases pbid
+          · simp [hpid0, hpidMax, hpst]
+          · simp [hpid0, hpidMax, hpst]
+            exact ⟨by scalar_tac, by scalar_tac, by scalar_tac⟩
+      · simp [hpid0, hpidMax]
+        intro _ hle
+        have : ppid ≤ 2147483647#u32 := by scalar_tac
+        exact absurd this hpidMax
+  obtain ⟨b_pid, hb_pid, hb_pid_iff⟩ := hpid_ok
   by_cases hv : ver = 1#u32
   · cases rid; · simp [hv]
     cases cfg; · simp [hv]
@@ -106,59 +129,97 @@ theorem validate_retirement_manifest_iff_ok : ValidateRetirementManifestIff := b
       cases hr <;> cases hp
       · -- hr = false, hp = false
         rw [hb_sb, bind_tc_ok]
+        clear hb_sb hb_pid hb_pid_iff
         cases b_sb
         · simp at hb_sb_iff; simp [hb_sb_iff]
         · have hsb_f : hsb = false := by
             have h := hb_sb_iff.mp rfl
-            cases hsb <;> simp_all
+            cases hsb; rfl; simp at h
+          clear hb_sb_iff
           simp only [hsb_f, Bool.false_eq_true, ↓reduceIte, false_implies, true_and]
           cases hn <;> cases hns
           · simp only [↓reduceIte, Bool.false_eq_true, false_implies, true_and]
             cases una
-            · cases hni <;> cases ui <;> cases hui <;> cases fe <;> simp
+            · clear hb_una hb_una_iff
+              simp only [Bool.false_eq_true, ↓reduceIte, false_implies, true_and]
+              cases hpnet
+              · cases hnouf <;> cases hni <;> cases ui <;> cases hui <;> cases fe <;> simp
+              · cases hni <;> cases ui <;> cases hui <;> cases fe <;> cases hupf <;> simp
             · rw [hb_una, bind_tc_ok]
+              clear hb_una
               cases b_una
-              · simp at hb_una_iff; cases hni <;> cases ha <;> cases hlm <;> simp_all
+              · cases hni <;> cases ha <;> cases hlm <;> simp_all
               · have hu := hb_una_iff.mp rfl
-                cases hni <;> cases ui <;> cases hui <;> cases fe <;> simp [hu]
+                clear hb_una_iff
+                rcases hu with ⟨_, _, rfl, rfl, rfl⟩
+                cases hpnet
+                · cases ui <;> cases hui <;> simp <;> cases hnouf <;> cases fe <;> simp
+                · cases ui <;> cases hui <;> simp <;> cases hupf <;> cases fe <;> simp
           · simp
           · simp
           · simp only [↓reduceIte, true_implies, true_and]
             cases una
-            · by_cases hns0 : nsino = 0#u64 <;>
-                cases hni <;> cases ui <;> cases hui <;> cases fe <;> simp [hns0]
+            · clear hb_una hb_una_iff
+              simp only [Bool.false_eq_true, ↓reduceIte, false_implies, true_and]
+              by_cases hns0 : nsino = 0#u64
+              · cases hni <;> simp [hns0]
+              · simp only [hns0, ↓reduceIte, true_and, and_true]
+                cases hpnet
+                · cases ui <;> cases hui <;> simp <;>
+                    cases hnouf <;> cases hni <;> cases fe <;> simp
+                · cases ui <;> cases hui <;> simp <;>
+                    cases hupf <;> cases hni <;> cases fe <;> simp
             · rw [hb_una, bind_tc_ok]
+              clear hb_una
               cases b_una
-              · simp at hb_una_iff; simp_all
+              · simp
               · have hu := hb_una_iff.mp rfl
                 simp at hu
       · simp
       · simp
       · -- hr = true, hp = true
         rw [hb_sb, bind_tc_ok]
+        clear hb_sb hb_pid hb_pid_iff
         cases b_sb
         · simp at hb_sb_iff; simp [hb_sb_iff]
         · have hsb_t := hb_sb_iff.mp rfl
+          clear hb_sb_iff
           simp only [true_and] at hsb_t
           simp only [↓reduceIte, true_and]
           cases hn <;> cases hns
           · simp only [↓reduceIte, Bool.false_eq_true, false_implies, true_and]
             cases una
-            · cases hni <;> cases ui <;> cases hui <;> cases fe <;> simp
+            · clear hb_una hb_una_iff
+              simp only [Bool.false_eq_true, ↓reduceIte, false_implies, true_and]
+              cases hpnet
+              · cases ui <;> cases hui <;> simp <;>
+                  cases hnouf <;> cases hni <;> cases fe <;> simp
+              · cases ui <;> cases hui <;> simp <;>
+                  cases hupf <;> cases hni <;> cases fe <;> simp
             · rw [hb_una, bind_tc_ok]
+              clear hb_una
               cases b_una
-              · simp at hb_una_iff; simp_all
+              · simp
               · have hu := hb_una_iff.mp rfl
                 simp at hu
           · simp
           · simp
           · simp only [↓reduceIte, true_implies, true_and]
             cases una
-            · by_cases hns0 : nsino = 0#u64 <;>
-                cases hni <;> cases ui <;> cases hui <;> cases fe <;> simp [hns0]
+            · clear hb_una hb_una_iff
+              simp only [Bool.false_eq_true, ↓reduceIte, false_implies, true_and]
+              by_cases hns0 : nsino = 0#u64
+              · cases hni <;> simp [hns0]
+              · simp only [hns0, ↓reduceIte, true_and, and_true]
+                cases hpnet
+                · cases ui <;> cases hui <;> simp <;>
+                    cases hnouf <;> cases hni <;> cases fe <;> simp
+                · cases ui <;> cases hui <;> simp <;>
+                    cases hupf <;> cases hni <;> cases fe <;> simp
             · rw [hb_una, bind_tc_ok]
+              clear hb_una
               cases b_una
-              · simp at hb_una_iff; simp_all
+              · simp
               · have hu := hb_una_iff.mp rfl
                 simp at hu
     · -- hc = true
@@ -168,64 +229,109 @@ theorem validate_retirement_manifest_iff_ok : ValidateRetirementManifestIff := b
         cases hr <;> cases hp
         · -- hr = false, hp = false
           rw [hb_sb, bind_tc_ok]
+          clear hb_sb hb_pid hb_pid_iff
           cases b_sb
           · simp at hb_sb_iff; simp [hb_sb_iff]
           · have hsb_f : hsb = false := by
               have h := hb_sb_iff.mp rfl
-              cases hsb <;> simp_all
+              cases hsb; rfl; simp at h
+            clear hb_sb_iff
             simp only [hsb_f, Bool.false_eq_true, ↓reduceIte, false_implies, true_and]
             cases hn <;> cases hns
             · simp only [↓reduceIte, Bool.false_eq_true, false_implies, true_and]
               cases una
-              · cases hni <;> cases ui <;> cases hui <;> cases ha <;> simp
+              · clear hb_una hb_una_iff
+                simp only [Bool.false_eq_true, ↓reduceIte, false_implies, true_and]
+                cases hpnet
+                · cases ui <;> cases hui <;> simp <;>
+                    cases hnouf <;> cases hni <;> cases ha <;> simp
+                · cases ui <;> cases hui <;> simp <;>
+                    cases hupf <;> cases hni <;> cases ha <;> simp
               · rw [hb_una, bind_tc_ok]
+                clear hb_una
                 cases b_una
-                · simp at hb_una_iff; cases hni <;> cases ha <;> cases hlm <;> simp_all
+                · cases hni <;> cases ha <;> cases hlm <;> simp_all
                 · have hu := hb_una_iff.mp rfl
-                  simp at hu
-                  cases hni <;> cases ui <;> cases hui <;> cases ha <;> simp_all
+                  clear hb_una_iff
+                  rcases hu with ⟨_, _, rfl, rfl, rfl⟩
+                  cases hpnet
+                  · cases ui <;> cases hui <;> simp <;> cases hnouf <;> simp
+                  · cases ui <;> cases hui <;> simp <;> cases hupf <;> simp
             · simp
             · simp
             · simp only [↓reduceIte, true_implies, true_and]
               cases una
-              · by_cases hns0 : nsino = 0#u64 <;>
-                  cases hni <;> cases ui <;> cases hui <;> cases ha <;> simp [hns0]
+              · clear hb_una hb_una_iff
+                simp only [Bool.false_eq_true, ↓reduceIte, false_implies, true_and]
+                by_cases hns0 : nsino = 0#u64
+                · cases hni <;> simp [hns0]
+                · simp only [hns0, ↓reduceIte, true_and, and_true]
+                  cases hpnet
+                  · cases ui <;> cases hui <;> simp <;>
+                      cases hnouf <;> cases hni <;> cases ha <;> simp
+                  · cases ui <;> cases hui <;> simp <;>
+                      cases hupf <;> cases hni <;> cases ha <;> simp
               · rw [hb_una, bind_tc_ok]
+                clear hb_una
                 cases b_una
-                · simp at hb_una_iff; simp_all
+                · simp
                 · have hu := hb_una_iff.mp rfl
                   simp at hu
         · simp
         · simp
         · -- hr = true, hp = true
           rw [hb_sb, bind_tc_ok]
+          clear hb_sb
           cases b_sb
           · simp at hb_sb_iff; cases sbnz <;> cases sreg <;> cases srem <;> simp_all
           · have hsb_t := hb_sb_iff.mp rfl
+            clear hb_sb_iff
             simp only [true_and] at hsb_t
             simp only [↓reduceIte, true_and]
             cases hn <;> cases hns
             · simp only [↓reduceIte, Bool.false_eq_true, false_implies, true_and]
               cases una
-              · cases hni <;> cases ui <;> cases hui <;> cases prid <;>
-                  by_cases hpid : ppid = 0#u32 <;> by_cases hpst : pst = 0#u64 <;>
-                  (simp [hpid, hpst]; try exact hsb_t)
+              · clear hb_una hb_una_iff
+                simp only [Bool.false_eq_true, ↓reduceIte, false_implies, true_and]
+                cases hpnet
+                · cases ui <;> cases hui <;> simp [hsb_t] <;>
+                    cases hnouf <;> (try simp [hsb_t]) <;>
+                    cases hupf <;> (try simp [hsb_t]) <;>
+                    cases hni <;> cases prid <;> (try simp [hsb_t]) <;>
+                    rw [hb_pid, bind_tc_ok] <;> cases b_pid <;> simp_all
+                · cases ui <;> cases hui <;> simp [hsb_t] <;>
+                    cases hupf <;> (try simp [hsb_t]) <;>
+                    cases hni <;> cases prid <;> (try simp [hsb_t]) <;>
+                    rw [hb_pid, bind_tc_ok] <;> cases b_pid <;> simp_all
               · rw [hb_una, bind_tc_ok]
+                clear hb_una
                 cases b_una
-                · simp at hb_una_iff; simp_all
+                · simp
                 · have hu := hb_una_iff.mp rfl
                   simp at hu
             · simp
             · simp
             · simp only [↓reduceIte, true_implies, true_and]
               cases una
-              · by_cases hns0 : nsino = 0#u64 <;>
-                  cases hni <;> cases ui <;> cases hui <;> cases prid <;>
-                  by_cases hpid : ppid = 0#u32 <;> by_cases hpst : pst = 0#u64 <;>
-                  (simp [hns0, hpid, hpst]; try exact hsb_t)
+              · clear hb_una hb_una_iff
+                simp only [Bool.false_eq_true, ↓reduceIte, false_implies, true_and]
+                by_cases hns0 : nsino = 0#u64
+                · cases hni <;> simp [hns0]
+                · simp only [hns0, ↓reduceIte, true_and, and_true]
+                  cases hpnet
+                  · cases ui <;> cases hui <;> simp [hsb_t] <;>
+                      cases hnouf <;> (try simp [hsb_t]) <;>
+                      cases hupf <;> (try simp [hsb_t]) <;>
+                      cases hni <;> cases prid <;> (try simp [hsb_t]) <;>
+                      rw [hb_pid, bind_tc_ok] <;> cases b_pid <;> simp_all
+                  · cases ui <;> cases hui <;> simp [hsb_t] <;>
+                      cases hupf <;> (try simp [hsb_t]) <;>
+                      cases hni <;> cases prid <;> (try simp [hsb_t]) <;>
+                      rw [hb_pid, bind_tc_ok] <;> cases b_pid <;> simp_all
               · rw [hb_una, bind_tc_ok]
+                clear hb_una
                 cases b_una
-                · simp at hb_una_iff; simp_all
+                · simp
                 · have hu := hb_una_iff.mp rfl
                   simp at hu
       · simp [hco]

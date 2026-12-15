@@ -8,25 +8,18 @@ use crate::{
     WorkerFence, World,
 };
 
-/// An already dispatched startup effect can finish after cancellation. It may
-/// add physical resource facts to the original compensation, never reopen
-/// access, replace its operation, or authorize another startup command.
-#[must_use]
-pub fn startup_effect_in_current_abort(world: &World, effect: &EffectId) -> bool {
-    let command = effect.command();
-    if crate::capture::continuation::activation_in_current_abort(world, effect) {
-        return true;
-    }
-    let (sandbox, epoch, generation) = match *command {
+fn startup_command_scope(
+    world: &World,
+    command: &Command,
+) -> Option<(SandboxId, crate::Epoch, crate::Generation)> {
+    match *command {
         Command::InstallFence {
             sandbox,
             epoch,
             terminal: false,
         } => {
-            let Some(record) = world.sandbox_record(sandbox) else {
-                return false;
-            };
-            (sandbox, epoch, record.generation)
+            let record = world.sandbox_record(sandbox)?;
+            Some((sandbox, epoch, record.generation))
         }
         Command::PrepareVm {
             sandbox,
@@ -51,8 +44,22 @@ pub fn startup_effect_in_current_abort(world: &World, effect: &EffectId) -> bool
             epoch,
             generation,
             ..
-        } => (sandbox, epoch, generation),
-        _ => return false,
+        } => Some((sandbox, epoch, generation)),
+        _ => None,
+    }
+}
+
+/// An already dispatched startup effect can finish after cancellation. It may
+/// add physical resource facts to the original compensation, never reopen
+/// access, replace its operation, or authorize another startup command.
+#[must_use]
+pub fn startup_effect_in_current_abort(world: &World, effect: &EffectId) -> bool {
+    let command = effect.command();
+    if crate::capture::continuation::activation_in_current_abort(world, effect) {
+        return true;
+    }
+    let Some((sandbox, epoch, generation)) = startup_command_scope(world, command) else {
+        return false;
     };
     let Some(record) = world.sandbox_record(sandbox) else {
         return false;
@@ -72,26 +79,42 @@ pub fn startup_effect_in_current_abort(world: &World, effect: &EffectId) -> bool
     let Some(plan) = world.operation_plan(original_key) else {
         return false;
     };
-    let restored_prepare = resumed_prepare_origin(world, original, plan, command, record);
+    let is_prepare_for_resume = original.operation.kind == OperationKind::Resume
+        && matches!(command, Command::PrepareVm { .. });
+    let prepare_origin_ok =
+        !is_prepare_for_resume || resumed_prepare_origin(world, original, plan, command, record);
     let same_compensation = operation.id == original_key.operation
-        && (operation.kind == OperationKind::Create
-            || operation.kind == OperationKind::Resume && restored_prepare)
+        && matches!(
+            operation.kind,
+            OperationKind::Create | OperationKind::Resume
+        )
         && matches!(operation.status, OperationStatus::Compensating(_))
         && record.epoch == epoch;
     let later_kill = operation.kind == OperationKind::Kill
         && operation.id != original_key.operation
         && record.epoch > epoch;
     let command_matches = startup_command_matches(world, command, plan, record);
+    let sealed_ok = matches!(
+        command,
+        Command::InstallFence {
+            terminal: false,
+            ..
+        }
+    ) || plan.sealed;
     record.terminal
         && record.phase == Phase::Revoking
         && (same_compensation || later_kill)
-        && (original.operation.kind == OperationKind::Create || restored_prepare)
+        && matches!(
+            original.operation.kind,
+            OperationKind::Create | OperationKind::Resume
+        )
+        && prepare_origin_ok
         && original_key.sandbox == sandbox
         && plan.key == original_key
         && record.generation == generation
         && plan.generation == generation
         && plan.epoch == epoch
-        && plan.sealed
+        && sealed_ok
         && command_matches
         && logical.current_attempt == effect.attempt
         && logical.result.is_none()
@@ -375,13 +398,16 @@ pub fn activation_in_current_abort(world: &World, effect: &EffectId) -> bool {
         return false;
     }
     let same_compensation = original_key == key
-        && operation.kind == OperationKind::Create
+        && matches!(
+            operation.kind,
+            OperationKind::Create | OperationKind::Resume
+        )
         && matches!(operation.status, OperationStatus::Compensating(_))
         && record.epoch == epoch;
     let later_kill =
         original_key != key && operation.kind == OperationKind::Kill && record.epoch > epoch;
     if resume
-        && (!later_kill
+        && (!(same_compensation || later_kill)
             || current_plan.key != key
             || !current_plan.sealed
             || current_plan.epoch != record.epoch
@@ -614,7 +640,10 @@ pub fn activation_coverage_origin(
     };
     let same = original_key == coverage.operation
         && coverage.epoch == epoch
-        && stop_ledger.operation.kind == OperationKind::Create;
+        && matches!(
+            stop_ledger.operation.kind,
+            OperationKind::Create | OperationKind::Resume
+        );
     let later = original_key != coverage.operation
         && coverage.epoch > epoch
         && stop_ledger.operation.kind == OperationKind::Kill;
@@ -929,7 +958,7 @@ mod tests {
     fn restored_activation_requires_exact_sealed_source_and_scope_for_terminal_takeover() {
         let (world, activation, key) = restore_abort();
         assert!(activation_in_current_abort(&world, &activation));
-        assert!(!startup_effect_in_current_abort(&world, &activation));
+        assert!(startup_effect_in_current_abort(&world, &activation));
         assert!(only_uncertain_activation_for_abort(&world, key.sandbox));
         let plan = world.operation_plan(key).unwrap();
         let mut variants = Vec::new();
@@ -1308,5 +1337,390 @@ mod tests {
         let mut wrong_stop = stop;
         wrong_stop.attempt += 1;
         assert!(handle_retire_activation(&stopped, activation, wrong_stop).is_err());
+    }
+
+    fn resumed_world_at_stage(stage: &str) -> (World, EffectId) {
+        let sandbox = SandboxId(1);
+        let create_key = OperationKey {
+            sandbox,
+            operation: OperationId(1),
+        };
+        let mut world = step(
+            &initial_world(),
+            ControllerInput::Request(Request::Create(CreateRequest {
+                actor: Actor::Tenant(TenantId(1)),
+                owner: TenantId(1),
+                sandbox,
+                workspace: FsId(1),
+                file_policy: FilePolicyRef {
+                    digest: PolicyDigest(1),
+                },
+                policy: NetworkPolicy::DenyAll,
+                operation: create_key.operation,
+            })),
+        );
+        world = execute(&world, |c| {
+            matches!(
+                c,
+                Command::InstallFence {
+                    epoch: 1,
+                    terminal: false,
+                    ..
+                }
+            )
+        });
+        world = step(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::ReserveStartup(create_key)),
+        );
+        let plan1 = world.operation_plan(create_key).unwrap();
+        let (vm1, slot1) = (plan1.vm.unwrap(), plan1.slot.unwrap());
+        world = step(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::DispatchPrepare(sandbox, vm1, slot1)),
+        );
+        world = execute(&world, |c| matches!(c, Command::PrepareVm { epoch: 1, .. }));
+        world = execute(&world, |c| {
+            matches!(c, Command::ConfigureNetwork { epoch: 1, .. })
+        });
+        world = execute(&world, |c| {
+            matches!(c, Command::ApplyFilePolicy { epoch: 1, .. })
+        });
+        world = execute(&world, |c| {
+            matches!(c, Command::ActivateVm { epoch: 1, .. })
+        });
+        world = step(
+            &world,
+            ControllerInput::Publication(PublicationInput::Running(sandbox)),
+        );
+        world = step(
+            &world,
+            ControllerInput::Request(Request::Pause(PauseRequest {
+                actor: Actor::Tenant(TenantId(1)),
+                sandbox,
+                operation: OperationId(2),
+            })),
+        );
+        world = execute(&world, |c| {
+            matches!(
+                c,
+                Command::InstallFence {
+                    epoch: 2,
+                    terminal: false,
+                    ..
+                }
+            )
+        });
+        world = step(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::ReservePauseSnapshot(OperationKey {
+                sandbox,
+                operation: OperationId(2),
+            })),
+        );
+        world = execute(&world, |c| matches!(c, Command::FreezeVm { epoch: 2, .. }));
+        let target = world
+            .operation_plan(OperationKey {
+                sandbox,
+                operation: OperationId(2),
+            })
+            .unwrap()
+            .target_snapshot
+            .unwrap();
+        world = step(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::SealSnapshot(
+                sandbox,
+                target.snapshot,
+                target.manifest,
+            )),
+        );
+        world = execute(&world, |c| {
+            matches!(c, Command::SealSnapshot { epoch: 2, .. })
+        });
+        world = step(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::CommitSnapshot(sandbox, target.snapshot)),
+        );
+        world = execute(&world, |c| {
+            matches!(c, Command::CommitSnapshot { epoch: 2, .. })
+        });
+        world = execute(&world, |c| matches!(c, Command::StopVm { epoch: 2, .. }));
+        world = step(
+            &world,
+            ControllerInput::Publication(PublicationInput::Paused(sandbox, target)),
+        );
+        world = step(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::CleanupVm(sandbox, 1, vm1)),
+        );
+        world = execute(&world, |c| matches!(c, Command::CleanupVm { .. }));
+        world = step(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::CleanupSlot(sandbox, 1, slot1)),
+        );
+        world = execute(&world, |c| matches!(c, Command::CleanupSlot { .. }));
+
+        let resume_key = OperationKey {
+            sandbox,
+            operation: OperationId(3),
+        };
+        world = step(
+            &world,
+            ControllerInput::Request(Request::Resume(ResumeRequest {
+                actor: Actor::Tenant(TenantId(1)),
+                sandbox,
+                operation: resume_key.operation,
+            })),
+        );
+        world = step(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::ReserveStartup(resume_key)),
+        );
+        let fence = world
+            .effect_ids()
+            .iter()
+            .find(|id| {
+                matches!(
+                    id.command(),
+                    Command::InstallFence {
+                        epoch: 3,
+                        terminal: false,
+                        ..
+                    }
+                )
+            })
+            .unwrap()
+            .clone();
+        if stage == "install_fence" {
+            let world = step(
+                &world,
+                ControllerInput::Effect(EffectInput::Dispatch(fence.clone())),
+            );
+            let world = step(
+                &world,
+                ControllerInput::Effect(EffectInput::Timeout(fence.clone())),
+            );
+            return (world, fence);
+        }
+        world = execute(&world, |c| {
+            matches!(
+                c,
+                Command::InstallFence {
+                    epoch: 3,
+                    terminal: false,
+                    ..
+                }
+            )
+        });
+        let plan3 = world.operation_plan(resume_key).unwrap();
+        world = step(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::DispatchPrepare(
+                sandbox,
+                plan3.vm.unwrap(),
+                plan3.slot.unwrap(),
+            )),
+        );
+        world = execute(&world, |c| matches!(c, Command::PrepareVm { epoch: 3, .. }));
+        let net = world
+            .effect_ids()
+            .iter()
+            .find(|id| matches!(id.command(), Command::ConfigureNetwork { epoch: 3, .. }))
+            .unwrap()
+            .clone();
+        if stage == "configure_network" {
+            let world = step(
+                &world,
+                ControllerInput::Effect(EffectInput::Dispatch(net.clone())),
+            );
+            let world = step(
+                &world,
+                ControllerInput::Effect(EffectInput::Timeout(net.clone())),
+            );
+            return (world, net);
+        }
+        world = execute(&world, |c| {
+            matches!(c, Command::ConfigureNetwork { epoch: 3, .. })
+        });
+        let file = world
+            .effect_ids()
+            .iter()
+            .find(|id| matches!(id.command(), Command::ApplyFilePolicy { epoch: 3, .. }))
+            .unwrap()
+            .clone();
+        if stage == "apply_file_policy" {
+            let world = step(
+                &world,
+                ControllerInput::Effect(EffectInput::Dispatch(file.clone())),
+            );
+            let world = step(
+                &world,
+                ControllerInput::Effect(EffectInput::Timeout(file.clone())),
+            );
+            return (world, file);
+        }
+        world = execute(&world, |c| {
+            matches!(c, Command::ApplyFilePolicy { epoch: 3, .. })
+        });
+        let act = world
+            .effect_ids()
+            .iter()
+            .find(|id| matches!(id.command(), Command::ActivateVm { epoch: 3, .. }))
+            .unwrap()
+            .clone();
+        assert_eq!(stage, "activate_vm");
+        let world = step(
+            &world,
+            ControllerInput::Effect(EffectInput::Dispatch(act.clone())),
+        );
+        let world = step(
+            &world,
+            ControllerInput::Effect(EffectInput::Timeout(act.clone())),
+        );
+        (world, act)
+    }
+
+    #[test]
+    fn c7_resume_expiry_while_activate_vm_unknown_allows_abort_late_success_retire_and_destroys() {
+        let sandbox = SandboxId(1);
+        let (world, activation) = resumed_world_at_stage("activate_vm");
+        let compensated = step(
+            &world,
+            ControllerInput::Request(Request::Compensate(CompensationRequest {
+                sandbox,
+                failure: FailureKind::DeadlineExceeded,
+                evidence: None,
+            })),
+        );
+        let rec = compensated.sandbox_record(sandbox).unwrap();
+        let vm = rec.current_vm.unwrap();
+        let term_fence = Command::InstallFence {
+            sandbox,
+            epoch: rec.epoch,
+            terminal: true,
+        };
+        let stop_cmd = Command::StopVm {
+            sandbox,
+            epoch: rec.epoch,
+            generation: rec.generation,
+            vm,
+        };
+        assert!(activation_in_current_abort(&compensated, &activation));
+        assert!(only_uncertain_activation_for_abort(&compensated, sandbox));
+        assert!(scheduler::dispatch_allowed_during_abort(
+            &compensated,
+            &term_fence
+        ));
+        assert!(scheduler::dispatch_allowed_during_abort(
+            &compensated,
+            &stop_cmd
+        ));
+
+        // Branch 1: late ObservedSuccess is accepted while Compensating!
+        let late_worker = step(&compensated, ControllerInput::Worker(activation.clone()));
+        let late_receipt = step(
+            &late_worker,
+            ControllerInput::Effect(EffectInput::Receipt(
+                activation.clone(),
+                EffectOutcome::Succeeded(ResultDigest(42)),
+            )),
+        );
+        assert!(effect_succeeded_check(&late_receipt, activation.command()));
+
+        // Branch 2: Terminal fence + StopVm + handle_retire_activation -> PublishFailure -> Destroyed!
+        let world = execute(&compensated, |c| *c == term_fence);
+        let world = step(
+            &world,
+            ControllerInput::Scheduler(SchedulerInput::StopVm(sandbox, rec.generation, vm)),
+        );
+        let stop = world
+            .effect_ids()
+            .iter()
+            .find(|id| *id.command() == stop_cmd)
+            .unwrap()
+            .clone();
+        let world = execute(&world, |c| *c == stop_cmd);
+        let retired = handle_retire_activation(&world, activation, stop)
+            .expect("Resume compensation must retire unknown ActivateVm")
+            .next;
+        let published = step(
+            &retired,
+            ControllerInput::Publication(PublicationInput::Failed(
+                sandbox,
+                FailureKind::DeadlineExceeded,
+            )),
+        );
+        assert_eq!(
+            published.sandbox_record(sandbox).unwrap().phase,
+            Phase::Destroyed
+        );
+    }
+
+    #[test]
+    fn c7_resume_abort_while_startup_commands_unknown_accepts_late_success_and_destroys() {
+        let sandbox = SandboxId(1);
+        for stage in ["install_fence", "configure_network", "apply_file_policy"] {
+            for use_kill in [false, true] {
+                let (world, unknown_effect) = resumed_world_at_stage(stage);
+                let mut world = if use_kill {
+                    step(
+                        &world,
+                        ControllerInput::Request(Request::Kill(KillRequest {
+                            actor: Actor::Tenant(TenantId(1)),
+                            sandbox,
+                            operation: OperationId(4),
+                        })),
+                    )
+                } else {
+                    step(
+                        &world,
+                        ControllerInput::Request(Request::Compensate(CompensationRequest {
+                            sandbox,
+                            failure: FailureKind::DeadlineExceeded,
+                            evidence: None,
+                        })),
+                    )
+                };
+                assert!(startup_effect_in_current_abort(&world, &unknown_effect));
+                // Late ObservedSuccess is accepted via Worker + Receipt.
+                world = step(&world, ControllerInput::Worker(unknown_effect.clone()));
+                world = step(
+                    &world,
+                    ControllerInput::Effect(EffectInput::Receipt(
+                        unknown_effect,
+                        EffectOutcome::Succeeded(ResultDigest(7)),
+                    )),
+                );
+                // Now drive to Destroyed via workflow!
+                for _ in 0..32 {
+                    match crate::workflow::next_step(&world, sandbox) {
+                        crate::workflow::WorkflowStep::Apply(input) => world = step(&world, *input),
+                        crate::workflow::WorkflowStep::Claim => {
+                            let id = world
+                                .effect_ids()
+                                .iter()
+                                .find(|id| {
+                                    world.effect_status(id) == Some(EffectStatus::Committed)
+                                        && crate::effect::handle_effect_dispatch(
+                                            &world,
+                                            (*id).clone(),
+                                        )
+                                        .is_ok()
+                                })
+                                .unwrap()
+                                .clone();
+                            world = execute(&world, |c| c == id.command());
+                        }
+                        crate::workflow::WorkflowStep::Complete => break,
+                        other => panic!("stage={stage} kill={use_kill} stuck at {other:?}"),
+                    }
+                }
+                assert_eq!(
+                    world.sandbox_record(sandbox).unwrap().phase,
+                    Phase::Destroyed
+                );
+            }
+        }
     }
 }

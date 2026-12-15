@@ -229,6 +229,37 @@ impl SnapshotLayout {
         Ok(layout)
     }
 
+    #[cfg(test)]
+    pub(crate) fn initialize_for_owner_without_xfs_probe(
+        path: &Path,
+        binding: [u8; 32],
+        owner: u32,
+    ) -> Result<Self, RuntimeError> {
+        let parent = open_store(path, owner)?;
+        fs::mkdirat(&parent, "v", Mode::RWXU).map_err(errno)?;
+        fs::mkdirat(&parent, "s", Mode::RWXU).map_err(errno)?;
+        let runtime = child(&parent, "v", owner)?;
+        let store = child(&parent, "s", owner)?;
+        let record = LayoutRecord {
+            version: VERSION,
+            binding,
+            parent: DirectoryIdentity::capture(&parent)?,
+            runtime: DirectoryIdentity::capture(&runtime)?,
+            store: DirectoryIdentity::capture(&store)?,
+        };
+        publish_record(&parent, &record)?;
+        Ok(Self {
+            path: path.to_owned(),
+            parent,
+            runtime,
+            store,
+            record,
+            owner,
+            material_project: None,
+            verified_bundle: Arc::default(),
+        })
+    }
+
     fn initialize_for_owner(
         path: &Path,
         binding: [u8; 32],
@@ -335,6 +366,22 @@ impl SnapshotLayout {
     #[must_use]
     pub fn store_root(&self) -> PathBuf {
         self.path.join("s")
+    }
+
+    #[cfg(test)]
+    pub(crate) fn open_bundle_for_test(
+        &self,
+        directory_key: [u8; 32],
+        limits: crate::snapshot_store::BundleReadLimits,
+    ) -> Result<crate::snapshot_store::SnapshotBundle, RuntimeError> {
+        SnapshotStore::from_layout(
+            self.store_root(),
+            self.store.try_clone()?,
+            self.owner,
+            Arc::clone(&self.verified_bundle),
+        )
+        .with_digest_scheme(crate::snapshot_store::DigestScheme::Merkle4M)
+        .open_bundle(directory_key, limits)
     }
 
     /// Read an existing published key; this never grants registration or stop.

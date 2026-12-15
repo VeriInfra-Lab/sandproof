@@ -229,6 +229,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
         if record.terminal {
             return Err(ApplicationError::OutcomeUnknown);
         }
+        if world.maintenance_state().is_some_and(|state| {
+            state.host_slots().iter().any(|(_, slot)| {
+                slot.binding.sandbox == sandbox
+                    && slot.phase == core::maintenance::slots::HostSlotPhase::Releasing
+            })
+        }) {
+            return Err(ApplicationError::OutcomeUnknown);
+        }
         let operation = next_operation(&inner.journal, sandbox)?;
         let context = FaultContext::instance(sandbox, Some(operation));
         let accepted = inner.journal.apply(

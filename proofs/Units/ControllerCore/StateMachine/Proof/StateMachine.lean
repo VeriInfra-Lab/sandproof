@@ -373,6 +373,84 @@ private theorem enqueue_sandboxes (world next : World) (cmd : Command)
   rw [← Result.ok_injective h]
   exact commit_effect_sandboxes world w1 cmd hw1
 
+private theorem loop_eq_ok_inv {α β : Type}
+    (measure : α → Nat)
+    (inv : α → Prop)
+    (post : β → Prop)
+    (body : α → Result (ControlFlow α β))
+    (hStep : ∀ x r, inv x → body x = ok r →
+      match r with
+      | ControlFlow.done y => post y
+      | ControlFlow.cont x' => inv x' ∧ measure x' < measure x)
+    (x : α) (y : β)
+    (hInv : inv x) (hOk : loop body x = ok y) :
+    post y := by
+  suffices ∀ n x, measure x = n → inv x → loop body x = ok y → post y from
+    this (measure x) x rfl hInv hOk
+  intro n
+  refine Nat.strongRecOn n (fun n ih x hMeas hInv hOk => ?_)
+  unfold loop at hOk
+  rcases bind_eq_ok hOk with ⟨r, hr, hNext⟩
+  have hS := hStep x r hInv hr
+  cases r with
+  | done y' =>
+    have hEq := Result.ok_injective hNext
+    rw [← hEq]
+    exact hS
+  | cont x' =>
+    have hLt : measure x' < n := by rw [← hMeas]; exact hS.2
+    exact ih (measure x') hLt x' rfl hS.1 hNext
+
+private theorem revoke_capture_eligibility_sandboxes (world next out : World) (sb : SandboxId)
+    (h : revoke_capture_eligibility world next sb = ok out) :
+    out.sandboxes = next.sandboxes := by
+  unfold revoke_capture_eligibility at h
+  rcases bind_eq_ok h with ⟨s, _, h1⟩
+  rcases bind_eq_ok h1 with ⟨iter, _, hLoop⟩
+  unfold revoke_capture_eligibility_loop at hLoop
+  refine loop_eq_ok_inv
+    (measure := fun p : (core.slice.iter.Iter (OperationKey × OperationPlan) × World) =>
+      p.1.slice.len - p.1.i)
+    (inv := fun p => p.2.sandboxes = next.sandboxes)
+    (post := fun res => res.sandboxes = next.sandboxes)
+    (fun (iter1, next1) => revoke_capture_eligibility_loop.body sb iter1 next1)
+    ?_ (iter, next) out rfl hLoop
+  intro ⟨iter1, next1⟩ r hInv hBody
+  unfold revoke_capture_eligibility_loop.body at hBody
+  dsimp only at hBody
+  rcases bind_eq_ok hBody with ⟨⟨o, iter2⟩, hNext, hBody2⟩
+  cases o with
+  | none =>
+    have hEq := Result.ok_injective hBody2
+    rw [← hEq]
+    exact hInv
+  | some p =>
+    have hIter : iter2.i = iter1.i + 1 ∧ iter2.slice = iter1.slice ∧ iter1.i < iter1.slice.len := by
+      unfold core.slice.iter.IteratorSliceIter.next at hNext
+      split at hNext
+      · have hEq := Prod.mk.inj (Result.ok_injective hNext)
+        refine ⟨by rw [← hEq.2], by rw [← hEq.2], by assumption⟩
+      · cases (Prod.mk.inj (Result.ok_injective hNext)).1
+    rcases bind_eq_ok hBody2 with ⟨b, _, h2⟩
+    cases b
+    · simp only [Bool.false_eq_true, ↓reduceIte] at h2
+      have hEq := Result.ok_injective h2
+      rw [← hEq]
+      exact ⟨hInv, by dsimp only; rw [hIter.1, hIter.2.1]; exact Nat.sub_lt_sub_left hIter.2.2 (Nat.lt_succ_self _)⟩
+    · simp only [↓reduceIte] at h2
+      cases hB1 : core.option.Option.is_some p.2.capture
+      · simp only [hB1, Bool.false_eq_true, ↓reduceIte] at h2
+        have hEq := Result.ok_injective h2
+        rw [← hEq]
+        exact ⟨hInv, by dsimp only; rw [hIter.1, hIter.2.1]; exact Nat.sub_lt_sub_left hIter.2.2 (Nat.lt_succ_self _)⟩
+      · simp only [hB1, ↓reduceIte] at h2
+        rcases bind_eq_ok h2 with ⟨_, _, h2⟩
+        rcases bind_eq_ok h2 with ⟨_, _, h2⟩
+        rcases bind_eq_ok h2 with ⟨_, _, h2⟩
+        have hEq := Result.ok_injective h2
+        rw [← hEq]
+        exact ⟨hInv, by dsimp only; rw [hIter.1, hIter.2.1]; exact Nat.sub_lt_sub_left hIter.2.2 (Nat.lt_succ_self _)⟩
+
 private theorem update_operation_result_preserves (world next : World)
     (sb : SandboxId) (op : Operation) (res : OperationResult)
     (h : update_operation_result world sb op res = ok next) :
@@ -543,6 +621,83 @@ private theorem option_slot_eq_false_of_ne (a b : Option NetSlotId) (h : a ≠ b
     simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
       ids.NetSlotId.Insts.CoreCmpPartialEqNetSlotId.eq] at h ⊢
   exact h
+
+private theorem vec_eq_refl {T : Type} (inst : core.cmp.PartialEq T T)
+    (hRefl : ∀ x : T, inst.eq x x = ok true) (v : alloc.vec.Vec T) :
+    alloc.vec.partial_eq.PartialEqVec.eq inst v v = ok true := by
+  unfold alloc.vec.partial_eq.PartialEqVec.eq
+  rw [if_pos rfl]
+  induction v.val with
+  | nil => rfl
+  | cons a tl ih =>
+    simpa [List.allM, hRefl a, bind_tc_ok] using ih
+
+private theorem endpoint_eq_refl (e : Endpoint) :
+    Endpoint.Insts.CoreCmpPartialEqEndpoint.eq e e = ok true := by
+  cases e with
+  | mk addr plen prot port =>
+    simp [Endpoint.Insts.CoreCmpPartialEqEndpoint.eq,
+      alloc.string.String.Insts.CoreCmpPartialEqString.eq,
+      Protocol.Insts.CoreCmpPartialEqProtocol.eq, bind_tc_ok]
+
+private theorem ipv4_cidr_eq_refl (c : Ipv4Cidr) :
+    Ipv4Cidr.Insts.CoreCmpPartialEqIpv4Cidr.eq c c = ok true := by
+  simp [Ipv4Cidr.Insts.CoreCmpPartialEqIpv4Cidr.eq]
+
+private theorem network_policy_eq_refl (p : NetworkPolicy) :
+    NetworkPolicy.Insts.CoreCmpPartialEqNetworkPolicy.eq p p = ok true := by
+  cases p with
+  | DenyAll =>
+    simp [NetworkPolicy.Insts.CoreCmpPartialEqNetworkPolicy.eq, NetworkPolicy.read_discriminant]
+  | StaticAllowlist v =>
+    simp [NetworkPolicy.Insts.CoreCmpPartialEqNetworkPolicy.eq, NetworkPolicy.read_discriminant,
+      vec_eq_refl Endpoint.Insts.CoreCmpPartialEqEndpoint endpoint_eq_refl v]
+  | Ipv4 b v1 v2 =>
+    simp [NetworkPolicy.Insts.CoreCmpPartialEqNetworkPolicy.eq, NetworkPolicy.read_discriminant,
+      core.cmp.impls.PartialEqBool.eq,
+      vec_eq_refl Ipv4Cidr.Insts.CoreCmpPartialEqIpv4Cidr ipv4_cidr_eq_refl v1,
+      vec_eq_refl Ipv4Cidr.Insts.CoreCmpPartialEqIpv4Cidr ipv4_cidr_eq_refl v2, bind_tc_ok]
+
+private theorem worker_fence_eq_true_iff (a b : WorkerFence) :
+    WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq a b = ok true ↔ a = b := by
+  cases a with | mk e1 t1 =>
+  cases b with | mk e2 t2 =>
+  cases e1; cases e2; cases t1 <;> cases t2 <;>
+    simp [WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq]
+
+private theorem worker_fence_eq_false_of_ne (a b : WorkerFence) (h : a ≠ b) :
+    WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq a b = ok false := by
+  cases a with | mk e1 t1 =>
+  cases b with | mk e2 t2 =>
+  cases e1; cases e2; cases t1 <;> cases t2 <;>
+    simp [WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq] at h ⊢ <;>
+    exact h
+
+private theorem option_worker_fence_ne_of_ne (a b : Option WorkerFence) (h : a ≠ b) :
+    core.cmp.PartialEq.ne.trait_default
+      (core.option.Option.Insts.CoreCmpPartialEqOption
+        (core.cmp.PartialEqShared WorkerFence.Insts.CoreCmpPartialEqWorkerFence))
+      a b = ok true := by
+  cases a <;> cases b <;>
+    simp only [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+      core.option.Option.Insts.CoreCmpPartialEqOption.eq, core.cmp.impls.PartialEqShared.eq,
+      bind_tc_ok] at h ⊢
+  · exact absurd rfl h
+  · rfl
+  · rfl
+  · simp [worker_fence_eq_false_of_ne _ _ (fun hEq => h (congrArg some hEq))]
+
+private theorem option_worker_fence_ne_self (a : Option WorkerFence) :
+    core.cmp.PartialEq.ne.trait_default
+      (core.option.Option.Insts.CoreCmpPartialEqOption
+        (core.cmp.PartialEqShared WorkerFence.Insts.CoreCmpPartialEqWorkerFence))
+      a a = ok false := by
+  refine partial_eq_ne_of_eq _ (fun x => ?_) a
+  cases x with
+  | none => rfl
+  | some wf =>
+    simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq, core.cmp.impls.PartialEqShared.eq,
+      (worker_fence_eq_true_iff wf wf).mpr rfl]
 
 /-! ### Internal publication helper lemmas -/
 
@@ -860,8 +1015,8 @@ theorem begin_kill_sets_revoking_and_closes_authority_ok :
     BeginKillSetsRevokingAndClosesAuthority := by
   intro world next sandbox record opId epoch hBegin
   unfold begin_kill at hBegin
-  rcases bind_eq_ok hBegin with ⟨w1, _, hBegin1⟩
-  rcases bind_eq_ok hBegin1 with ⟨w2, _, hBegin2⟩
+  rcases bind_eq_ok hBegin with ⟨w1, hw1, hBegin1⟩
+  rcases bind_eq_ok hBegin1 with ⟨w2, hw2, hBegin2⟩
   rcases bind_eq_ok hBegin2 with ⟨w3, hw3, hBegin3⟩
   rcases bind_eq_ok hBegin3 with ⟨r1, hr1, hBegin4⟩
   rw [sandbox_record_clone_eq] at hr1
@@ -869,15 +1024,19 @@ theorem begin_kill_sets_revoking_and_closes_authority_ok :
   rcases bind_eq_ok hBegin4 with ⟨eff, heff, hBegin5⟩
   rcases bind_eq_ok hBegin5 with ⟨sSandboxes, hsSandboxes, hBegin6⟩
   rcases bind_eq_ok hBegin6 with ⟨w4, hw4, hBegin7⟩
+  have h1 := (world_clone_sandboxes_and_slots world w1 hw1).1
+  have h2 := revoke_capture_eligibility_sandboxes world w1 w2 sandbox hw2
+  have h3 := supersede_current_operation_sandboxes w2 w3 sandbox record.current_operation hw3
   have h4 := store_new_operation_sandboxes _ w4 _ _ _ hw4
   have h5 := enqueue_sandboxes w4 next _ hBegin7
+  rw [h3, h2, h1] at hsSandboxes
   have hPaused : ∀ s src, record.effective = Authority.Paused s src → eff = Authority.Closed := by
     intro s src hP
     rw [hP] at heff
     simp [Authority.without_resume] at heff
     exact heff.symm
   subst r1
-  refine ⟨w3.sandboxes, { record with
+  refine ⟨{ record with
       phase := Phase.Revoking,
       terminal := true,
       epoch := epoch,
@@ -905,9 +1064,12 @@ theorem handle_kill_rejects_destroyed_or_terminal_ok : HandleKillRejectsDestroye
 
 @[qedup.proof of := HandlePublishRunningContract]
 theorem handle_publish_running_contract_ok : HandlePublishRunningContract := by
-  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro world sandbox hDown
     simp [handle_publish_running, hDown]
+  · intro world sandbox hUp hNone
+    unfold handle_publish_running
+    rw [hUp, if_pos rfl, hNone, bind_tc_ok]
   · intro world sandbox record hUp hGet hPhase
     unfold handle_publish_running
     rw [hUp, if_pos rfl, hGet, bind_tc_ok]
@@ -929,6 +1091,81 @@ theorem handle_publish_running_contract_ok : HandlePublishRunningContract := by
     rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
       (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Starting, bind_tc_ok]
     simp [hTerm, hNoVm]
+  · intro world sandbox record vmId hUp hGet hPhase hTerm hCurVm hNoVm
+    unfold handle_publish_running
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Starting, bind_tc_ok]
+    simp [hTerm, hCurVm, hNoVm, bind_tc_ok]
+  · intro world sandbox record vmId vm hUp hGet hPhase hTerm hCurVm hVm hOwn hSb hGen hStatus
+    unfold handle_publish_running
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Starting, bind_tc_ok]
+    simp only [hTerm, Bool.false_eq_true, ↓reduceIte, hCurVm, hVm, bind_tc_ok]
+    rw [hOwn, partial_eq_ne_of_eq ids.TenantId.Insts.CoreCmpPartialEqTenantId
+      (fun a => by simp [ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq]) record.owner,
+      bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSb, partial_eq_ne_of_eq ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      (fun a => (sandbox_id_eq_true_iff a a).mpr rfl) sandbox, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hGen, bne_self_eq_false]
+    rw [partial_eq_ne_of_ne VmStatus.Insts.CoreCmpPartialEqVmStatus
+      (fun a b hNe => by
+        cases a <;> cases b <;>
+          simp [VmStatus.Insts.CoreCmpPartialEqVmStatus.eq, VmStatus.read_discriminant] at hNe ⊢)
+      hStatus, bind_tc_ok]
+    rfl
+  · intro world sandbox record vmId vm hUp hGet hPhase hTerm hCurVm hVm hOwn hSb hGen hExec hNoSlot
+    unfold handle_publish_running
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Starting, bind_tc_ok]
+    simp only [hTerm, Bool.false_eq_true, ↓reduceIte, hCurVm, hVm, bind_tc_ok]
+    rw [hOwn, partial_eq_ne_of_eq ids.TenantId.Insts.CoreCmpPartialEqTenantId
+      (fun a => by simp [ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq]) record.owner,
+      bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSb, partial_eq_ne_of_eq ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      (fun a => (sandbox_id_eq_true_iff a a).mpr rfl) sandbox, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hGen, bne_self_eq_false]
+    rw [hExec, partial_eq_ne_of_eq VmStatus.Insts.CoreCmpPartialEqVmStatus
+      (fun a => (vm_status_eq_true_iff a a).mpr rfl) VmStatus.Executing, bind_tc_ok]
+    simp [hNoSlot]
+  · intro world sandbox record vmId vm slotId slot hUp hGet hPhase hTerm hCurVm hVm
+      hOwn hSb hGen hExec hCurSlot hSlot hSlOwn hSlSb hSlGen hSlVm hSlPol hConf hAct hUnclosed
+    unfold handle_publish_running
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Starting, bind_tc_ok]
+    simp only [hTerm, Bool.false_eq_true, ↓reduceIte, hCurVm, hVm, bind_tc_ok]
+    rw [hOwn, partial_eq_ne_of_eq ids.TenantId.Insts.CoreCmpPartialEqTenantId
+      (fun a => by simp [ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq]) record.owner,
+      bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSb, partial_eq_ne_of_eq ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      (fun a => (sandbox_id_eq_true_iff a a).mpr rfl) sandbox, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hGen, bne_self_eq_false]
+    rw [hExec, partial_eq_ne_of_eq VmStatus.Insts.CoreCmpPartialEqVmStatus
+      (fun a => (vm_status_eq_true_iff a a).mpr rfl) VmStatus.Executing, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hCurSlot, hSlot, bind_tc_ok]
+    rw [hSlOwn, partial_eq_ne_of_eq ids.TenantId.Insts.CoreCmpPartialEqTenantId
+      (fun a => by simp [ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq]) record.owner,
+      bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSlSb, partial_eq_ne_of_eq ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      (fun a => (sandbox_id_eq_true_iff a a).mpr rfl) sandbox, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hSlGen, bne_self_eq_false]
+    rw [hSlVm, partial_eq_ne_of_eq ids.VmId.Insts.CoreCmpPartialEqVmId
+      (fun a => by simp [ids.VmId.Insts.CoreCmpPartialEqVmId.eq]) vmId, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSlPol, partial_eq_ne_of_eq NetworkPolicy.Insts.CoreCmpPartialEqNetworkPolicy
+      network_policy_eq_refl record.policy, bind_tc_ok]
+    simp [hConf, hAct, hUnclosed, bind_tc_ok]
   · intro world sandbox decision hOk
     unfold handle_publish_running at hOk
     by_cases hUp : world.controller_up = true
@@ -1036,7 +1273,12 @@ theorem handle_publish_running_contract_ok : HandlePublishRunningContract := by
 
 @[qedup.proof of := HandlePublishPausedContract]
 theorem handle_publish_paused_contract_ok : HandlePublishPausedContract := by
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro world sandbox source hDown
+    simp [handle_publish_paused, hDown]
+  · intro world sandbox source hUp hNone
+    unfold handle_publish_paused
+    rw [hUp, if_pos rfl, hNone, bind_tc_ok]
   · intro world sandbox source record hUp hGet hPhase
     unfold handle_publish_paused
     rw [hUp, if_pos rfl, hGet, bind_tc_ok]
@@ -1051,6 +1293,117 @@ theorem handle_publish_paused_contract_ok : HandlePublishPausedContract := by
     rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
       (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Pausing, bind_tc_ok]
     simp [hTerm]
+  · intro world sandbox source record hUp hGet hPhase hTerm hNoSnap
+    unfold handle_publish_paused
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Pausing, bind_tc_ok]
+    simp [hTerm, hNoSnap, bind_tc_ok]
+  · intro world sandbox source record snap hUp hGet hPhase hTerm hSnap
+      hOwn hSb hGen hWs hMan hBad
+    unfold handle_publish_paused
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Pausing, bind_tc_ok]
+    simp only [hTerm, Bool.false_eq_true, ↓reduceIte, hSnap, bind_tc_ok]
+    rw [hOwn, partial_eq_ne_of_eq ids.TenantId.Insts.CoreCmpPartialEqTenantId
+      (fun a => by simp [ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq]) record.owner,
+      bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSb, partial_eq_ne_of_eq ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      (fun a => (sandbox_id_eq_true_iff a a).mpr rfl) sandbox, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hGen, bne_self_eq_false]
+    rw [hWs, partial_eq_ne_of_eq ids.FsId.Insts.CoreCmpPartialEqFsId
+      (fun a => by simp [ids.FsId.Insts.CoreCmpPartialEqFsId.eq]) record.workspace,
+      bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hMan, partial_eq_ne_of_eq SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef
+      (fun a => by
+        simp [SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
+          ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq])
+      source.manifest, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rcases hBad with hSt | hImm
+    · rw [partial_eq_ne_of_ne SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage
+        (fun a b hNe => by
+          cases a <;> cases b <;>
+            simp [SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
+              SnapshotStage.read_discriminant] at hNe ⊢)
+        hSt, bind_tc_ok]
+      rfl
+    · cases snap.stage <;>
+        simp [hImm, SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
+          SnapshotStage.read_discriminant, core.cmp.PartialEq.ne.trait_default,
+          core.cmp.PartialEq.ne.default, bind_tc_ok]
+  · intro world sandbox source record snap hUp hGet hPhase hTerm hSnap
+      hOwn hSb hGen hWs hMan hSt hImm hNoFence
+    unfold handle_publish_paused
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Pausing, bind_tc_ok]
+    simp only [hTerm, Bool.false_eq_true, ↓reduceIte, hSnap, bind_tc_ok]
+    rw [hOwn, partial_eq_ne_of_eq ids.TenantId.Insts.CoreCmpPartialEqTenantId
+      (fun a => by simp [ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq]) record.owner,
+      bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSb, partial_eq_ne_of_eq ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      (fun a => (sandbox_id_eq_true_iff a a).mpr rfl) sandbox, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hGen, bne_self_eq_false]
+    rw [hWs, partial_eq_ne_of_eq ids.FsId.Insts.CoreCmpPartialEqFsId
+      (fun a => by simp [ids.FsId.Insts.CoreCmpPartialEqFsId.eq]) record.workspace,
+      bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hMan, partial_eq_ne_of_eq SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef
+      (fun a => by
+        simp [SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
+          ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq])
+      source.manifest, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSt, partial_eq_ne_of_eq SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage
+      (fun a => (snapshot_stage_eq_true_iff a a).mpr rfl) SnapshotStage.Durable, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hImm, ↓reduceIte]
+    rcases store_get_ok ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      (fun a b => ⟨decide (a = b), by simp [ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq]⟩)
+      world.worker_fences sandbox with ⟨oFence, hoFence⟩
+    rw [hoFence, bind_tc_ok]
+    have hNeFence : oFence ≠ some { epoch := record.epoch, terminal := false } := by
+      intro hEq
+      exact hNoFence (hoFence.trans (congrArg ok hEq))
+    rw [option_worker_fence_ne_of_ne _ _ hNeFence, bind_tc_ok]
+    rfl
+  · intro world sandbox source record snap hUp hGet hPhase hTerm hSnap
+      hOwn hSb hGen hWs hMan hSt hImm hFence hNoVm
+    unfold handle_publish_paused
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Pausing, bind_tc_ok]
+    simp only [hTerm, Bool.false_eq_true, ↓reduceIte, hSnap, bind_tc_ok]
+    rw [hOwn, partial_eq_ne_of_eq ids.TenantId.Insts.CoreCmpPartialEqTenantId
+      (fun a => by simp [ids.TenantId.Insts.CoreCmpPartialEqTenantId.eq]) record.owner,
+      bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSb, partial_eq_ne_of_eq ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      (fun a => (sandbox_id_eq_true_iff a a).mpr rfl) sandbox, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hGen, bne_self_eq_false]
+    rw [hWs, partial_eq_ne_of_eq ids.FsId.Insts.CoreCmpPartialEqFsId
+      (fun a => by simp [ids.FsId.Insts.CoreCmpPartialEqFsId.eq]) record.workspace,
+      bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hMan, partial_eq_ne_of_eq SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef
+      (fun a => by
+        simp [SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
+          ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq])
+      source.manifest, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hSt, partial_eq_ne_of_eq SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage
+      (fun a => (snapshot_stage_eq_true_iff a a).mpr rfl) SnapshotStage.Durable, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hImm, ↓reduceIte, hFence, bind_tc_ok]
+    rw [option_worker_fence_ne_self, bind_tc_ok]
+    simp [hNoVm]
   · intro world sandbox source decision hOk
     unfold handle_publish_paused at hOk
     by_cases hUp : world.controller_up = true
@@ -1154,63 +1507,79 @@ theorem handle_publish_paused_contract_ok : HandlePublishPausedContract := by
 @[qedup.proof of := PublishDestroyedClosureGuardRejectsUnclosed]
 theorem publish_destroyed_closure_guard_rejects_unclosed_ok :
     PublishDestroyedClosureGuardRejectsUnclosed := by
-  intro world sandbox record hOk
-  unfold publish_destroyed_closure_guard at hOk
-  rcases bind_eq_ok hOk with ⟨bVms, hbVms, h1⟩
-  rcases if_not_err_eq_ok h1 with ⟨hbVmsT, h2⟩
-  rw [hbVmsT] at hbVms
-  rcases bind_eq_ok h2 with ⟨bStops, hbStops, h3⟩
-  rcases if_not_err_eq_ok h3 with ⟨hbStopsT, h4⟩
-  rw [hbStopsT] at hbStops
-  rcases bind_eq_ok h4 with ⟨bSlots, hbSlots, h5⟩
-  rcases if_not_err_eq_ok h5 with ⟨hbSlotsT, h6⟩
-  rw [hbSlotsT] at hbSlots
-  cases hCurOp : record.current_operation with
-  | none => simp [hCurOp] at h6
-  | some op =>
-    rw [hCurOp] at h6
-    dsimp only at h6
-    rcases bind_eq_ok h6 with ⟨bKill, hbKill, h8⟩
-    rcases if_err_eq_ok h8 with ⟨hbKillF, h9⟩
-    rw [hbKillF] at hbKill
-    have hKill : op.kind = OperationKind.Kill :=
-      partial_eq_ne_eq_false OperationKind.Insts.CoreCmpPartialEqOperationKind
-        operation_kind_eq_true_iff hbKill
-    rcases bind_eq_ok h9 with ⟨bPend, hbPend, h10⟩
-    rcases if_not_err_eq_ok h10 with ⟨hbPendT, h11⟩
-    rw [hbPendT] at hbPend
-    have hPendOrUnk : op.status = OperationStatus.Pending ∨ op.status = OperationStatus.OutcomeUnknown := by
-      unfold operation_pending_or_unknown at hbPend
-      cases hs : op.status <;> simp [hs] at hbPend
-      · exact Or.inl rfl
-      · exact Or.inr rfl
-    rcases bind_eq_ok h11 with ⟨key, hKey, h12⟩
-    unfold transition.operation_key at hKey
-    have hKeyEq : key = { sandbox := sandbox, operation := op.id } := (Result.ok_injective hKey).symm
-    rcases bind_eq_ok h12 with ⟨oLed, hoLed, h13⟩
-    cases hLedSome : oLed with
-    | none => simp [hLedSome] at h13
-    | some ledger =>
-      rw [hLedSome] at h13 hoLed
-      dsimp only at h13
-      rcases bind_eq_ok h13 with ⟨bSb, hbSb, h15⟩
-      rcases if_err_eq_ok h15 with ⟨hbSbF, h16⟩
-      rw [hbSbF] at hbSb
-      have hLedSb : ledger.sandbox = sandbox :=
-        partial_eq_ne_eq_false ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
-          sandbox_id_eq_true_iff hbSb
-      rcases bind_eq_ok h16 with ⟨bOp, hbOp, h17⟩
-      rcases if_err_eq_ok h17 with ⟨hbOpF, h18⟩
-      rw [hbOpF] at hbOp
-      have hLedOp : ledger.operation = op :=
-        partial_eq_ne_eq_false Operation.Insts.CoreCmpPartialEqOperation
-          operation_eq_true_iff hbOp
-      rcases if_err_eq_ok h18 with ⟨hResF, _⟩
-      have hResNone : ledger.result = none := by
-        cases hr : ledger.result <;> simp [hr, core.option.Option.is_some] at hResF ⊢
-      rw [hKeyEq] at hoLed
-      exact ⟨op, ledger, hbVms, hbStops, hbSlots, rfl, hKill, hPendOrUnk,
-        hoLed, hLedSb, hLedOp, hResNone⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · intro world sandbox record hVms
+    unfold publish_destroyed_closure_guard
+    simp [hVms, bind_tc_ok]
+  · intro world sandbox record hVms hStops
+    unfold publish_destroyed_closure_guard
+    simp [hVms, hStops, bind_tc_ok]
+  · intro world sandbox record hVms hStops hSlots
+    unfold publish_destroyed_closure_guard
+    simp [hVms, hStops, hSlots, bind_tc_ok]
+  · intro world sandbox record hVms hStops hSlots hUnres
+    unfold publish_destroyed_closure_guard
+    simp [hVms, hStops, hSlots, hUnres, bind_tc_ok]
+  · intro world sandbox record hOk
+    unfold publish_destroyed_closure_guard at hOk
+    rcases bind_eq_ok hOk with ⟨bVms, hbVms, h1⟩
+    rcases if_not_err_eq_ok h1 with ⟨hbVmsT, h2⟩
+    rw [hbVmsT] at hbVms
+    rcases bind_eq_ok h2 with ⟨bStops, hbStops, h3⟩
+    rcases if_not_err_eq_ok h3 with ⟨hbStopsT, h4⟩
+    rw [hbStopsT] at hbStops
+    rcases bind_eq_ok h4 with ⟨bSlots, hbSlots, h5⟩
+    rcases if_not_err_eq_ok h5 with ⟨hbSlotsT, h6⟩
+    rw [hbSlotsT] at hbSlots
+    rcases bind_eq_ok h6 with ⟨bUnres, hbUnres, h7⟩
+    rcases if_not_err_eq_ok h7 with ⟨hbUnresT, h7b⟩
+    rw [hbUnresT] at hbUnres
+    cases hCurOp : record.current_operation with
+    | none => simp [hCurOp] at h7b
+    | some op =>
+      rw [hCurOp] at h7b
+      dsimp only at h7b
+      rcases bind_eq_ok h7b with ⟨bKill, hbKill, h8⟩
+      rcases if_err_eq_ok h8 with ⟨hbKillF, h9⟩
+      rw [hbKillF] at hbKill
+      have hKill : op.kind = OperationKind.Kill :=
+        partial_eq_ne_eq_false OperationKind.Insts.CoreCmpPartialEqOperationKind
+          operation_kind_eq_true_iff hbKill
+      rcases bind_eq_ok h9 with ⟨bPend, hbPend, h10⟩
+      rcases if_not_err_eq_ok h10 with ⟨hbPendT, h11⟩
+      rw [hbPendT] at hbPend
+      have hPendOrUnk : op.status = OperationStatus.Pending ∨ op.status = OperationStatus.OutcomeUnknown := by
+        unfold operation_pending_or_unknown at hbPend
+        cases hs : op.status <;> simp [hs] at hbPend
+        · exact Or.inl rfl
+        · exact Or.inr rfl
+      rcases bind_eq_ok h11 with ⟨key, hKey, h12⟩
+      unfold transition.operation_key at hKey
+      have hKeyEq : key = { sandbox := sandbox, operation := op.id } := (Result.ok_injective hKey).symm
+      rcases bind_eq_ok h12 with ⟨oLed, hoLed, h13⟩
+      cases hLedSome : oLed with
+      | none => simp [hLedSome] at h13
+      | some ledger =>
+        rw [hLedSome] at h13 hoLed
+        dsimp only at h13
+        rcases bind_eq_ok h13 with ⟨bSb, hbSb, h15⟩
+        rcases if_err_eq_ok h15 with ⟨hbSbF, h16⟩
+        rw [hbSbF] at hbSb
+        have hLedSb : ledger.sandbox = sandbox :=
+          partial_eq_ne_eq_false ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+            sandbox_id_eq_true_iff hbSb
+        rcases bind_eq_ok h16 with ⟨bOp, hbOp, h17⟩
+        rcases if_err_eq_ok h17 with ⟨hbOpF, h18⟩
+        rw [hbOpF] at hbOp
+        have hLedOp : ledger.operation = op :=
+          partial_eq_ne_eq_false Operation.Insts.CoreCmpPartialEqOperation
+            operation_eq_true_iff hbOp
+        rcases if_err_eq_ok h18 with ⟨hResF, _⟩
+        have hResNone : ledger.result = none := by
+          cases hr : ledger.result <;> simp [hr, core.option.Option.is_some] at hResF ⊢
+        rw [hKeyEq] at hoLed
+        exact ⟨op, ledger, hbVms, hbStops, hbSlots, hbUnres, rfl, hKill, hPendOrUnk,
+          hoLed, hLedSb, hLedOp, hResNone⟩
 
 @[qedup.proof of := PublishDestroyedMarksDestroyedTerminalAndClosed]
 theorem publish_destroyed_marks_destroyed_terminal_and_closed_ok :
@@ -1259,9 +1628,189 @@ theorem publish_destroyed_marks_destroyed_terminal_and_closed_ok :
     rw [hUpd.1]
     exact hsSandboxes
 
+@[qedup.proof of := HandlePublishDestroyedContract]
+theorem handle_publish_destroyed_contract_ok : HandlePublishDestroyedContract := by
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro world sandbox hDown
+    simp [handle_publish_destroyed, hDown]
+  · intro world sandbox hUp hNone
+    unfold handle_publish_destroyed
+    rw [hUp, if_pos rfl, hNone, bind_tc_ok]
+  · intro world sandbox record hUp hGet hPhase
+    unfold handle_publish_destroyed
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [partial_eq_ne_of_ne Phase.Insts.CoreCmpPartialEqPhase phase_eq_false_of_ne hPhase,
+      bind_tc_ok]
+    simp
+  · intro world sandbox record hUp hGet hPhase hTerm
+    unfold handle_publish_destroyed
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp [hTerm]
+  · intro world sandbox record hUp hGet hPhase hTerm hTc hNoFence
+    unfold handle_publish_destroyed
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hTerm, hTc, bind_tc_ok]
+    rcases store_get_ok ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      (fun a b => ⟨decide (a = b), by simp [ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq]⟩)
+      world.worker_fences sandbox with ⟨oFence, hoFence⟩
+    rw [hoFence, bind_tc_ok]
+    have hNeFence : oFence ≠ some { epoch := record.epoch, terminal := true } := by
+      intro hEq
+      exact hNoFence (hoFence.trans (congrArg ok hEq))
+    rw [option_worker_fence_ne_of_ne _ _ hNeFence, bind_tc_ok]
+    rfl
+  · intro world sandbox record hUp hGet hPhase hTerm hFenceGate hVms
+    unfold handle_publish_destroyed
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hTerm]
+    rcases hFenceGate with hTc | ⟨hTc, hFence, hEff⟩
+    · simp [hTc, publish_destroyed_closure_guard, hVms,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+    · simp only [hTc, ↓reduceIte, hFence, bind_tc_ok, option_worker_fence_ne_self,
+        Bool.false_eq_true, hEff]
+      simp [publish_destroyed_closure_guard, hVms,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+  · intro world sandbox record hUp hGet hPhase hTerm hFenceGate hVms hStops
+    unfold handle_publish_destroyed
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hTerm]
+    rcases hFenceGate with hTc | ⟨hTc, hFence, hEff⟩
+    · simp [hTc, publish_destroyed_closure_guard, hVms, hStops,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+    · simp only [hTc, ↓reduceIte, hFence, bind_tc_ok, option_worker_fence_ne_self,
+        Bool.false_eq_true, hEff]
+      simp [publish_destroyed_closure_guard, hVms, hStops,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+  · intro world sandbox record hUp hGet hPhase hTerm hFenceGate hVms hStops hSlots
+    unfold handle_publish_destroyed
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hTerm]
+    rcases hFenceGate with hTc | ⟨hTc, hFence, hEff⟩
+    · simp [hTc, publish_destroyed_closure_guard, hVms, hStops, hSlots,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+    · simp only [hTc, ↓reduceIte, hFence, bind_tc_ok, option_worker_fence_ne_self,
+        Bool.false_eq_true, hEff]
+      simp [publish_destroyed_closure_guard, hVms, hStops, hSlots,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+  · intro world sandbox record hUp hGet hPhase hTerm hFenceGate hVms hStops hSlots hUnres
+    unfold handle_publish_destroyed
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hTerm]
+    rcases hFenceGate with hTc | ⟨hTc, hFence, hEff⟩
+    · simp [hTc, publish_destroyed_closure_guard, hVms, hStops, hSlots, hUnres,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+    · simp only [hTc, ↓reduceIte, hFence, bind_tc_ok, option_worker_fence_ne_self,
+        Bool.false_eq_true, hEff]
+      simp [publish_destroyed_closure_guard, hVms, hStops, hSlots, hUnres,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, bind_tc_ok]
+  · intro world sandbox decision hOk
+    unfold handle_publish_destroyed at hOk
+    by_cases hUp : world.controller_up = true
+    · rw [if_pos hUp] at hOk
+      rcases bind_eq_ok hOk with ⟨oSb, hoSb, h1⟩
+      cases hRec : oSb with
+      | none => simp [hRec] at h1
+      | some record =>
+        rw [hRec] at h1 hoSb
+        dsimp only at h1
+        rcases bind_eq_ok h1 with ⟨bPhase, hbPhase, h3⟩
+        rcases if_err_eq_ok h3 with ⟨hbPhaseF, h4⟩
+        rw [hbPhaseF] at hbPhase
+        have hPhase : record.phase = Phase.Revoking :=
+          partial_eq_ne_eq_false Phase.Insts.CoreCmpPartialEqPhase phase_eq_true_iff hbPhase
+        rcases if_not_err_eq_ok h4 with ⟨hTermT, h5⟩
+        rcases bind_eq_ok h5 with ⟨bTc, hbTc, h6⟩
+        have hGuard : publish_destroyed_closure_guard world sandbox record =
+            ok (core.result.Result.Ok PUnit.unit) ∧
+            (∃ wNext, publish_destroyed world sandbox record = ok wNext ∧
+              decision = { event := PublicationEvent.PublishDestroyed sandbox, next := wNext }) := by
+          cases bTc
+          · simp only [Bool.false_eq_true, ↓reduceIte] at h6
+            rcases bind_eq_ok h6 with ⟨_, _, h7⟩
+            rcases bind_eq_ok h7 with ⟨_, _, h8⟩
+            rcases if_err_eq_ok h8 with ⟨_, h9⟩
+            rcases bind_eq_ok h9 with ⟨_, _, h10⟩
+            rcases if_not_err_eq_ok h10 with ⟨_, h11⟩
+            rcases bind_eq_ok h11 with ⟨rG, hrG, h12⟩
+            cases rG with
+            | Ok u =>
+              rcases u with ⟨⟩
+              simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h12
+              rcases bind_eq_ok h12 with ⟨wNext, hwNext, h13⟩
+              have hDecEq := core.result.Result.Ok.inj (Result.ok_injective h13)
+              exact ⟨hrG, wNext, hwNext, hDecEq.symm⟩
+            | Err e =>
+              simp [core.result.Result.Insts.CoreOpsTry.branch,
+                core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+                core.convert.FromSame.from] at h12
+          · simp only [↓reduceIte] at h6
+            rcases bind_eq_ok h6 with ⟨rG, hrG, h12⟩
+            cases rG with
+            | Ok u =>
+              rcases u with ⟨⟩
+              simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h12
+              rcases bind_eq_ok h12 with ⟨wNext, hwNext, h13⟩
+              have hDecEq := core.result.Result.Ok.inj (Result.ok_injective h13)
+              exact ⟨hrG, wNext, hwNext, hDecEq.symm⟩
+            | Err e =>
+              simp [core.result.Result.Insts.CoreOpsTry.branch,
+                core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+                core.convert.FromSame.from] at h12
+        rcases hGuard with ⟨hClosure, wNext, hwNext, hDecEq⟩
+        rcases publish_destroyed_closure_guard_rejects_unclosed_ok.2.2.2.2 world sandbox record hClosure with
+          ⟨op, ledger, hVms, hStops, hSlots, hUnres, hCurOp, hKill, hPend, hLed, hLedSb, hLedOp, hLedRes⟩
+        rcases publish_destroyed_marks_destroyed_terminal_and_closed_ok world wNext sandbox record hwNext with
+          ⟨updated, hPut, hUpdPh, hUpdTerm, hUpdVm, hUpdSl, hUpdDes, hUpdEff, hUpdOp⟩
+        rw [hDecEq]
+        refine ⟨record, op, ledger, updated,
+          hoSb, hPhase, hTermT, hVms, hStops, hSlots, hUnres, hCurOp, hKill, hPend,
+          hLed, hLedSb, hLedOp, hLedRes, hUpdPh, hUpdTerm, hUpdVm, hUpdSl, hUpdDes, hUpdEff,
+          hUpdOp op hCurOp, rfl, hPut⟩
+    · simp [hUp] at hOk
+
 @[qedup.proof of := HandlePublishFailureContract]
 theorem handle_publish_failure_contract_ok : HandlePublishFailureContract := by
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · intro world sandbox failure hDown
+    simp [handle_publish_failure, hDown]
+  · intro world sandbox failure hUp hNone
+    unfold handle_publish_failure
+    rw [hUp, if_pos rfl, hNone, bind_tc_ok]
   · intro world sandbox failure record hUp hGet hPhase
     unfold handle_publish_failure
     rw [hUp, if_pos rfl, hGet, bind_tc_ok]
@@ -1276,6 +1825,71 @@ theorem handle_publish_failure_contract_ok : HandlePublishFailureContract := by
     rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
       (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
     simp [hTerm]
+  · intro world sandbox failure record hUp hGet hPhase hTerm hNoFence
+    unfold handle_publish_failure
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hTerm]
+    rcases store_get_ok ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+      (fun a b => ⟨decide (a = b), by simp [ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq]⟩)
+      world.worker_fences sandbox with ⟨oFence, hoFence⟩
+    rw [hoFence, bind_tc_ok]
+    have hNeFence : oFence ≠ some { epoch := record.epoch, terminal := true } := by
+      intro hEq
+      exact hNoFence (hoFence.trans (congrArg ok hEq))
+    rw [option_worker_fence_ne_of_ne _ _ hNeFence, bind_tc_ok]
+    rfl
+  · intro world sandbox failure record hUp hGet hPhase hTerm hFence hEff hVms
+    unfold handle_publish_failure
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp [Bool.false_eq_true, hTerm, hFence, bind_tc_ok,
+      option_worker_fence_ne_self, hEff, hVms]
+  · intro world sandbox failure record hUp hGet hPhase hTerm hFence hEff hVms hStops
+    unfold handle_publish_failure
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp [Bool.false_eq_true, hTerm, hFence, bind_tc_ok,
+      option_worker_fence_ne_self, hEff, hVms, hStops]
+  · intro world sandbox failure record hUp hGet hPhase hTerm hFence hEff hVms hStops hSlots
+    unfold handle_publish_failure
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp [Bool.false_eq_true, hTerm, hFence, bind_tc_ok,
+      option_worker_fence_ne_self, hEff, hVms, hStops, hSlots]
+  · intro world sandbox failure record op hUp hGet hPhase hTerm hFence hEff
+      hVms hStops hSlots hCurOp hSt
+    unfold handle_publish_failure
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hTerm, hFence, bind_tc_ok,
+      option_worker_fence_ne_self, hEff, hVms, hStops, hSlots, hCurOp]
+    rw [partial_eq_ne_of_ne OperationStatus.Insts.CoreCmpPartialEqOperationStatus
+      operation_status_eq_false_of_ne hSt]
+    simp [bind_tc_ok]
+  · intro world sandbox failure record op hUp hGet hPhase hTerm hFence hEff
+      hVms hStops hSlots hCurOp hSt hKill
+    unfold handle_publish_failure
+    rw [hUp, if_pos rfl, hGet, bind_tc_ok]
+    dsimp only
+    rw [hPhase, partial_eq_ne_of_eq Phase.Insts.CoreCmpPartialEqPhase
+      (fun a => (phase_eq_true_iff a a).mpr rfl) Phase.Revoking, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hTerm, hFence, bind_tc_ok,
+      option_worker_fence_ne_self, hEff, hVms, hStops, hSlots, hCurOp]
+    rw [hSt, partial_eq_ne_of_eq OperationStatus.Insts.CoreCmpPartialEqOperationStatus
+      (fun a => (operation_status_eq_true_iff a a).mpr rfl)
+      (OperationStatus.Compensating failure), bind_tc_ok]
+    simp [hKill, recoverable_operation_kind]
   · intro world sandbox failure decision hOk
     unfold handle_publish_failure at hOk
     by_cases hUp : world.controller_up = true

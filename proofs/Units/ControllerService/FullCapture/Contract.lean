@@ -28,15 +28,37 @@ def PermitsProtectedDispatchAllowsTerminalStop : Prop :=
   ∀ (cmd : Command) (unfinished_capture : Bool),
     permits_protected_dispatch cmd unfinished_capture true = ok true
 
-/-- Once a capture end record is present, `FreezeVm` and `SealSnapshot` are never permitted. -/
+/-- Full bidirectional characterization of `permits_capture_after_end`: permits dispatch iff
+no capture end record exists, OR the command is `CommitSnapshot`, `completed.isSome = true`,
+and the end record is `CaptureEndRecord.WorkerEnded`. All other commands (including `FreezeVm`
+and `SealSnapshot`) and non-`WorkerEnded` / incomplete cases are strictly blocked. -/
 @[qedup.spec id := "permits_capture_after_end_blocks_freeze_and_seal", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::full::claim::permits_capture_after_end"]
 def PermitsCaptureAfterEndBlocksFreezeAndSeal : Prop :=
-  ∀ (s : SandboxId) (e g : Std.U64) (v : VmId) (f : FsId) (sn : SnapshotId)
-    (m : SnapshotManifestRef)
+  ∀ (cmd : Command)
     (completed : Option sandproof_protocol.lifecycle.digest.ContentDigest)
-    (endRec : CaptureEndRecord),
-    permits_capture_after_end (Command.FreezeVm s e g v) completed (some endRec) = ok false ∧
-    permits_capture_after_end (Command.SealSnapshot s e g v f sn m) completed (some endRec) = ok false
+    (endRec : Option CaptureEndRecord),
+    permits_capture_after_end cmd completed endRec = ok true ↔
+      (endRec = none ∨
+       ((∃ s e g sn m, cmd = Command.CommitSnapshot s e g sn m) ∧
+        completed.isSome = true ∧
+        (∃ obs, endRec = some (CaptureEndRecord.WorkerEnded obs))))
+
+/-- Full bidirectional characterization of `row_ready_for_unloaded`: checks `!row.terminal`,
+`row.phase = .Paused`, `row.current_vm = none`, `row.current_operation` matches `op`,
+`row.durable_snapshot = plan.target_snapshot`, and `plan.capture` permits `may_stop_original`. -/
+@[qedup.spec id := "row_ready_for_unloaded_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::full::unloaded::row_ready_for_unloaded"]
+def RowReadyForUnloadedIff : Prop :=
+  ∀ (row : SandboxRecord) (op : OperationId) (plan : OperationPlan),
+    row_ready_for_unloaded row op plan = ok true ↔
+      (row.terminal = false ∧
+       row.phase = Phase.Paused ∧
+       row.current_vm = none ∧
+       (∃ cur, row.current_operation = some cur ∧ cur.id = op) ∧
+       row.durable_snapshot = plan.target_snapshot ∧
+       (∃ cap, plan.capture = some cap ∧
+         cap.commit_val = CaptureHandoffCommitTag.registered ∧
+         cap.eligibility_val = CaptureHandoffEligibilityTag.recoverable ∧
+         cap.unload_source = true))
 
 /-- A sandbox row is not ready for `lifecycle_unloaded` if it is terminal, not `Paused`, still
 retains a live VM, or has no capture handoff. -/
