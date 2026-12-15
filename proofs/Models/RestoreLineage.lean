@@ -1,9 +1,14 @@
 import Qedup
+import Aeneas
+import Extracted.SandproofProtocol.Types
+import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
 
 /-!
 Pure monotone execution-lineage and unique restore-claim model, ported from
 `archive/proof-vault-20261208` (PR `#991`, `RestoreLineageUniqueness.lean.in`)
-to Lean 4.31.0 under the `pure_lean` stack.
+to Lean 4.31.0 and bridged directly to the Aeneas-extracted Rust protocol types
+(`Extracted.SandproofProtocol.lifecycle.request.RequestValidationFields` and
+`lifecycle.identity.IncarnationId`).
 -/
 
 namespace Proofs.Models.RestoreLineage
@@ -209,5 +214,51 @@ theorem valid_lineage_resume_captures_unique : RestoreLineageUnique := by
   have hHead := (List.pairwise_cons.mp hTail).1
   apply hHead
   simp
+
+/-! ## Bridge to Extracted `sandproof-protocol` Rust Request Types -/
+
+open Aeneas Aeneas.Std Result
+open Extracted.SandproofProtocol.lifecycle.request
+open Proofs.Units.Protocol.Lifecycle
+
+/-- Project an Aeneas-extracted `sandproof_protocol::lifecycle::request::RequestValidationFields`
+record (paired with its capture ID) into the abstract `LineageOp` alphabet. -/
+def projectProtocolOp (fields : RequestValidationFields) (capture : Std.U64) : LineageOp :=
+  match fields.op_kind with
+  | .Create => .Create fields.target_incarnation.val
+  | .Unload => .Unload fields.source_incarnation.val capture.val
+  | .Resume => .Resume fields.source_incarnation.val capture.val fields.target_incarnation.val
+  | .Renew => .Renew fields.source_incarnation.val
+  | .Destroy => .Destroy
+
+/-- Bridge theorem connecting extracted Rust `validate_lifecycle_request_fields` &
+`checked_next_incarnation` to `Models.RestoreLineage`:
+1. Any Rust-validated `Resume` request projects to a `LineageOp.Resume` whose target incarnation
+   strictly exceeds its source incarnation (`source < target`).
+2. Any sequence of extracted Rust protocol requests accepted by `scan` over `projectProtocolOp`
+   has strictly increasing, non-repeating resume capture IDs. -/
+@[qedup.spec id := "restore_lineage_extracted_protocol_bridge", stack := "pure_lean"]
+def RestoreLineageExtractedProtocolBridge : Prop :=
+  (∀ (fields : RequestValidationFields) (capture : Std.U64),
+    fields.op_kind = LifecycleOperationKind.Resume →
+    validate_lifecycle_request_fields fields = ok (core.result.Result.Ok ()) →
+    projectProtocolOp fields capture =
+      LineageOp.Resume fields.source_incarnation.val capture.val fields.target_incarnation.val ∧
+    fields.source_incarnation.val < fields.target_incarnation.val) ∧
+  (∀ (reqs : List (RequestValidationFields × Std.U64)) (final : LineageState),
+    scan (reqs.map (fun p => projectProtocolOp p.1 p.2)) initialState = some final →
+    ((reqs.map (fun p => projectProtocolOp p.1 p.2)).filterMap resumeCapture).Pairwise (· < ·))
+
+@[qedup.proof of := RestoreLineageExtractedProtocolBridge]
+theorem restore_lineage_extracted_protocol_bridge_ok : RestoreLineageExtractedProtocolBridge := by
+  refine ⟨?_, ?_⟩
+  · intro fields capture hKind hOk
+    have hGuards := (validate_lifecycle_request_guards_ok.2.2.2 fields).mp hOk
+    rcases hGuards with ⟨_, _, _, hBranch⟩
+    rcases hBranch with ⟨hCreate, _, _⟩ | ⟨_, _, hResGt⟩
+    · rw [hKind] at hCreate; cases hCreate
+    · exact ⟨by simp [projectProtocolOp, hKind], hResGt hKind⟩
+  · intro reqs final hScan
+    exact valid_lineage_resume_captures_strictly_grow _ final hScan
 
 end Proofs.Models.RestoreLineage

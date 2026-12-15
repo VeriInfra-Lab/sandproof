@@ -43,6 +43,7 @@ open Proofs.Units.CenterStore.Authority
     "model:lifecycle_kernel#lc_g2_unique_execution",
     "model:restore_lineage#restore_lineage_monotone",
     "model:restore_lineage#restore_lineage_unique",
+    "model:restore_lineage#restore_lineage_extracted_protocol_bridge",
     "unit:center_core::leaf#replay_operation_idempotent",
     "unit:center_core::leaf#replay_operation_rejects_conflict",
     "unit:center_core::leaf#sandbox_phase_state_lost_dominates",
@@ -77,6 +78,7 @@ def V9ResumeLineageSafety : Prop :=
   LC_G2_UniqueExecution ∧
   RestoreLineageMonotone ∧
   RestoreLineageUnique ∧
+  RestoreLineageExtractedProtocolBridge ∧
   ReplayOperationIdempotent ∧
   ReplayOperationRejectsConflict ∧
   SandboxPhaseStateLostDominates ∧
@@ -111,6 +113,7 @@ theorem v9_resume_lineage_safety_ok : V9ResumeLineageSafety :=
   ⟨lc_g2_unique_execution_ok,
    valid_lineage_resume_captures_strictly_grow,
    valid_lineage_resume_captures_unique,
+   restore_lineage_extracted_protocol_bridge_ok,
    replay_operation_idempotent_ok,
    replay_operation_rejects_conflict_ok,
    sandbox_phase_state_lost_dominates_ok,
