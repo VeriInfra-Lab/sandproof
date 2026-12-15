@@ -509,16 +509,19 @@ pub(crate) fn hash_file_merkle_stamped(
     abort: Option<&AtomicBool>,
     on_progress: Option<&mut dyn FnMut(u64) -> Result<(), RuntimeError>>,
 ) -> Result<[u8; 32], RuntimeError> {
+    let mut extra = [0_u8; 1];
+    let extra_before = file.read_at(&mut extra, expected_stamp.length)?;
     if !crate::snapshot_policy::accepts_stamped_measurement(
         *expected_stamp == FileStamp::from_metadata(&file.metadata()?),
-        0,
+        extra_before,
     ) {
         return Err(invalid(before_message));
     }
     let digest = hash_file_merkle_4m(file, expected_stamp.length, abort, on_progress)?;
+    let extra_after = file.read_at(&mut extra, expected_stamp.length)?;
     if !crate::snapshot_policy::accepts_stamped_measurement(
         *expected_stamp == FileStamp::from_metadata(&file.metadata()?),
-        0,
+        extra_after,
     ) {
         return Err(invalid(during_message));
     }
@@ -737,6 +740,26 @@ mod tests {
         assert_ne!(
             hash_file_merkle_4m(&file, TEN_GIB, None, None).unwrap(),
             root
+        );
+    }
+
+    #[test]
+    fn hash_file_merkle_stamped_rejects_trailing_bytes_via_real_pread() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stamped.bin");
+        std::fs::write(&path, b"abcdef").unwrap();
+        let mut file = File::options().read(true).write(true).open(&path).unwrap();
+        let mut stamp = FileStamp::from_metadata(&file.metadata().unwrap());
+        assert!(hash_file_merkle_stamped(&file, &stamp, "before", "during", None, None).is_ok());
+        // If expected_stamp.length is shorter than actual readable bytes, 1-byte pread detects it.
+        stamp.length = 5;
+        assert!(hash_file_merkle_stamped(&file, &stamp, "before", "during", None, None).is_err());
+        // Also when file grows past original stamp length.
+        let exact_stamp = FileStamp::from_metadata(&file.metadata().unwrap());
+        file.seek(std::io::SeekFrom::End(0)).unwrap();
+        file.write_all(b"g").unwrap();
+        assert!(
+            hash_file_merkle_stamped(&file, &exact_stamp, "before", "during", None, None).is_err()
         );
     }
 }

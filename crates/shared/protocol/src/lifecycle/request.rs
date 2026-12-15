@@ -85,14 +85,14 @@ pub(crate) fn validate_lifecycle_request_fields(
         return Err(ValidationError::ForeignDeployment);
     }
     match (fields.op_kind, fields.expected) {
-        (LifecycleOperationKind::Create, ExpectedSession::Absent)
-        | (
+        (LifecycleOperationKind::Create, ExpectedSession::Absent) => {}
+        (
             LifecycleOperationKind::Unload
             | LifecycleOperationKind::Resume
             | LifecycleOperationKind::Renew
             | LifecycleOperationKind::Destroy,
-            ExpectedSession::Version(_),
-        ) => {}
+            ExpectedSession::Version(version),
+        ) if version >= 1 => {}
         _ => return Err(ValidationError::InvalidExpectation),
     }
     match fields.op_kind {
@@ -164,5 +164,78 @@ impl LifecycleRequest {
     /// Refuses the first version, node, deployment, expectation or shape error.
     pub fn validate(&self, expected_node: &NodeIdentity) -> Result<(), ValidationError> {
         validate_lifecycle_request_fields(self.validation_fields(expected_node))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::internal::PositiveCounter;
+    use crate::lifecycle::{
+        ContentDigest, OperationBinding, OperationKey, PROTOCOL_VERSION, RequestSequence,
+        RequestWindowId, SessionId,
+    };
+
+    fn node() -> NodeIdentity {
+        NodeIdentity {
+            deployment_id: "deployment".try_into().unwrap(),
+            node_id: "host".try_into().unwrap(),
+            node_generation: PositiveCounter::try_from(1).unwrap(),
+        }
+    }
+
+    fn request(operation: LifecycleOperation, expected: ExpectedSession) -> LifecycleRequest {
+        let node = node();
+        LifecycleRequest {
+            binding: OperationBinding {
+                protocol_version: PROTOCOL_VERSION,
+                node: node.clone(),
+                session: SessionId::try_from("session-1").unwrap(),
+                key: OperationKey {
+                    deployment: node.deployment_id,
+                    owner: "owner".try_into().unwrap(),
+                    window: RequestWindowId::try_from(1).unwrap(),
+                    sequence: RequestSequence::try_from(1).unwrap(),
+                },
+                expected,
+            },
+            operation,
+        }
+    }
+
+    #[test]
+    fn h12_non_create_operations_reject_version_zero() {
+        let ops = [
+            LifecycleOperation::Unload {
+                source_incarnation: 1.try_into().unwrap(),
+                capture: 1.try_into().unwrap(),
+            },
+            LifecycleOperation::Resume {
+                source_incarnation: 1.try_into().unwrap(),
+                capture: 1.try_into().unwrap(),
+                target_incarnation: 2.try_into().unwrap(),
+                manifest_digest: ContentDigest::from_sha256([0; 32]),
+            },
+            LifecycleOperation::Renew {
+                incarnation: 1.try_into().unwrap(),
+                end_at_ms: 100,
+                extend_only: false,
+            },
+            LifecycleOperation::Destroy {},
+        ];
+        for op in ops {
+            assert_eq!(
+                request(op.clone(), ExpectedSession::Version(0)).validate(&node()),
+                Err(ValidationError::InvalidExpectation)
+            );
+            assert_eq!(
+                request(op.clone(), ExpectedSession::Absent).validate(&node()),
+                Err(ValidationError::InvalidExpectation)
+            );
+            assert_eq!(
+                request(op, ExpectedSession::Version(1)).validate(&node()),
+                Ok(())
+            );
+        }
     }
 }

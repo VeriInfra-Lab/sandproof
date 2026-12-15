@@ -1182,9 +1182,11 @@ impl LinuxWorker {
             .map_err(|_| "invalid host release")?
             .phase;
             if unload_epoch.is_some() {
-                return self
-                    .finish_fresh_unload(&row, &releasing, NodeRetirement::remove_original_files)
-                    .map(|()| None);
+                return self.finish_fresh_unload(
+                    &row,
+                    &releasing,
+                    NodeRetirement::remove_original_files,
+                );
             }
             self.store_release_position(&releasing)?;
             row = releasing;
@@ -1228,7 +1230,7 @@ impl LinuxWorker {
         occupied: &HostPosition,
         releasing: &HostPosition,
         remove_files: impl FnOnce(&NodeRetirement) -> NodeResult<()>,
-    ) -> NodeResult<()> {
+    ) -> NodeResult<Option<sandproof_controller_service::HostSaveBacking>> {
         let retired = releasing
             .retirement
             .as_ref()
@@ -1249,7 +1251,11 @@ impl LinuxWorker {
             || {
                 self.require_release_position(releasing, retired)?;
                 released_node_files_absent(retired)?;
-                self.publish_free(releasing)
+                self.publish_free(releasing)?;
+                Ok(retired
+                    .manifest
+                    .released_save_backing()
+                    .map(|(source, backing)| save_backing(&releasing.context, source, backing)))
             },
         )
     }

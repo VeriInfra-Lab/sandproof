@@ -144,18 +144,21 @@ fn cleanup_vm(
     while index < resources.vms.len() && result.is_none() {
         let vm = resources.vms[index];
         if !vm_reclaimed(world, vm) {
+            let vm_generation = world
+                .vm_record(vm)
+                .map_or(generation, |record| record.generation);
             if scheduled(
                 world,
                 &Command::CleanupVm {
                     sandbox,
-                    generation,
+                    generation: vm_generation,
                     vm,
                 },
             ) {
                 result = Some(WorkflowStep::Blocked);
             } else {
                 result = Some(apply(ControllerInput::Scheduler(
-                    SchedulerInput::CleanupVm(sandbox, generation, vm),
+                    SchedulerInput::CleanupVm(sandbox, vm_generation, vm),
                 )));
             }
         }
@@ -176,18 +179,23 @@ fn cleanup(world: &World, sandbox: SandboxId, generation: crate::Generation) -> 
         let slot = resources.slots[index];
         if !slot_reclaimed(world, slot) {
             found = true;
+            let slot_generation = world
+                .slot_record(slot)
+                .map_or(generation, |record| record.generation);
             if scheduled(
                 world,
                 &Command::CleanupSlot {
                     sandbox,
-                    generation,
+                    generation: slot_generation,
                     slot,
                 },
             ) {
                 result = WorkflowStep::Blocked;
             } else {
                 result = apply(ControllerInput::Scheduler(SchedulerInput::CleanupSlot(
-                    sandbox, generation, slot,
+                    sandbox,
+                    slot_generation,
+                    slot,
                 )));
             }
         }
@@ -301,7 +309,10 @@ fn revoking_step(
         ) => Some(failure),
         _ => return WorkflowStep::Blocked,
     };
+    let resume_prepare_unresolved = operation.kind == OperationKind::Resume
+        && crate::scheduler::resume_prepare_unresolved(world, sandbox, plan);
     if failure.is_some()
+        && !resume_prepare_unresolved
         && let (Some(vm), Some(slot)) = (plan.vm, plan.slot)
         && world.vm_record(vm).is_none()
     {
@@ -345,10 +356,13 @@ fn stop_next(
     while index < plan.stop_vms.len() && result.is_none() {
         let vm = plan.stop_vms[index];
         if vm_needs_stop(world, vm) {
+            let vm_generation = world
+                .vm_record(vm)
+                .map_or(record.generation, |vm_record| vm_record.generation);
             let command = Command::StopVm {
                 sandbox,
                 epoch: record.epoch,
-                generation: record.generation,
+                generation: vm_generation,
                 vm,
             };
             if scheduled(world, &command) {
@@ -356,7 +370,7 @@ fn stop_next(
             } else {
                 result = Some(apply(ControllerInput::Scheduler(SchedulerInput::StopVm(
                     sandbox,
-                    record.generation,
+                    vm_generation,
                     vm,
                 ))));
             }
@@ -424,6 +438,35 @@ fn pause_step(
     record: &crate::SandboxRecord,
     plan: &crate::OperationPlan,
 ) -> WorkflowStep {
+    let accepts_registration = plan
+        .capture
+        .is_some_and(crate::capture::CaptureHandoff::accepts_registration);
+    let may_stop_original = plan
+        .capture
+        .is_some_and(crate::capture::CaptureHandoff::may_stop_original);
+    if !accepts_registration && !may_stop_original {
+        return WorkflowStep::Blocked;
+    }
+    if may_stop_original {
+        let Some(source) = plan.target_snapshot else {
+            return WorkflowStep::Blocked;
+        };
+        let Some(vm) = plan.vm else {
+            return WorkflowStep::Blocked;
+        };
+        let stop = Command::StopVm {
+            sandbox,
+            epoch: plan.epoch,
+            generation: plan.generation,
+            vm,
+        };
+        if !crate::effect::effect_succeeded_check(world, &stop) {
+            return WorkflowStep::Blocked;
+        }
+        return apply(ControllerInput::Publication(PublicationInput::Paused(
+            sandbox, source,
+        )));
+    }
     let key = plan.key;
     let Some(source) = plan.target_snapshot else {
         return apply(ControllerInput::Scheduler(

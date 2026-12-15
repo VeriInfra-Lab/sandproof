@@ -1121,3 +1121,22 @@ async fn transitional_lifecycle_write_and_query_trigger_nonblocking_wakeup() {
         "settled Unloaded query must not wake lifecycle loop"
     );
 }
+
+#[test]
+fn continued_create_clock_regression_returns_outcome_unknown_not_busy() {
+    let fixture = Engine::new();
+    let proxy = reply_loss::ReplyLoss::new(fixture.address);
+    let authority = lifecycle_public::setup(&fixture, &proxy);
+    let (app, host, clock) = application(&authority);
+    let (session, _) = complete_continued(&app, &host);
+
+    let (entered, release) = host.block_next(session.clone());
+    let query_app = Arc::clone(&app);
+    let query_session = session.clone();
+    let query = std::thread::spawn(move || query_app.query_lifecycle("8", &query_session));
+    await_observation(&entered);
+    let before = clock.0.load(Ordering::SeqCst);
+    clock.0.store(before - 1, Ordering::SeqCst);
+    release.complete();
+    assert_eq!(query.join().unwrap(), Err(PortError::OutcomeUnknown));
+}

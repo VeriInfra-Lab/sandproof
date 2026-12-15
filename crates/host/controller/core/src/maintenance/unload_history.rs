@@ -86,15 +86,52 @@ fn terminal_binding(world: &World, binding: HostBinding) -> Option<(Epoch, Resto
     Some((row.epoch, source))
 }
 
+fn find_pause_epoch_index(
+    records: &[(OperationKey, crate::OperationLedgerRecord)],
+    sandbox: crate::SandboxId,
+    epoch: Epoch,
+) -> Option<usize> {
+    let mut index = 0;
+    while index < records.len() {
+        let (prior, ledger) = &records[index];
+        if prior.sandbox == sandbox && ledger.operation.epoch.checked_add(1) == Some(epoch) {
+            return Some(index);
+        }
+        index += 1;
+    }
+    None
+}
+
+fn pause_plan_matches(
+    world: &World,
+    prior: OperationKey,
+    binding: HostBinding,
+    source: RestoreSource,
+) -> bool {
+    let Some(plan) = world.operation_plan(prior) else {
+        return false;
+    };
+    let Some(handoff) = plan.capture else {
+        return false;
+    };
+    plan.generation == binding.generation
+        && plan.vm == Some(binding.vm)
+        && plan.target_snapshot == Some(source)
+        && plan.close_slots.contains(&binding.network)
+        && handoff.commit() == crate::capture::CaptureCommit::Registered
+        && handoff.has_unload_source()
+        && handoff.eligibility() == crate::capture::RestoreEligibility::Revoked
+}
+
 pub(super) fn completed_pause_epoch(
     world: &World,
     binding: HostBinding,
     epoch: Epoch,
     source: RestoreSource,
 ) -> Option<Epoch> {
-    let (prior, ledger) = world.operation_records().iter().find(|(prior, ledger)| {
-        prior.sandbox == binding.sandbox && ledger.operation.epoch.checked_add(1) == Some(epoch)
-    })?;
+    let records = world.operation_records();
+    let found_index = find_pause_epoch_index(records, binding.sandbox, epoch)?;
+    let (prior, ledger) = &records[found_index];
     if ledger.operation.kind != OperationKind::Pause
         || ledger.operation.status != OperationStatus::Succeeded
         || ledger.result != Some(OperationResult::Paused(source))
@@ -102,17 +139,7 @@ pub(super) fn completed_pause_epoch(
             != (OperationInput::Pause {
                 generation: binding.generation,
             })
-        || world.operation_plan(*prior).is_none_or(|plan| {
-            plan.generation != binding.generation
-                || plan.vm != Some(binding.vm)
-                || plan.target_snapshot != Some(source)
-                || !plan.close_slots.contains(&binding.network)
-                || plan.capture.is_none_or(|capture| {
-                    capture.commit() != crate::capture::CaptureCommit::Registered
-                        || !capture.has_unload_source()
-                        || capture.eligibility() != crate::capture::RestoreEligibility::Revoked
-                })
-        })
+        || !pause_plan_matches(world, *prior, binding, source)
     {
         return None;
     }

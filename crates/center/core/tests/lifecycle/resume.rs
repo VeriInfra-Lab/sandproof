@@ -420,3 +420,171 @@ fn renewal_observes_the_resumed_origin_after_the_old_deadline() {
         source.max_end_at_ms
     );
 }
+
+#[test]
+fn resume_rejects_incompatible_draining_node_and_insufficient_free_compute() {
+    let (before, unload) = source();
+    let owner = "1".try_into().unwrap();
+
+    // Incompatible Draining node must be rejected with Unavailable.
+    let mut bad_proto_json = serde_json::to_value(&before).unwrap();
+    bad_proto_json["nodes"][0]["mode"] = "draining".into();
+    bad_proto_json["nodes"][0]["protocol_version"] =
+        (sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION + 1).into();
+    let bad_proto: CenterState = serde_json::from_value(bad_proto_json).unwrap();
+    assert!(bad_proto.is_valid());
+    assert_eq!(
+        bad_proto.accept_lifecycle(&owner, &input(&unload), 170),
+        Err(DecisionError::Unavailable)
+    );
+
+    // Compatible node with insufficient physical free compute must fail with Capacity.
+    for field in ["instances", "cpu", "memory_bytes"] {
+        let mut low_free_json = serde_json::to_value(&before).unwrap();
+        low_free_json["nodes"][0]["free"][field] = 0.into();
+        let low_free: CenterState = serde_json::from_value(low_free_json).unwrap();
+        assert!(low_free.is_valid());
+        assert_eq!(
+            low_free.accept_lifecycle(&owner, &input(&unload), 170),
+            Err(DecisionError::Capacity),
+            "{field}"
+        );
+    }
+
+    // Disk capacity was already retained while unloaded, so zero free disk does
+    // not block resuming when compute (instances, cpu, memory_bytes) fits.
+    let mut low_disk_json = serde_json::to_value(&before).unwrap();
+    low_disk_json["nodes"][0]["free"]["disk_bytes"] = 0.into();
+    let low_disk: CenterState = serde_json::from_value(low_disk_json).unwrap();
+    assert!(low_disk.is_valid());
+    assert!(
+        low_disk
+            .accept_lifecycle(&owner, &input(&unload), 170)
+            .is_ok()
+    );
+}
+
+#[test]
+fn observed_resume_rejects_pending_unload_as_stale_and_renew_mismatch_as_conflict() {
+    let (pending, mut obs, _) = continued_resume();
+    obs.readiness = CurrentResumeReadiness::Observed {
+        facts: CurrentReadyFacts {
+            started_at_ms: 100,
+            end_at_ms: 200,
+            max_end_at_ms: 600,
+            startup_deadline_ms: 1010,
+            observed_at_ms: 185,
+        },
+    };
+    assert_eq!(
+        pending.accept_lifecycle_resume_observation(&obs),
+        Err(DecisionError::Stale)
+    );
+
+    let owner = "1".try_into().unwrap();
+    let mut create_sub = create("1", 1);
+    let LifecycleSubmission::Create { parameters, .. } = &mut create_sub else {
+        unreachable!()
+    };
+    parameters.timeout_ms = 4900;
+    parameters.max_lifetime_ms = 10_000;
+    let mut base_json = serde_json::to_value(state()).unwrap();
+    base_json["bounds"]["operations_per_sandbox"] = 8.into();
+    let base: CenterState = serde_json::from_value(base_json).unwrap();
+    let (creating, create_intent) = base.accept_lifecycle(&owner, &create_sub, 10).unwrap();
+    let mut create_obs = observed(&create_intent);
+    if let sandproof_protocol::lifecycle::CurrentCreateReadiness::Observed { facts } =
+        &mut create_obs.readiness
+    {
+        facts.end_at_ms = 5000;
+        facts.max_end_at_ms = 10_100;
+    }
+    let created = creating
+        .accept_lifecycle_create_observation(&create_obs)
+        .unwrap();
+    let (unloading, unload_intent) = created
+        .accept_lifecycle(&owner, &followup(&create_intent, 2, false), 150)
+        .unwrap();
+    let LifecycleOperation::Unload {
+        source_incarnation,
+        capture,
+    } = unload_intent.request.operation
+    else {
+        unreachable!()
+    };
+    let prior = unloading.sandboxes()[0].last_running().unwrap();
+    let unloaded = unloading
+        .accept_lifecycle_unload_observation(
+            &sandproof_protocol::lifecycle::UnloadObservation {
+                request: unload_intent.clone(),
+                outcome: sandproof_protocol::lifecycle::UnloadOutcome::Unloaded {
+                    facts: sandproof_protocol::lifecycle::UnloadedFacts {
+                        source_incarnation,
+                        capture,
+                        material_bytes: 7,
+                        manifest_digest: sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                            [7; 32],
+                        ),
+                        started_at_ms: prior.started_at_ms,
+                        end_at_ms: prior.end_at_ms,
+                        max_end_at_ms: prior.max_end_at_ms,
+                        startup_deadline_ms: prior.startup_deadline_ms,
+                    },
+                },
+            },
+            160,
+        )
+        .unwrap();
+    let (resuming, origin) = unloaded
+        .accept_lifecycle(&owner, &input(&unload_intent), 170)
+        .unwrap();
+    let running = resuming
+        .accept_lifecycle_resume_observation(&ResumeObservation {
+            request: origin.clone(),
+            current_request: origin.clone(),
+            readiness: CurrentResumeReadiness::Observed {
+                facts: CurrentReadyFacts {
+                    started_at_ms: prior.started_at_ms,
+                    end_at_ms: 5000,
+                    max_end_at_ms: 10_100,
+                    startup_deadline_ms: prior.startup_deadline_ms,
+                    observed_at_ms: 180,
+                },
+            },
+        })
+        .unwrap();
+
+    let mut key = origin.request.binding.key.clone();
+    key.sequence = 4.try_into().unwrap();
+    let (renewing, renewal) = running
+        .accept_lifecycle(
+            &owner,
+            &LifecycleSubmission::Renew {
+                key,
+                session: origin.request.binding.session.clone(),
+                expected_version: origin.accepted_version,
+                timeout_secs: 1,
+                extend_only: true,
+            },
+            185,
+        )
+        .unwrap();
+    // Protocol extend_only permits facts.end_at_ms >= 1185, while Center requires exact 5000.
+    let mismatch = ResumeObservation {
+        request: origin,
+        current_request: renewal,
+        readiness: CurrentResumeReadiness::Observed {
+            facts: CurrentReadyFacts {
+                started_at_ms: prior.started_at_ms,
+                end_at_ms: 2000,
+                max_end_at_ms: 10_100,
+                startup_deadline_ms: prior.startup_deadline_ms,
+                observed_at_ms: 190,
+            },
+        },
+    };
+    assert_eq!(
+        renewing.accept_lifecycle_resume_observation(&mismatch),
+        Err(DecisionError::Conflict)
+    );
+}

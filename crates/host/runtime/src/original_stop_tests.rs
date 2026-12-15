@@ -42,32 +42,30 @@ fn record(source: &RuntimeProcessIdentity) -> ProcessRecord {
 }
 
 fn save(runtime: &Runtime, record: &ProcessRecord) {
-    fs::write(
-        runtime
-            .config
-            .chroot_base
-            .join(".claims")
-            .join(ID)
-            .join("record.json"),
-        serde_json::to_vec(record).unwrap(),
-    )
-    .unwrap();
+    use std::os::unix::fs::PermissionsExt as _;
+    let path = runtime
+        .config
+        .chroot_base
+        .join(".claims")
+        .join(ID)
+        .join("record.json");
+    fs::write(&path, serde_json::to_vec(record).unwrap()).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
 }
 
 fn save_without_boot(runtime: &Runtime, record: &ProcessRecord) -> Vec<u8> {
+    use std::os::unix::fs::PermissionsExt as _;
     let mut value = serde_json::to_value(record).unwrap();
     value.as_object_mut().unwrap().remove("boot_id");
     let bytes = serde_json::to_vec(&value).unwrap();
-    fs::write(
-        runtime
-            .config
-            .chroot_base
-            .join(".claims")
-            .join(ID)
-            .join("record.json"),
-        &bytes,
-    )
-    .unwrap();
+    let path = runtime
+        .config
+        .chroot_base
+        .join(".claims")
+        .join(ID)
+        .join("record.json");
+    fs::write(&path, &bytes).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     bytes
 }
 
@@ -287,4 +285,32 @@ fn sigterm_ignoring_process_stops_promptly_via_sigkill_without_5s_cliff() {
         runtime.observe_original_stopped(ID, &source).unwrap(),
         stopped
     );
+}
+
+#[test]
+fn stop_verified_pidfd_handles_esrch_on_sigterm_when_already_exited() {
+    let temp = tempfile::tempfile().unwrap();
+    let pidfd: std::os::fd::OwnedFd = temp.into();
+    let rec = ProcessRecord {
+        resource_id: ID.into(),
+        pid: 4242,
+        start_time_ticks: 99,
+        boot_id: "00000000-0000-0000-0000-000000000001".into(),
+        launch_cpu_domain: vec![0],
+    };
+    let obs = stop_verified_pidfd(
+        &rec,
+        &pidfd,
+        |_, sig| {
+            assert_eq!(sig, Signal::TERM);
+            Err(rustix::io::Errno::SRCH)
+        },
+        |_, timeout| {
+            assert_eq!(timeout, Duration::ZERO);
+            Ok(true)
+        },
+    )
+    .unwrap();
+    assert_eq!(obs.state, VmState::Stopped);
+    assert_eq!(obs.pid, 4242);
 }

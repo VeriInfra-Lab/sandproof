@@ -205,6 +205,14 @@ impl CenterState {
             .acceptance_time
             .sampled_at_ms()
             .ok_or(DecisionError::Invalid)?;
+        let node = self
+            .nodes
+            .iter()
+            .find(|node| node.identity == prior.intent.request.binding.node);
+        let node_reachable = self.node_is_reachable(&prior.intent.request.binding.node, now_ms)
+            && node.is_some_and(|n| {
+                n.protocol_version == sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION
+            });
         permits_resume_admission(
             previous.phase(),
             previous.terminating(),
@@ -213,10 +221,26 @@ impl CenterState {
             source.end_at_ms,
             source.max_end_at_ms,
             now_ms,
-            self.node_is_reachable(&prior.intent.request.binding.node, now_ms),
+            node_reachable,
             previous.operations.len(),
             usize::from(self.bounds.operations_per_sandbox) - 1,
         )?;
+        let Some(LifecycleOperation::Create { create, .. }) = previous
+            .operations
+            .first()
+            .map(|op| &op.intent.request.operation)
+        else {
+            return Err(DecisionError::Invalid);
+        };
+        let reacquired = sandproof_protocol::internal::lifecycle::Resources {
+            instances: create.resources.instances,
+            cpu: create.resources.cpu,
+            memory_bytes: create.resources.memory_bytes,
+            disk_bytes: 0,
+        };
+        if !node.is_some_and(|n| reacquired.fits(n.free)) {
+            return Err(DecisionError::Capacity);
+        }
         let target_incarnation = source
             .source_incarnation
             .checked_next()
@@ -308,31 +332,7 @@ impl CenterState {
                 target.resume_state_lost = true;
             }
             CurrentResumeReadiness::Observed { facts } => {
-                let source = resume_source(session).ok_or(DecisionError::Invalid)?;
-                // A continued Unload preserves the latest applied lifetime,
-                // including a renewal of this same resumed execution. The
-                // captured source remains immutable; it is not a new deadline.
-                let lifetime = if matches!(
-                    current.intent.request.operation,
-                    LifecycleOperation::Unload { .. }
-                ) && current
-                    .unloaded
-                    .as_ref()
-                    .is_some_and(|saved| saved.outcome.continued().is_some())
-                {
-                    match applied_renewal_after_origin(&session.operations, origin) {
-                        Some(index) => &session.operations[index].intent,
-                        None => &current.intent,
-                    }
-                } else {
-                    &current.intent
-                };
-                let matches =
-                    if matches!(lifetime.request.operation, LifecycleOperation::Renew { .. }) {
-                        facts.matches_resumed_renewal(origin, lifetime, source)
-                    } else {
-                        facts.matches_resumed(origin, source)
-                    };
+                let matches = resumed_observed_facts_match(session, current, origin, facts)?;
                 let saved = current.running();
                 let saved_matches = saved.is_some_and(|s| {
                     s.started_at_ms == facts.started_at_ms
@@ -365,6 +365,63 @@ impl CenterState {
         }
         Ok(next)
     }
+}
+
+fn resumed_observed_facts_match(
+    session: &Sandbox,
+    current: &LifecycleOperationRecord,
+    origin: &super::AcceptedLifecycleIntent,
+    facts: &super::CurrentReadyFacts,
+) -> Result<bool, DecisionError> {
+    let is_unload = matches!(
+        current.intent.request.operation,
+        LifecycleOperation::Unload { .. }
+    );
+    let is_continued = is_unload
+        && current
+            .unloaded
+            .as_ref()
+            .is_some_and(|saved| saved.outcome.continued().is_some());
+    if is_unload && !is_continued {
+        return Err(DecisionError::Stale);
+    }
+    let source = resume_source(session).ok_or(DecisionError::Invalid)?;
+    // A continued Unload preserves the latest applied lifetime,
+    // including a renewal of this same resumed execution. The
+    // captured source remains immutable; it is not a new deadline.
+    let lifetime = if is_continued {
+        match applied_renewal_after_origin(&session.operations, origin) {
+            Some(index) => &session.operations[index].intent,
+            None => &current.intent,
+        }
+    } else {
+        &current.intent
+    };
+    let mut matches = if matches!(lifetime.request.operation, LifecycleOperation::Renew { .. }) {
+        facts.matches_resumed_renewal(origin, lifetime, source)
+    } else {
+        facts.matches_resumed(origin, source)
+    };
+    if let LifecycleOperation::Renew {
+        end_at_ms,
+        extend_only,
+        ..
+    } = current.intent.request.operation
+        && current.running().is_none()
+    {
+        let prior = session.last_running().ok_or(DecisionError::Invalid)?;
+        let target_end = u64::try_from(end_at_ms).map_err(|_| DecisionError::Invalid)?;
+        let expected = if extend_only {
+            prior.end_at_ms.max(target_end)
+        } else {
+            target_end
+        };
+        matches &= facts.started_at_ms == prior.started_at_ms
+            && facts.max_end_at_ms == prior.max_end_at_ms
+            && facts.startup_deadline_ms == prior.startup_deadline_ms
+            && facts.end_at_ms == expected;
+    }
+    Ok(matches)
 }
 
 pub(super) fn resume_source(

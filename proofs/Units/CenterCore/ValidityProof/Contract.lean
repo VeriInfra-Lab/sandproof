@@ -21,13 +21,16 @@ def CheckCenterBoundsSound : Prop :=
     check_center_bounds b platform_positive nodes_len tenants_len sandboxes_len
       required_bytes operation_highwater future_live = ok true →
       1 ≤ b.max_nodes.val ∧ b.max_nodes.val ≤ 256 ∧
+      1 ≤ b.max_templates_per_node.val ∧ b.max_templates_per_node.val ≤ 1024 ∧
       1 ≤ b.max_sandboxes.val ∧ b.max_sandboxes.val ≤ 4096 ∧
       3 ≤ b.operations_per_sandbox.val ∧ b.operations_per_sandbox.val ≤ 128 ∧
+      1 ≤ b.max_options_bytes.val ∧ b.max_options_bytes.val ≤ 65536 ∧
       b.result_retention_ms.val > 0 ∧
       platform_positive = true ∧
       0 < nodes_len.val ∧ nodes_len.val ≤ b.max_nodes.val ∧
       0 < tenants_len.val ∧ tenants_len.val ≤ b.max_sandboxes.val ∧
       sandboxes_len.val ≤ b.max_sandboxes.val ∧
+      required_bytes.val ≤ 16 * 1024 * 1024 ∧
       operation_highwater.val + future_live.val ≤ Std.U64.max
 
 /-- Highwater overflow is always rejected by `check_center_bounds`. -/
@@ -40,13 +43,14 @@ def CheckCenterBoundsRejectsHighwaterOverflow : Prop :=
     check_center_bounds b platform_positive nodes_len tenants_len sandboxes_len
       required_bytes operation_highwater future_live = ok false
 
-/-- Allocation input validation rejects invalid state/create/deadline with `Invalid` and full
-sandbox tables with `Capacity`. -/
+/-- Allocation input validation rejects invalid state/create/options/deadline with `Invalid`, full
+sandbox tables with `Capacity`, and permits admission iff all guards hold. -/
 @[qedup.spec id := "check_allocation_input_guards", root := "sandproof_center_core::decision::check_allocation_input"]
 def CheckAllocationInputGuards : Prop :=
   ∀ (state_valid create_valid : Bool) (options_len : Std.Usize) (max_options_bytes : Std.U32)
     (startup_deadline_ms now_ms : Std.U64) (sandboxes_len : Std.Usize) (max_sandboxes : Std.U16),
-    ((state_valid = false ∨ create_valid = false ∨ startup_deadline_ms ≤ now_ms) →
+    ((state_valid = false ∨ create_valid = false ∨
+      options_len.val > max_options_bytes.val ∨ startup_deadline_ms ≤ now_ms) →
       check_allocation_input state_valid create_valid options_len max_options_bytes
         startup_deadline_ms now_ms sandboxes_len max_sandboxes =
         ok (core.result.Result.Err DecisionError.Invalid)) ∧
@@ -56,7 +60,15 @@ def CheckAllocationInputGuards : Prop :=
       sandboxes_len.val ≥ max_sandboxes.val) →
       check_allocation_input state_valid create_valid options_len max_options_bytes
         startup_deadline_ms now_ms sandboxes_len max_sandboxes =
-        ok (core.result.Result.Err DecisionError.Capacity))
+        ok (core.result.Result.Err DecisionError.Capacity)) ∧
+    (check_allocation_input state_valid create_valid options_len max_options_bytes
+        startup_deadline_ms now_ms sandboxes_len max_sandboxes =
+        ok (core.result.Result.Ok ()) ↔
+      (state_valid = true ∧
+       create_valid = true ∧
+       options_len.val ≤ max_options_bytes.val ∧
+       now_ms.val < startup_deadline_ms.val ∧
+       sandboxes_len.val < max_sandboxes.val))
 
 /-- Successful session number reservation strictly advances both highwaters by 1 and preserves
 overflow-free future destroy capacity for every live session plus the newly allocated one. -/

@@ -27,6 +27,84 @@ private theorem bind_eq_ok {α β : Type} {m : Result α} {f : α → Result β}
     simp only [Bind.bind, bind_div] at hd
     exact absurd hd div_not_ok
 
+private theorem loop_eq_ok_inv {α β : Type}
+    (measure : α → Nat)
+    (inv : α → Prop)
+    (post : β → Prop)
+    (body : α → Result (ControlFlow α β))
+    (hStep : ∀ x r, inv x → body x = ok r →
+      match r with
+      | ControlFlow.done y => post y
+      | ControlFlow.cont x' => inv x' ∧ measure x' < measure x)
+    (x : α) (y : β)
+    (hInv : inv x) (hOk : loop body x = ok y) :
+    post y := by
+  suffices ∀ n x, measure x = n → inv x → loop body x = ok y → post y from
+    this (measure x) x rfl hInv hOk
+  intro n
+  refine Nat.strongRecOn n (fun n ih x hMeas hInv hOk => ?_)
+  unfold loop at hOk
+  rcases bind_eq_ok hOk with ⟨r, hr, hNext⟩
+  have hS := hStep x r hInv hr
+  cases r with
+  | done y' =>
+    have hEq := Result.ok_injective hNext
+    rw [← hEq]
+    exact hS
+  | cont x' =>
+    have hLt : measure x' < n := by rw [← hMeas]; exact hS.2
+    exact ih (measure x') hLt x' rfl hS.1 hNext
+
+private theorem revoke_capture_eligibility_sandboxes (world next out : World) (sb : SandboxId)
+    (h : revoke_capture_eligibility world next sb = ok out) :
+    out.sandboxes = next.sandboxes := by
+  unfold revoke_capture_eligibility at h
+  rcases bind_eq_ok h with ⟨s, _, h1⟩
+  rcases bind_eq_ok h1 with ⟨iter, _, hLoop⟩
+  unfold revoke_capture_eligibility_loop at hLoop
+  refine loop_eq_ok_inv
+    (measure := fun p : (core.slice.iter.Iter (OperationKey × OperationPlan) × World) =>
+      p.1.slice.len - p.1.i)
+    (inv := fun p => p.2.sandboxes = next.sandboxes)
+    (post := fun res => res.sandboxes = next.sandboxes)
+    (fun (iter1, next1) => revoke_capture_eligibility_loop.body sb iter1 next1)
+    ?_ (iter, next) out rfl hLoop
+  intro ⟨iter1, next1⟩ r hInv hBody
+  unfold revoke_capture_eligibility_loop.body at hBody
+  dsimp only at hBody
+  rcases bind_eq_ok hBody with ⟨⟨o, iter2⟩, hNext, hBody2⟩
+  cases o with
+  | none =>
+    have hEq := Result.ok_injective hBody2
+    rw [← hEq]
+    exact hInv
+  | some p =>
+    have hIter : iter2.i = iter1.i + 1 ∧ iter2.slice = iter1.slice ∧ iter1.i < iter1.slice.len := by
+      unfold core.slice.iter.IteratorSliceIter.next at hNext
+      split at hNext
+      · have hEq := Prod.mk.inj (Result.ok_injective hNext)
+        refine ⟨by rw [← hEq.2], by rw [← hEq.2], by assumption⟩
+      · cases (Prod.mk.inj (Result.ok_injective hNext)).1
+    rcases bind_eq_ok hBody2 with ⟨b, _, h2⟩
+    cases b
+    · simp only [Bool.false_eq_true, ↓reduceIte] at h2
+      have hEq := Result.ok_injective h2
+      rw [← hEq]
+      exact ⟨hInv, by dsimp only; rw [hIter.1, hIter.2.1]; exact Nat.sub_lt_sub_left hIter.2.2 (Nat.lt_succ_self _)⟩
+    · simp only [↓reduceIte] at h2
+      cases hB1 : core.option.Option.is_some p.2.capture
+      · simp only [hB1, Bool.false_eq_true, ↓reduceIte] at h2
+        have hEq := Result.ok_injective h2
+        rw [← hEq]
+        exact ⟨hInv, by dsimp only; rw [hIter.1, hIter.2.1]; exact Nat.sub_lt_sub_left hIter.2.2 (Nat.lt_succ_self _)⟩
+      · simp only [hB1, ↓reduceIte] at h2
+        rcases bind_eq_ok h2 with ⟨_, _, h2⟩
+        rcases bind_eq_ok h2 with ⟨_, _, h2⟩
+        rcases bind_eq_ok h2 with ⟨_, _, h2⟩
+        have hEq := Result.ok_injective h2
+        rw [← hEq]
+        exact ⟨hInv, by dsimp only; rw [hIter.1, hIter.2.1]; exact Nat.sub_lt_sub_left hIter.2.2 (Nat.lt_succ_self _)⟩
+
 private theorem store_clone_eq {K V : Type}
     (instK : core.clone.Clone K) (instV : core.clone.Clone V)
     (s : store.Store K V) :
@@ -79,8 +157,7 @@ private theorem sandbox_record_clone_fields (record updated : SandboxRecord)
       exact (Result.ok_injective ho).symm
     | some v =>
       rw [hvm] at ho
-      simp only [ids.VmId.Insts.CoreCloneClone, ids.VmId.Insts.CoreCloneClone.clone,
-        bind_tc_ok] at ho
+      simp only [ids.VmId.Insts.CoreCloneClone.clone, bind_tc_ok] at ho
       exact (Result.ok_injective ho).symm
   subst ho'
   repeat (rcases bind_eq_ok h with ⟨_, _, h⟩)
@@ -167,7 +244,8 @@ theorem non_pause_compensation_revokes_and_terminates_ok :
     NonPauseCompensationRevokesAndTerminates := by
   intro world next sandbox record operation failure hNotPause hComp
   unfold begin_compensation at hComp
-  rcases bind_eq_ok hComp with ⟨next0, _, hComp⟩
+  rcases bind_eq_ok hComp with ⟨next0, hCloneW, hComp⟩
+  have hSandboxes0 := world_clone_sandboxes world next0 hCloneW
   rcases bind_eq_ok hComp with ⟨b, hb, hComp⟩
   have hbFalse : b = false := by
     cases hk : operation.kind with
@@ -178,16 +256,18 @@ theorem non_pause_compensation_revokes_and_terminates_ok :
       exact hb
   subst hbFalse
   simp only [Bool.false_eq_true, ↓reduceIte] at hComp
-  rcases bind_eq_ok hComp with ⟨next1, _, hComp⟩
+  rcases bind_eq_ok hComp with ⟨next1, hRevoke, hComp⟩
+  have hSandboxes1 := revoke_capture_eligibility_sandboxes world next0 next1 sandbox hRevoke
   rcases bind_eq_ok hComp with ⟨updated0, _, hComp⟩
   rcases bind_eq_ok hComp with ⟨s, hs, hComp⟩
+  rw [hSandboxes1, hSandboxes0] at hs
   rcases bind_eq_ok hComp with ⟨key, _, hComp⟩
   rcases bind_eq_ok hComp with ⟨o, _, hComp⟩
   rcases bind_eq_ok hComp with ⟨s1, _, hComp⟩
   rcases bind_eq_ok hComp with ⟨b1, _, hComp⟩
   rcases bind_eq_ok hComp with ⟨s2, _, hComp⟩
   have hEnq := enqueue_sandboxes { next1 with sandboxes := s, operations := s1, operation_plans := s2 } next _ hComp
-  refine ⟨next1.sandboxes, { updated0 with
+  refine ⟨{ updated0 with
       phase := Phase.Revoking,
       terminal := true,
       desired := Authority.Closed,

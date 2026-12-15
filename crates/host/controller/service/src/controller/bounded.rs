@@ -276,10 +276,25 @@ impl ControllerJournal {
         release: impl FnOnce(&HostSlotContext) -> Result<(), WorkerTransportError>,
         crashes: &mut impl CrashInjector,
     ) -> Result<(), JournalError> {
+        self.release_host_slot_with_save_backing(
+            context,
+            |ctx| release(ctx).map(|()| None),
+            crashes,
+        )
+    }
+
+    pub(crate) fn release_host_slot_with_save_backing(
+        &mut self,
+        context: HostSlotContext,
+        release: impl FnOnce(
+            &HostSlotContext,
+        ) -> Result<Option<crate::HostSaveBacking>, WorkerTransportError>,
+        crashes: &mut impl CrashInjector,
+    ) -> Result<(), JournalError> {
         self.begin_host_slot_release(context, crashes)?;
-        release(&context).map_err(|_| JournalError::UnresolvedAction)?;
+        let backing = release(&context).map_err(|_| JournalError::UnresolvedAction)?;
         crashes.hit(CrashPoint::AfterWorkerCall)?;
-        self.confirm_host_slot_release(context, None, crashes)
+        self.confirm_host_slot_release(context, backing.as_ref(), crashes)
     }
 
     // Same two original transactions, exposed only inside this crate so the

@@ -88,6 +88,12 @@ impl BranchPins {
         self.revoked.send_replace(true);
     }
 
+    pub(super) fn routes_dropped(&self) -> bool {
+        *self.revoked.borrow()
+            && self.revoked.receiver_count() == 0
+            && crate::application::data_drain::lease_routes_dropped(self.drain.strong_count())
+    }
+
     pub(super) fn drained(&self) -> bool {
         crate::application::data_drain::pin_drained(
             *self.revoked.borrow(),
@@ -95,6 +101,19 @@ impl BranchPins {
             self.drain.strong_count(),
             self.drain.is_unknown(),
         )
+    }
+
+    #[cfg(test)]
+    pub(super) fn test_unknown(selector: BranchAccessSelector) -> Self {
+        let (revoked, rx) = watch::channel(false);
+        drop(rx);
+        let drain = DataLease::default();
+        drain.mark_unknown();
+        Self {
+            selector,
+            revoked,
+            drain,
+        }
     }
 }
 

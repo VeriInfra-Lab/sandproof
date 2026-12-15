@@ -55,7 +55,21 @@ def DecideCreateObservationReadinessFailClosed : Prop :=
         ok CreateObservationReadinessDecision.ProceedToFinalize) ↔
       (before_ms.val ≤ after_ms.val ∧ deadline_ok = true ∧
        matches_request = true ∧ matches_current = true ∧
-       readiness = CreateReadinessKind.Observed))
+       readiness = CreateReadinessKind.Observed)) ∧
+    ((decide_create_observation_readiness before_ms after_ms deadline_ok
+        matches_request matches_current readiness =
+        ok CreateObservationReadinessDecision.AcceptRefused) ↔
+      (before_ms.val ≤ after_ms.val ∧ deadline_ok = true ∧
+       matches_request = true ∧ matches_current = true ∧
+       readiness = CreateReadinessKind.Refused)) ∧
+    ((readiness = CreateReadinessKind.Pending ∨
+      readiness = CreateReadinessKind.Expired ∨
+      readiness = CreateReadinessKind.NotRunning ∨
+      readiness = CreateReadinessKind.NotCurrent ∨
+      readiness = CreateReadinessKind.Observed) →
+      decide_create_observation_readiness before_ms after_ms deadline_ok
+        matches_request matches_current readiness ≠
+        ok CreateObservationReadinessDecision.AcceptRefused)
 
 /-- **Create Observation Finalize Exact Characterization (`lifecycle_dispatch.rs`)**:
 An `Observed` probe is accepted iff any required renewal checkpoint snapshot and route
@@ -232,10 +246,22 @@ def DecideWaitRunningStepIff : Prop :=
        has_running_facts = true ∧
        now_ms.val < end_at_ms.val ∧
        post_deadline_ok = true)) ∧
-    ((intent_matches = false ∨ is_terminating = true) →
-      decide_wait_running_step intent_matches is_terminating observed phase
+    (decide_wait_running_step intent_matches is_terminating observed phase
         has_running_facts now_ms end_at_ms post_deadline_ok =
-        ok WaitRunningDecision.FailClosedUnknown)
+        ok WaitRunningDecision.FailClosedUnknown ↔
+      (intent_matches = false ∨
+       is_terminating = true ∨
+       (observed = true ∧ phase = LifecyclePhaseKind.Running ∧ has_running_facts = false))) ∧
+    (decide_wait_running_step intent_matches is_terminating observed phase
+        has_running_facts now_ms end_at_ms post_deadline_ok =
+        ok WaitRunningDecision.TimedOut ↔
+      (intent_matches = true ∧
+       is_terminating = false ∧
+       observed = true ∧
+       phase = LifecyclePhaseKind.Running ∧
+       has_running_facts = true ∧
+       now_ms.val < end_at_ms.val ∧
+       post_deadline_ok = false))
 
 /-- **Wait Terminal Absent-Record Characterization (`lifecycle_dispatch.rs`)**:
 When the active session record has been retired, `wait_current_terminal_before` succeeds iff

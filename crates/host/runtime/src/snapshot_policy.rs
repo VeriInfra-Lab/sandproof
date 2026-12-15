@@ -29,7 +29,7 @@ pub(crate) fn accepts_sealed_file(
     expected_owner: u32,
     max_length: u64,
 ) -> bool {
-    accepts(facts, expected_owner, max_length) && (facts.mode & 0o777) == 0o400
+    accepts(facts, expected_owner, max_length) && (facts.mode & 0o7777) == 0o400
 }
 
 /// Trusted parent/store directory guard used by `snapshot_store::trusted_directory`.
@@ -59,7 +59,7 @@ pub(crate) fn accepts_trusted_directory(
 
 /// Sealed capture bundle directory must belong to `expected_owner` with exact `0500` mode.
 pub(crate) fn accepts_sealed_bundle_dir(uid: u32, mode: u32, expected_owner: u32) -> bool {
-    uid == expected_owner && (mode & 0o777) == 0o500
+    uid == expected_owner && (mode & 0o7777) == 0o500
 }
 
 /// Publication precondition: non-empty bounded manifest, matching measurements,

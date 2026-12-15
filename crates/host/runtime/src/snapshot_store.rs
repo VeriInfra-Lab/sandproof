@@ -927,6 +927,7 @@ impl SnapshotStage {
         bundle::BundleMeasurements::record_success(
             &self.verified_bundle,
             self.directory_key,
+            self.digest_scheme,
             files,
             None,
         )?;

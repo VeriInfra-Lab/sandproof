@@ -51,8 +51,8 @@ def ExpectedAcceptedVersionSpec : Prop :=
 
 /-- `validate_lifecycle_request_fields` enforces protocol version (`PROTOCOL_VERSION`), node and
 deployment bindings in exact error precedence order, and accepts `Ok ()` iff all expectation and
-operation-shape invariants (`Create` ↔ `Absent` with valid parameters; non-`Create` ↔ `Version _`;
-`Resume` requires `target_incarnation > source_incarnation`) hold. -/
+operation-shape invariants (`Create` ↔ `Absent` with valid parameters; non-`Create` ↔ `Version v`
+with `v ≥ 1`; `Resume` requires `target_incarnation > source_incarnation`) hold. -/
 @[qedup.spec id := "validate_lifecycle_request_guards", root := "sandproof_protocol::lifecycle::request::validate_lifecycle_request_fields"]
 def ValidateLifecycleRequestGuards : Prop :=
   (∀ (fields : lifecycle.request.RequestValidationFields),
@@ -79,7 +79,8 @@ def ValidateLifecycleRequestGuards : Prop :=
          fields.expected = lifecycle.identity.ExpectedSession.Absent ∧
          fields.create_valid = true) ∨
         (fields.op_kind ≠ lifecycle.request.LifecycleOperationKind.Create ∧
-         (∃ v : Std.U64, fields.expected = lifecycle.identity.ExpectedSession.Version v) ∧
+         (∃ v : Std.U64,
+           fields.expected = lifecycle.identity.ExpectedSession.Version v ∧ 1 ≤ v.val) ∧
          (fields.op_kind = lifecycle.request.LifecycleOperationKind.Resume →
            fields.source_incarnation.val < fields.target_incarnation.val)))))
 
@@ -108,54 +109,67 @@ def ValidateAcceptedIntentGuards : Prop :=
        lifecycle.authority.expected_accepted_version req.expected = ok (some ver)))
 
 /-- `is_terminal_result_fields` accepts a result iff `status = Cleaned`, the operation is
-`Destroy`, `accepted_version > 0`, retention slot is in `1..=4096`, and `accepted_version` matches
+`Destroy`, `accepted_version ≥ 2`, `expected = Version v` with `v ≥ 1`, `center_dep_ok = true`,
+retention slot is in `1..=4096`, `request_valid = true`, and `accepted_version` matches
 `expected_accepted_version`; non-terminal `Pending` observations never confirm terminal close. -/
 @[qedup.spec id := "is_terminal_result_requires_cleaned_destroy", root := "sandproof_protocol::lifecycle::confirmation::is_terminal_result_fields"]
 def IsTerminalResultRequiresCleanedDestroy : Prop :=
   ∀ (status : lifecycle.terminal.TerminalStatus) (is_destroy : Bool)
-    (accepted_version : Std.U64) (retention : lifecycle.identity.RetentionBinding)
+    (accepted_version : Std.U64) (center_dep_ok : Bool)
+    (retention : lifecycle.identity.RetentionBinding) (request_valid : Bool)
     (expected : lifecycle.identity.ExpectedSession),
     lifecycle.confirmation.is_terminal_result_fields
-      status is_destroy accepted_version retention expected = ok true ↔
+      status is_destroy accepted_version center_dep_ok retention request_valid expected = ok true ↔
       (status = lifecycle.terminal.TerminalStatus.Cleaned ∧
        is_destroy = true ∧
-       0 < accepted_version.val ∧
+       2 ≤ accepted_version.val ∧
+       (∃ v : Std.U64, expected = lifecycle.identity.ExpectedSession.Version v ∧ 1 ≤ v.val) ∧
+       lifecycle.authority.expected_accepted_version expected = ok (some accepted_version) ∧
+       center_dep_ok = true ∧
        0 < retention.slot.val ∧
        retention.slot.val ≤ 4096 ∧
-       lifecycle.authority.expected_accepted_version expected = ok (some accepted_version))
+       request_valid = true)
 
 /-- `closed_window_matches_fields` acknowledges a window close iff the observation is a valid
 `Cleaned` `Destroy` terminal result matching `terminal`, AND `retired_through = retention.window`. -/
 @[qedup.spec id := "closed_window_matches_iff", root := "sandproof_protocol::lifecycle::confirmation::closed_window_matches_fields"]
 def ClosedWindowMatchesIff : Prop :=
   ∀ (terminal_matches : Bool) (status : lifecycle.terminal.TerminalStatus)
-    (is_destroy : Bool) (accepted_version : Std.U64)
-    (retention : lifecycle.identity.RetentionBinding)
+    (is_destroy : Bool) (accepted_version : Std.U64) (center_dep_ok : Bool)
+    (retention : lifecycle.identity.RetentionBinding) (request_valid : Bool)
     (expected : lifecycle.identity.ExpectedSession)
     (retired_through : lifecycle.identity.RetentionWindowId),
     lifecycle.confirmation.closed_window_matches_fields
-      terminal_matches status is_destroy accepted_version retention expected retired_through = ok true ↔
+      terminal_matches status is_destroy accepted_version center_dep_ok retention
+      request_valid expected retired_through = ok true ↔
       (terminal_matches = true ∧
        status = lifecycle.terminal.TerminalStatus.Cleaned ∧
        is_destroy = true ∧
-       0 < accepted_version.val ∧
+       2 ≤ accepted_version.val ∧
+       (∃ v : Std.U64, expected = lifecycle.identity.ExpectedSession.Version v ∧ 1 ≤ v.val) ∧
+       lifecycle.authority.expected_accepted_version expected = ok (some accepted_version) ∧
+       center_dep_ok = true ∧
        0 < retention.slot.val ∧
        retention.slot.val ≤ 4096 ∧
-       lifecycle.authority.expected_accepted_version expected = ok (some accepted_version) ∧
+       request_valid = true ∧
        retired_through = retention.window)
 
-/-- Exact characterization of `unload_matches_request_fields`: rejects non-`Unload`, zero
-version/material bytes, mismatched `source_incarnation`/`capture`, or invalid lifetime ordering. -/
+/-- Exact characterization of `unload_matches_request_fields`: rejects non-`Unload`, version `< 2`,
+non-`Version(v ≥ 1)` expectations, mismatched center deployment, invalid request/retention,
+zero material bytes, mismatched `source_incarnation`/`capture`, or invalid lifetime ordering. -/
 @[qedup.spec id := "unload_matches_request_spec", root := "sandproof_protocol::lifecycle::unload::unload_matches_request_fields"]
 def UnloadMatchesRequestSpec : Prop :=
   ∀ (exp : lifecycle.unload.UnloadExpectation) (outcome : lifecycle.unload.UnloadOutcome),
     lifecycle.unload.unload_matches_request_fields exp outcome = ok true ↔
       (exp.request_matches = true ∧
        exp.is_unload = true ∧
-       0 < exp.accepted_version.val ∧
+       2 ≤ exp.accepted_version.val ∧
+       (∃ v : Std.U64, exp.expected = lifecycle.identity.ExpectedSession.Version v ∧ 1 ≤ v.val) ∧
        lifecycle.authority.expected_accepted_version exp.expected = ok (some exp.accepted_version) ∧
+       exp.center_deployment_matches_node = true ∧
        0 < exp.retention.slot.val ∧
        exp.retention.slot.val ≤ 4096 ∧
+       exp.request_valid = true ∧
        (outcome = lifecycle.unload.UnloadOutcome.Pending ∨
         (∃ facts, outcome = lifecycle.unload.UnloadOutcome.Unloaded facts ∧
           0 < facts.material_bytes.val ∧
@@ -260,6 +274,8 @@ def ResumeObservationGuards : Prop :=
             fields.current_renew_incarnation = some target_inc ∧
             (∀ facts, readiness = lifecycle.resume.CurrentResumeReadiness.Observed facts →
               0 ≤ fields.current_renew_end_at_ms.val ∧
+              facts.started_at_ms.val ≤ facts.startup_deadline_ms.val ∧
+              facts.started_at_ms.val ≤ facts.observed_at_ms.val ∧
               facts.observed_at_ms.val < facts.end_at_ms.val ∧
               facts.end_at_ms.val ≤ facts.max_end_at_ms.val ∧
               (if fields.current_renew_extend_only then
@@ -299,10 +315,12 @@ def IsSdkRenewalGuards : Prop :=
         else
           effective_end_at_ms = end_at_ms))
 
-/-- `create_observation_matches_fields` prevents historical success contamination on `Refused`,
-requires `historical_create_succeeded = true` on `Observed` readiness, enforces `Destroy`-only
-superseding of `Refused`, binds continued `Unload` and `Renew` to `target_incarnation` with
-bounded lifetimes, and enforces `NotCurrent` for other differing requests. -/
+/-- `create_observation_matches_fields` enforces full original and current envelope/version/retention
+validity, prevents historical success contamination on `Refused`, requires
+`historical_create_succeeded = true` on `Observed` readiness, enforces `Destroy`-only superseding
+of `Refused`, binds `current_matches_original = true` to `facts_match_create`, binds continued
+`Unload` and `Renew` to `target_incarnation` with bounded lifetimes and differing keys, and
+enforces `NotCurrent` with differing keys for other differing requests. -/
 @[qedup.spec id := "create_observation_guards", root := "sandproof_protocol::lifecycle::observation::create_observation_matches_fields"]
 def CreateObservationGuards : Prop :=
   ∀ (fields : lifecycle.observation.CreateObservationFields)
@@ -317,11 +335,18 @@ def CreateObservationGuards : Prop :=
       lifecycle.observation.create_observation_matches_fields fields readiness = ok false) ∧
     (lifecycle.observation.create_observation_matches_fields fields readiness = ok true →
       fields.request_matches = true ∧
+      fields.original_request_valid = true ∧
       fields.original_deployment_matches = true ∧
+      0 < fields.original_accepted_version.val ∧
+      lifecycle.authority.expected_accepted_version fields.original_expected =
+        ok (some fields.original_accepted_version) ∧
+      0 < fields.original_retention.slot.val ∧
+      fields.original_retention.slot.val ≤ 4096 ∧
       fields.current_envelope_matches = true ∧
       fields.current_request_valid = true ∧
       fields.original_accepted_version.val ≤ fields.current_accepted_version.val ∧
-      0 < fields.original_accepted_version.val ∧
+      lifecycle.authority.expected_accepted_version fields.current_expected =
+        ok (some fields.current_accepted_version) ∧
       (∃ target_inc,
         fields.original_target_incarnation = some target_inc ∧
         (∀ reason,
@@ -336,23 +361,54 @@ def CreateObservationGuards : Prop :=
             lifecycle.authority.expected_accepted_version fields.current_expected =
               ok (some fields.current_accepted_version) ∧
             fields.current_key_differs = true))) ∧
+        (fields.current_matches_original = true →
+          (∀ r, readiness ≠ lifecycle.observation.CurrentCreateReadiness.Refused r) →
+          readiness ≠ lifecycle.observation.CurrentCreateReadiness.NotCurrent ∧
+          (∀ facts, readiness = lifecycle.observation.CurrentCreateReadiness.Observed facts →
+            fields.historical_create_succeeded = true ∧
+            facts.startup_deadline_ms = fields.original_startup_deadline_ms ∧
+            facts.started_at_ms.val ≤ facts.startup_deadline_ms.val ∧
+            facts.started_at_ms.val + fields.original_timeout_ms.val ≤ Std.U64.max ∧
+            facts.end_at_ms.val = facts.started_at_ms.val + fields.original_timeout_ms.val ∧
+            facts.started_at_ms.val + fields.original_max_lifetime_ms.val ≤ Std.U64.max ∧
+            facts.max_end_at_ms.val = facts.started_at_ms.val + fields.original_max_lifetime_ms.val ∧
+            facts.started_at_ms.val ≤ facts.observed_at_ms.val ∧
+            facts.observed_at_ms.val < facts.end_at_ms.val ∧
+            facts.end_at_ms.val ≤ facts.max_end_at_ms.val)) ∧
         (fields.current_matches_original = false →
           (∀ r, readiness ≠ lifecycle.observation.CurrentCreateReadiness.Refused r) →
+          fields.original_accepted_version.val < fields.current_accepted_version.val ∧
+          fields.current_key_differs = true ∧
           (fields.current_op_kind = lifecycle.request.LifecycleOperationKind.Unload →
             readiness ≠ lifecycle.observation.CurrentCreateReadiness.NotCurrent →
             fields.current_unload_source_incarnation = some target_inc ∧
-            fields.original_accepted_version.val < fields.current_accepted_version.val ∧
-            fields.current_key_differs = true) ∧
+            (∀ facts, readiness = lifecycle.observation.CurrentCreateReadiness.Observed facts →
+              fields.historical_create_succeeded = true ∧
+              facts.startup_deadline_ms = fields.original_startup_deadline_ms ∧
+              facts.started_at_ms.val ≤ facts.startup_deadline_ms.val ∧
+              facts.started_at_ms.val + fields.original_max_lifetime_ms.val ≤ Std.U64.max ∧
+              facts.max_end_at_ms.val = facts.started_at_ms.val + fields.original_max_lifetime_ms.val ∧
+              facts.started_at_ms.val ≤ facts.observed_at_ms.val ∧
+              facts.observed_at_ms.val < facts.end_at_ms.val ∧
+              facts.end_at_ms.val ≤ facts.max_end_at_ms.val)) ∧
           (fields.current_op_kind = lifecycle.request.LifecycleOperationKind.Renew →
-            fields.original_accepted_version.val < fields.current_accepted_version.val ∧
-            fields.current_renew_incarnation.isSome = true ∧
+            fields.current_renew_incarnation = some target_inc ∧
+            fields.current_key_differs = true ∧
             readiness ≠ lifecycle.observation.CurrentCreateReadiness.NotCurrent ∧
             (∀ facts, readiness = lifecycle.observation.CurrentCreateReadiness.Observed facts →
               fields.historical_create_succeeded = true ∧
-              fields.current_renew_incarnation = some target_inc ∧
               0 ≤ fields.current_renew_end_at_ms.val ∧
+              facts.startup_deadline_ms = fields.original_startup_deadline_ms ∧
+              facts.started_at_ms.val ≤ facts.startup_deadline_ms.val ∧
+              facts.started_at_ms.val + fields.original_max_lifetime_ms.val ≤ Std.U64.max ∧
+              facts.max_end_at_ms.val = facts.started_at_ms.val + fields.original_max_lifetime_ms.val ∧
+              facts.started_at_ms.val ≤ facts.observed_at_ms.val ∧
               facts.observed_at_ms.val < facts.end_at_ms.val ∧
-              facts.end_at_ms.val ≤ facts.max_end_at_ms.val)) ∧
+              facts.end_at_ms.val ≤ facts.max_end_at_ms.val ∧
+              (if fields.current_renew_extend_only then
+                 Int.toNat fields.current_renew_end_at_ms.val ≤ facts.end_at_ms.val
+               else
+                 facts.end_at_ms.val = Int.toNat fields.current_renew_end_at_ms.val))) ∧
           (fields.current_op_kind ≠ lifecycle.request.LifecycleOperationKind.Unload →
             fields.current_op_kind ≠ lifecycle.request.LifecycleOperationKind.Renew →
             readiness = lifecycle.observation.CurrentCreateReadiness.NotCurrent))))

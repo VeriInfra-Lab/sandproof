@@ -817,7 +817,10 @@ pub fn handle_worker(world: &World, id: &EffectId) -> Result<WorkerDecision, Wor
                 .ok_or(WorkerReject::OperationNotFound)?;
             if record.phase != Phase::Revoking
                 || !record.terminal
-                || operation.kind != OperationKind::Create
+                || !matches!(
+                    operation.kind,
+                    OperationKind::Create | OperationKind::Resume
+                )
                 || !operation_is_compensating(operation.status)
             {
                 return Err(WorkerReject::WrongPhase);
@@ -845,6 +848,11 @@ pub fn handle_worker(world: &World, id: &EffectId) -> Result<WorkerDecision, Wor
             }
             if world.vms.contains_key(&vm) || world.net_slots.contains_key(&slot) {
                 return Err(WorkerReject::ResultAlreadyPresent);
+            }
+            if operation.kind == OperationKind::Resume
+                && crate::scheduler::resume_prepare_unresolved(world, sandbox, plan)
+            {
+                return Err(WorkerReject::ResourceBusy);
             }
             let mut next = world.clone();
             put_vm(

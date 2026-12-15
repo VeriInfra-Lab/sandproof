@@ -418,8 +418,17 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                 .authority
                 .lock()
                 .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?;
-            crate::AuthorityPort::accept_lifecycle_create_refusal(&mut *authority, &observation)
-                .map_err(crate::application::authority_error)?;
+            match crate::AuthorityPort::accept_lifecycle_create_refusal(
+                &mut *authority,
+                &observation,
+            ) {
+                Ok(_)
+                | Err(sandproof_center_store::authority::AuthorityError::Decision(
+                    sandproof_center_core::DecisionError::Stale
+                    | sandproof_center_core::DecisionError::Conflict,
+                )) => {}
+                Err(error) => return Err(crate::application::authority_error(error)),
+            }
             return authority
                 .query_public_lifecycle(owner, session)
                 .inspect_err(|error| {
@@ -437,8 +446,27 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
             .authority
             .lock()
             .map_err(|_| query_lock_error(DiagnosticStage::LifecycleQueryResult))?;
-        crate::AuthorityPort::accept_lifecycle_create_observation(&mut *authority, &observation)
-            .map_err(crate::application::authority_error)?;
+        match crate::AuthorityPort::accept_lifecycle_create_observation(
+            &mut *authority,
+            &observation,
+        ) {
+            Ok(()) => {}
+            Err(sandproof_center_store::authority::AuthorityError::Decision(
+                sandproof_center_core::DecisionError::Stale
+                | sandproof_center_core::DecisionError::Conflict,
+            )) => {
+                return authority
+                    .query_public_lifecycle(owner, session)
+                    .inspect_err(|error| {
+                        diagnostics::emit(
+                            DiagnosticStage::LifecycleQueryResult,
+                            DiagnosticFailure::Port(*error),
+                        );
+                    })
+                    .map(Some);
+            }
+            Err(error) => return Err(crate::application::authority_error(error)),
+        }
         // Commit/reaffirm first, then inspect a fresh authority under
         // the same short lock. A newer unload/termination cannot be
         // overwritten by the result of the detached observation.

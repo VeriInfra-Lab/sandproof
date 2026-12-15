@@ -181,6 +181,44 @@ impl ControllerJournal {
         FAIL_NEXT_WORK_STATE_READ.set(true);
     }
 
+    /// Returns `true` when `sandbox` is managed by `controller_lifecycle_inbox`
+    /// and its current/terminal lifecycle state has already recorded `Unload`
+    /// (without `OriginalContinued` resolution) or `Destroy`, so public data
+    /// permits must be refused even before `Phase::Pausing` commits.
+    pub(crate) fn lifecycle_blocks_data_access(
+        &self,
+        sandbox: core::SandboxId,
+    ) -> Result<bool, JournalError> {
+        self.world()?;
+        let tx = self.journal.connection.unchecked_transaction()?;
+        self.committed_world.check_identity(&tx)?;
+        let Some(inbox) = codec::load(&tx)? else {
+            tx.commit()?;
+            return Ok(false);
+        };
+        let blocked = inbox.sessions.iter().any(|session| {
+            if session.local.is_none_or(|local| local.sandbox != sandbox) {
+                return false;
+            }
+            if session.terminal {
+                return true;
+            }
+            session.entries.iter().any(|entry| {
+                entry.intent.accepted_version == session.current_version
+                    && match entry.intent.request.operation {
+                        LifecycleOperation::Destroy {} => true,
+                        LifecycleOperation::Unload { .. } => entry
+                            .unload_resolution
+                            .as_ref()
+                            .is_none_or(|r| r.result().is_none()),
+                        _ => false,
+                    }
+            })
+        });
+        tx.commit()?;
+        Ok(blocked)
+    }
+
     pub(crate) fn startup_epoch_ready(&self) -> Result<bool, JournalError> {
         self.world()?;
         let tx = self.journal.connection.unchecked_transaction()?;

@@ -317,3 +317,51 @@ async fn original_unload_sender_closes_the_live_gateway_response() {
     .expect("original relay exit must release its independent gateway drain pin");
     assert_eq!(capture_dispatches(&directory.path().join("db")).len(), 1);
 }
+
+#[tokio::test]
+async fn h3_data_gateway_handle_rejects_public_data_permit_once_unload_recorded() {
+    let directory = tempfile::tempdir().unwrap();
+    let state = running_state();
+    let app = Arc::new(lifecycle::application(
+        &directory.path().join("db"),
+        Arc::clone(&state),
+        true,
+    ));
+    let create = lifecycle::request();
+    let context = lifecycle::context();
+    app.record_lifecycle_intent(&create, &context).unwrap();
+    app.establish_lifecycle_host_epoch().unwrap();
+    lifecycle::advance(&app).unwrap();
+    let (permit, token) = app
+        .lifecycle_data_authorization(&current_identity(&create), &context, DataKind::Exec)
+        .unwrap();
+    drop(permit);
+    assert!(
+        app.data_permit(&token, DataKind::Exec).is_ok(),
+        "public data_permit must accept the credential before Unload is recorded"
+    );
+
+    // Record Unload in controller_lifecycle_inbox while sandbox is still Phase::Running.
+    let mut unload = create.clone();
+    unload.accepted_version = 2;
+    unload.request.binding.expected = ExpectedSession::Version(1);
+    unload.request.binding.key.sequence = 2.try_into().unwrap();
+    unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    app.record_lifecycle_intent(&unload, &context).unwrap();
+
+    assert!(matches!(
+        app.data_permit(&token, DataKind::Exec),
+        Err(PortError::NotFound)
+    ));
+    let mut req = request("/process.Process/Connect", false, Body::empty());
+    replace_guest_credential(&mut req, &token).unwrap();
+    let resp = handle(app, None, req).await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::UNAUTHORIZED,
+        "H3: data_gateway::handle must reject new public data_permit once Unload is recorded"
+    );
+}

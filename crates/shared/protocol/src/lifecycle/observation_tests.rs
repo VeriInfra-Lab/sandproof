@@ -138,3 +138,152 @@ fn continued_unload_observation_keeps_original_create_and_exact_current_incarnat
     view.current_request.request.binding.key.owner = "other".try_into().unwrap();
     assert!(!view.matches_request(&original));
 }
+
+#[test]
+fn h12_create_observation_enforces_all_six_guards() {
+    let original = create();
+    let mut renew_current = original.clone();
+    renew_current.accepted_version = 2;
+    renew_current.request.binding.expected = ExpectedSession::Version(1);
+    renew_current.request.binding.key.sequence = 2.try_into().unwrap();
+    renew_current.request.operation = LifecycleOperation::Renew {
+        incarnation: 2.try_into().unwrap(),
+        end_at_ms: 1100,
+        extend_only: false,
+    };
+
+    // 1. Renew targeting a different incarnation must be rejected for NotRunning | Expired | Pending.
+    for readiness in [
+        CurrentCreateReadiness::NotRunning,
+        CurrentCreateReadiness::Expired,
+        CurrentCreateReadiness::Pending,
+    ] {
+        let view = CreateObservation {
+            request: original.clone(),
+            current_request: renew_current.clone(),
+            historical_create_succeeded: true,
+            readiness,
+        };
+        assert!(!view.matches_request(&original));
+    }
+
+    // 2. Reused key (!current_key_differs) must be rejected for Renew and fallback NotCurrent.
+    let mut reused_renew = renew_current.clone();
+    reused_renew.request.operation = LifecycleOperation::Renew {
+        incarnation: 1.try_into().unwrap(),
+        end_at_ms: 1100,
+        extend_only: false,
+    };
+    reused_renew.request.binding.key = original.request.binding.key.clone();
+    assert!(
+        !CreateObservation {
+            request: original.clone(),
+            current_request: reused_renew,
+            historical_create_succeeded: true,
+            readiness: CurrentCreateReadiness::Pending,
+        }
+        .matches_request(&original)
+    );
+
+    let mut reused_destroy = original.clone();
+    reused_destroy.accepted_version = 2;
+    reused_destroy.request.binding.expected = ExpectedSession::Version(1);
+    reused_destroy.request.operation = LifecycleOperation::Destroy {};
+    assert!(
+        !CreateObservation {
+            request: original.clone(),
+            current_request: reused_destroy,
+            historical_create_succeeded: true,
+            readiness: CurrentCreateReadiness::NotCurrent,
+        }
+        .matches_request(&original)
+    );
+
+    // 3. Invalid original request must be rejected for non-Refused readiness too.
+    let mut bad_original = original.clone();
+    let LifecycleOperation::Create { create, .. } = &mut bad_original.request.operation else {
+        unreachable!()
+    };
+    create.timeout_ms = 0;
+    assert!(
+        !CreateObservation {
+            request: bad_original.clone(),
+            current_request: bad_original.clone(),
+            historical_create_succeeded: false,
+            readiness: CurrentCreateReadiness::Pending,
+        }
+        .matches_request(&bad_original)
+    );
+
+    // 4. Mismatched expected_accepted_version for original or current must be rejected.
+    let mut bad_orig_ver = original.clone();
+    bad_orig_ver.accepted_version = 2;
+    assert!(
+        !CreateObservation {
+            request: bad_orig_ver.clone(),
+            current_request: bad_orig_ver.clone(),
+            historical_create_succeeded: false,
+            readiness: CurrentCreateReadiness::Pending,
+        }
+        .matches_request(&bad_orig_ver)
+    );
+
+    let mut bad_cur_ver = original.clone();
+    bad_cur_ver.accepted_version = 2;
+    bad_cur_ver.request.binding.expected = ExpectedSession::Version(5);
+    bad_cur_ver.request.binding.key.sequence = 2.try_into().unwrap();
+    bad_cur_ver.request.operation = LifecycleOperation::Destroy {};
+    assert!(
+        !CreateObservation {
+            request: original.clone(),
+            current_request: bad_cur_ver,
+            historical_create_succeeded: false,
+            readiness: CurrentCreateReadiness::NotCurrent,
+        }
+        .matches_request(&original)
+    );
+
+    // 5. Invalid original_retention must be rejected.
+    for slot in [0, 4097] {
+        let mut bad_ret = original.clone();
+        bad_ret.retention.slot = slot;
+        assert!(
+            !CreateObservation {
+                request: bad_ret.clone(),
+                current_request: bad_ret.clone(),
+                historical_create_succeeded: false,
+                readiness: CurrentCreateReadiness::Pending,
+            }
+            .matches_request(&bad_ret)
+        );
+    }
+
+    // 6. Unload + Observed must bind startup_deadline_ms and started_at_ms + max_lifetime_ms.
+    let mut unload_current = original.clone();
+    unload_current.accepted_version = 2;
+    unload_current.request.binding.expected = ExpectedSession::Version(1);
+    unload_current.request.binding.key.sequence = 2.try_into().unwrap();
+    unload_current.request.operation = LifecycleOperation::Unload {
+        source_incarnation: 1.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    for (startup_deadline_ms, max_end_at_ms) in [(999, 501), (1000, 502)] {
+        assert!(
+            !CreateObservation {
+                request: original.clone(),
+                current_request: unload_current.clone(),
+                historical_create_succeeded: true,
+                readiness: CurrentCreateReadiness::Observed {
+                    facts: CurrentReadyFacts {
+                        started_at_ms: 1,
+                        startup_deadline_ms,
+                        observed_at_ms: 2,
+                        end_at_ms: 101,
+                        max_end_at_ms,
+                    },
+                },
+            }
+            .matches_request(&original)
+        );
+    }
+}

@@ -317,10 +317,17 @@ fn retained_successor(
             }
         }
         OperationKind::Pause => {
-            if !matches!(
+            let resumed_original = prior.operation.kind == OperationKind::Pause
+                && matches!(
+                    prior.operation.status,
+                    OperationStatus::Failed(failure)
+                        if prior.result == Some(crate::OperationResult::Failed(failure))
+                );
+            if !(matches!(
                 prior.operation.kind,
                 OperationKind::Create | OperationKind::Resume
-            ) || prior.operation.status != OperationStatus::Succeeded
+            ) && prior.operation.status == OperationStatus::Succeeded
+                || resumed_original)
             {
                 return Err(Reject::InvalidMaintenance);
             }

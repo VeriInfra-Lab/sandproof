@@ -90,6 +90,17 @@ impl ReplyLoss {
                             break;
                         }
                     };
+                    if fault == 4 {
+                        // Degrade AOF durability right after CAS commits (:0)
+                        // and before the client runs its post-write check.
+                        assert_eq!(reply, b":0\r\n");
+                        let _: () = redis::cmd("CONFIG")
+                            .arg("SET")
+                            .arg("appendfsync")
+                            .arg("everysec")
+                            .query(&mut connect(target))
+                            .unwrap();
+                    }
                     if fault == 3 {
                         // The actual Redis commit has replied. Hold its reply
                         // until the caller observes its unchanged read timeout.
@@ -145,6 +156,14 @@ impl ReplyLoss {
     pub(crate) fn lose_after(&self, preceding_writes: usize) {
         self.skip_writes.store(preceding_writes, Ordering::SeqCst);
         self.armed.store(1, Ordering::SeqCst);
+    }
+    #[allow(
+        dead_code,
+        reason = "used by C1 post-write persistence regression test"
+    )]
+    pub(crate) fn degrade_persistence_after(&self, preceding_writes: usize) {
+        self.skip_writes.store(preceding_writes, Ordering::SeqCst);
+        self.armed.store(4, Ordering::SeqCst);
     }
 }
 impl Drop for ReplyLoss {

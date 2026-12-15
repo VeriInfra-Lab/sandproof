@@ -140,6 +140,9 @@ pub fn handle_exec(
     let Some(record) = world.sandboxes.get(&sandbox) else {
         return Err(AuxiliaryReject::SandboxNotFound);
     };
+    if record.phase != Phase::Running || record.terminal {
+        return Err(AuxiliaryReject::WrongPhase);
+    }
     if !authorized(&actor, record.owner) {
         return Err(AuxiliaryReject::Unauthorized);
     }
@@ -228,6 +231,9 @@ pub fn handle_ingress(
     let Some(record) = world.sandboxes.get(&sandbox) else {
         return Err(AuxiliaryReject::SandboxNotFound);
     };
+    if record.phase != Phase::Running || record.terminal {
+        return Err(AuxiliaryReject::WrongPhase);
+    }
     if !authorized(&actor, record.owner) {
         return Err(AuxiliaryReject::Unauthorized);
     }
@@ -238,6 +244,24 @@ pub fn handle_ingress(
         event: AuxiliaryEvent::Ingress(actor, sandbox),
         next: world.clone(),
     })
+}
+
+pub(crate) fn egress_admission_gate(
+    world: &World,
+    sandbox: SandboxId,
+    vm: VmId,
+    slot: NetSlotId,
+) -> Result<(), AuxiliaryReject> {
+    let Some(record) = world.sandboxes.get(&sandbox) else {
+        return Err(AuxiliaryReject::SandboxNotFound);
+    };
+    if record.phase != Phase::Running || record.terminal {
+        return Err(AuxiliaryReject::WrongPhase);
+    }
+    if !allows_network(record, sandbox, vm, slot) {
+        return Err(AuxiliaryReject::CapabilityDenied);
+    }
+    Ok(())
 }
 
 /// Admit egress only through the exact running authority and recorded policy.
@@ -251,12 +275,10 @@ pub fn handle_egress(
     slot: NetSlotId,
     destination: Endpoint,
 ) -> Result<AuxiliaryDecision, AuxiliaryReject> {
+    egress_admission_gate(world, sandbox, vm, slot)?;
     let Some(record) = world.sandboxes.get(&sandbox) else {
         return Err(AuxiliaryReject::SandboxNotFound);
     };
-    if !allows_network(record, sandbox, vm, slot) {
-        return Err(AuxiliaryReject::CapabilityDenied);
-    }
     if !destination_allowed(record, &destination) {
         return Err(AuxiliaryReject::DestinationDenied);
     }
@@ -539,6 +561,80 @@ mod tests {
         assert_eq!(
             handle_egress(&world, SID, VmId(99), SLOT, endpoint(443)),
             Err(AuxiliaryReject::CapabilityDenied)
+        );
+    }
+
+    #[test]
+    fn h1_exec_ingress_and_egress_reject_pausing_and_terminal_even_with_running_effective() {
+        let base = running();
+        let dest = endpoint(443);
+
+        // Pausing with effective = Authority::Running must still be rejected.
+        let mut pausing = base.clone();
+        let mut rec = pausing.sandboxes.get(&SID).unwrap().clone();
+        rec.phase = crate::Phase::Pausing;
+        rec.terminal = false;
+        pausing.sandboxes.put(SID, rec);
+        assert_eq!(
+            handle_access(&pausing, AccessInput::Exec(Actor::Tenant(OWNER), SID, VM)),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+        assert_eq!(
+            handle_access(
+                &pausing,
+                AccessInput::Ingress(Actor::Tenant(OWNER), SID, VM, SLOT)
+            ),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+        assert_eq!(
+            handle_egress(&pausing, SID, VM, SLOT, dest.clone()),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+
+        // Revoking with terminal = true and effective = Authority::Running must still be rejected.
+        let mut revoking = base.clone();
+        let mut rec = revoking.sandboxes.get(&SID).unwrap().clone();
+        rec.phase = crate::Phase::Revoking;
+        rec.terminal = true;
+        revoking.sandboxes.put(SID, rec);
+        assert_eq!(
+            handle_access(&revoking, AccessInput::Exec(Actor::Tenant(OWNER), SID, VM)),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+        assert_eq!(
+            handle_access(
+                &revoking,
+                AccessInput::Ingress(Actor::Tenant(OWNER), SID, VM, SLOT)
+            ),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+        assert_eq!(
+            handle_egress(&revoking, SID, VM, SLOT, dest.clone()),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+
+        // Running with terminal = true must also be rejected.
+        let mut terminal_running = base;
+        let mut rec = terminal_running.sandboxes.get(&SID).unwrap().clone();
+        rec.terminal = true;
+        terminal_running.sandboxes.put(SID, rec);
+        assert_eq!(
+            handle_access(
+                &terminal_running,
+                AccessInput::Exec(Actor::Tenant(OWNER), SID, VM)
+            ),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+        assert_eq!(
+            handle_access(
+                &terminal_running,
+                AccessInput::Ingress(Actor::Tenant(OWNER), SID, VM, SLOT)
+            ),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+        assert_eq!(
+            handle_egress(&terminal_running, SID, VM, SLOT, dest),
+            Err(AuxiliaryReject::WrongPhase)
         );
     }
 }

@@ -354,7 +354,7 @@ fn center_actual_commit_reply_loss_blocks_dispatch_then_recovers_same_outbox() {
     let fixture = Engine::new();
     let proxy = ReplyLoss::new(fixture.address);
     let mut center = center_authority(&fixture, proxy.address);
-    proxy.lose_after(0);
+    proxy.lose_after(1);
     assert_eq!(
         center.accept_lifecycle(
             &"1".try_into().unwrap(),

@@ -517,31 +517,52 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .journal
                 .host_slot_release_pinned(sandbox)
                 .map_err(map_journal)?;
-            if !permits_slot_release_drain(
-                true,
-                watches_dropped,
-                lease_sc,
-                false,
-                true,
-                release_pinned,
-            ) {
+            let routes_dropped = watches_dropped
+                && !release_pinned
+                && lease_sc.is_none_or(crate::application::data_drain::lease_routes_dropped);
+            if !routes_dropped {
                 return Ok(false);
             }
-            let known_exit = match lease_sc {
-                Some(sc) => crate::application::data_drain::lease_drained(sc, lease_unk),
-                None => true,
-            };
+            let known_exit = lease_sc
+                .is_none_or(|sc| crate::application::data_drain::lease_drained(sc, lease_unk));
             (context, known_exit)
         };
         let (context, known_exit) = candidate;
-        if !known_exit && !super::recovery::host_routes_drained(host, &context) {
-            return Ok(false);
-        }
+        let host_drained = if known_exit {
+            false
+        } else {
+            super::recovery::host_routes_drained(host, &context)
+        };
         {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             let world = inner.journal.world().map_err(map_journal)?;
-            if !runtime_resources_reclaimed(&world, sandbox)
-                || !local_routes_dropped(&inner, sandbox)
+            let resources_reclaimed = runtime_resources_reclaimed(&world, sandbox);
+            let watches_dropped = watches_revoked_and_empty(&inner, sandbox);
+            let lease_sc = inner
+                .data_drains
+                .get(&sandbox.0)
+                .map(DataLease::strong_count);
+            let lease_unk = inner
+                .data_drains
+                .get(&sandbox.0)
+                .is_some_and(DataLease::is_unknown);
+            let release_pinned = inner
+                .journal
+                .host_slot_release_pinned(sandbox)
+                .map_err(map_journal)?;
+            if !permits_slot_release_drain(
+                resources_reclaimed,
+                watches_dropped,
+                lease_sc,
+                lease_unk,
+                host_drained,
+                release_pinned,
+            ) || !inner
+                .journal
+                .host_slot_inventory()
+                .map_err(map_journal)?
+                .into_iter()
+                .any(|(c, p)| c == context && p != core::maintenance::slots::HostSlotPhase::Free)
             {
                 return Ok(false);
             }
@@ -599,6 +620,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
         inner.restored_data_revocations.remove(&sandbox.0);
         inner.data_drains.remove(&sandbox.0);
         inner.original_data_drains.remove(&sandbox.0);
+        inner.branch_data_pins.remove(&sandbox.0);
         Ok(true)
     }
 }

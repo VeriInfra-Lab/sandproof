@@ -255,19 +255,17 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             if checkpoint_required {
                 let (state, current) = self.renewal_observation_snapshot()?;
                 original_create(&state, intent)?;
-                let Some(current) = current else {
-                    return Err(CurrentObservationError::Superseded);
+                let snapshot_present = current.is_some();
+                let route_matches = match current.as_ref() {
+                    Some(view) => {
+                        renewal_checkpoint_route(view, intent)?.as_ref() == checkpoint_route
+                    }
+                    None => false,
                 };
-                let route_matches =
-                    renewal_checkpoint_route(&current, intent)?.as_ref() == checkpoint_route;
-                let deadline_ok = if route_matches {
-                    time_left(deadline).is_ok()
-                } else {
-                    true
-                };
-                (true, route_matches, deadline_ok)
+                let deadline_ok = route_matches && time_left(deadline).is_ok();
+                (snapshot_present, route_matches, deadline_ok)
             } else {
-                (true, true, true)
+                (false, false, false)
             };
         let policy_healthy = policy
             .healthy_until(before, after, facts.observed_at_ms)
@@ -405,17 +403,13 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 match current.running() {
                     Some(facts) => {
                         let now_ms = self.now()?;
-                        let post_deadline_ok = if now_ms < facts.end_at_ms {
-                            time_left(deadline).is_ok()
-                        } else {
-                            true
-                        };
+                        let post_deadline_ok = time_left(deadline).is_ok();
                         (true, now_ms, facts.end_at_ms, post_deadline_ok)
                     }
-                    None => (false, 0, 0, true),
+                    None => (false, 0, 0, false),
                 }
             } else {
-                (false, 0, 0, true)
+                (false, 0, 0, false)
             };
             match decide_wait_running_step(
                 intent_matches,
@@ -484,27 +478,21 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                     | WaitTerminalDecision::FailClosedUnknown => Err(PortError::OutcomeUnknown),
                 };
             };
-            let current = record
-                .operations()
-                .last()
-                .ok_or(PortError::OutcomeUnknown)?;
-            let intent_matches = current.intent() == intent;
-            let (has_terminal, terminal_cleaned, terminal_matches) = match current.terminal() {
-                Some(result) => (
-                    true,
-                    result.status == sandproof_protocol::lifecycle::TerminalStatus::Cleaned,
-                    result.matches_request(intent),
-                ),
-                None => (false, false, false),
-            };
-            let deadline_ok =
-                if intent_matches && has_terminal && terminal_cleaned && terminal_matches {
-                    time_left(deadline).is_ok()
-                } else {
-                    true
+            let current = record.operations().last();
+            let has_current_op = current.is_some();
+            let intent_matches = current.is_some_and(|op| op.intent() == intent);
+            let (has_terminal, terminal_cleaned, terminal_matches) =
+                match current.and_then(|op| op.terminal()) {
+                    Some(result) => (
+                        true,
+                        result.status == sandproof_protocol::lifecycle::TerminalStatus::Cleaned,
+                        result.matches_request(intent),
+                    ),
+                    None => (false, false, false),
                 };
+            let deadline_ok = time_left(deadline).is_ok();
             match decide_wait_terminal_present(
-                true,
+                has_current_op,
                 intent_matches,
                 has_terminal,
                 terminal_cleaned,
@@ -635,7 +623,11 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 op_kind,
                 ReconcileOperationKind::Unload | ReconcileOperationKind::Destroy
             ) {
-            self.is_resumed_execution(intent)?
+            match self.is_resumed_execution(intent) {
+                Ok(is_resumed) => is_resumed,
+                Err(PortError::Busy | PortError::NotFound) => return Ok(false),
+                Err(error) => return Err(error),
+            }
         } else {
             false
         };
@@ -817,11 +809,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             ),
             None => (false, false, false, false),
         };
-        let deadline_ok = if host_ok && matches_request && (has_unloaded || has_continued) {
-            time_left(deadline).is_ok()
-        } else {
-            true
-        };
+        let deadline_ok = time_left(deadline).is_ok();
         let accept_continued = match decide_reconcile_unload_observation(
             host_ok,
             matches_request,
@@ -846,6 +834,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             Ok(()) => {
                 if accept_continued {
                     self.reconcile_continued_loss(intent, deadline)?;
+                    if let Err(CurrentObservationError::Shared(error)) = self
+                        .confirm_pending_sdk_renewal_before(
+                            &intent.request.binding.key.owner,
+                            &intent.request.binding.session,
+                            deadline,
+                        )
+                    {
+                        return Err(error);
+                    }
                 }
                 Ok(true)
             }
@@ -896,29 +893,17 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             )) => (AuthoritySaveOutcome::RecoverableConflict, None),
             Err(error) => (AuthoritySaveOutcome::FatalError, Some(error)),
         };
-        if observe_saved != AuthoritySaveOutcome::Ok {
-            return match decide_reconcile_terminal_confirm(
-                observe_saved,
-                false,
-                false,
-                AuthoritySaveOutcome::RecoverableConflict,
-            ) {
-                TerminalConfirmDecision::NotReady => Ok(false),
-                TerminalConfirmDecision::PropagateAuthorityError => {
-                    Err(observe_err.map_or(PortError::OutcomeUnknown, authority_error))
-                }
-                TerminalConfirmDecision::ConfirmedDone => Ok(true),
+        let (host_confirm_ok, host_confirm_matches, confirm_saved, confirm_err) = if observe_saved
+            == AuthoritySaveOutcome::Ok
+        {
+            let confirmed = self
+                .hosts
+                .confirm_lifecycle_terminal(&result, time_left(deadline)?)
+                .ok();
+            let (host_ok, host_matches) = match &confirmed {
+                Some(ack) => (true, ack.matches(&result)),
+                None => (false, false),
             };
-        }
-        let confirmed = self
-            .hosts
-            .confirm_lifecycle_terminal(&result, time_left(deadline)?)
-            .ok();
-        let (host_confirm_ok, host_confirm_matches) = match &confirmed {
-            Some(ack) => (true, ack.matches(&result)),
-            None => (false, false),
-        };
-        let (confirm_saved, confirm_err) =
             if let Some(ack) = confirmed.as_ref().filter(|a| a.matches(&result)) {
                 match self
                     .authority
@@ -926,15 +911,38 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                     .map_err(|_| PortError::OutcomeUnknown)?
                     .confirm_terminal(ack)
                 {
-                    Ok(()) => (AuthoritySaveOutcome::Ok, None),
+                    Ok(()) => (host_ok, host_matches, AuthoritySaveOutcome::Ok, None),
                     Err(AuthorityError::Decision(
                         DecisionError::Stale | DecisionError::Conflict | DecisionError::NotFound,
-                    )) => (AuthoritySaveOutcome::RecoverableConflict, None),
-                    Err(error) => (AuthoritySaveOutcome::FatalError, Some(error)),
+                    )) => (
+                        host_ok,
+                        host_matches,
+                        AuthoritySaveOutcome::RecoverableConflict,
+                        None,
+                    ),
+                    Err(error) => (
+                        host_ok,
+                        host_matches,
+                        AuthoritySaveOutcome::FatalError,
+                        Some(error),
+                    ),
                 }
             } else {
-                (AuthoritySaveOutcome::RecoverableConflict, None)
-            };
+                (
+                    host_ok,
+                    host_matches,
+                    AuthoritySaveOutcome::RecoverableConflict,
+                    None,
+                )
+            }
+        } else {
+            (
+                false,
+                false,
+                AuthoritySaveOutcome::RecoverableConflict,
+                observe_err,
+            )
+        };
         match decide_reconcile_terminal_confirm(
             observe_saved,
             host_confirm_ok,

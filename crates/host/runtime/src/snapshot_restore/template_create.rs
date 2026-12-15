@@ -88,8 +88,11 @@ pub struct StagedTemplateFiles {
     pub memory_stamp: FileStamp,
     #[allow(dead_code)]
     pub disk_stamp: FileStamp,
+    #[allow(dead_code)]
     pub state_bytes: u64,
+    #[allow(dead_code)]
     pub memory_bytes: u64,
+    #[allow(dead_code)]
     pub disk_bytes: u64,
     #[allow(dead_code)]
     pub clone_elapsed: Duration,
@@ -108,12 +111,17 @@ impl TemplateSnapshotCreate {
     /// Returns [`RuntimeError::InvalidConfiguration`] if `timeout` is out of
     /// bounds or `mem_backend` fails validation.
     pub fn new(spec: TemplateSnapshotSpec) -> Result<Self, RuntimeError> {
-        if spec.timeout < Duration::from_secs(1) || spec.timeout > Duration::from_mins(5) {
+        if !super::restore_timeout_valid(spec.timeout.as_secs(), spec.timeout.subsec_nanos()) {
             return Err(RuntimeError::InvalidConfiguration(
                 "template snapshot load timeout out of range",
             ));
         }
         spec.mem_backend.validate()?;
+        if spec.track_dirty_pages && matches!(spec.mem_backend, MemBackend::Uffd { .. }) {
+            return Err(RuntimeError::InvalidConfiguration(
+                "UFFD memory backend does not support dirty-page diff tracking",
+            ));
+        }
         Ok(Self { spec })
     }
 
@@ -121,17 +129,29 @@ impl TemplateSnapshotCreate {
     ///
     /// Note: Firecracker 1.16.1 `SnapshotLoadParams` uses `track_dirty_pages`
     /// (the v1.16+ replacement for `enable_diff_snapshots`) to enable dirty
-    /// page logging so Cycle 0 Pause runs as a Diff Pause.
+    /// page logging so Cycle 0 Pause runs as a Diff Pause. Load requests always
+    /// keep `resume_vm = false` so `restore-loaded.json` and `diff_parent` are
+    /// verified while `Paused` before any `PATCH /vm` resume.
     ///
     /// # Errors
     /// Returns [`RuntimeError`] if request validation fails.
     pub fn build_load_request(&self) -> Result<SnapshotLoadRequest, RuntimeError> {
-        SnapshotLoadRequest::new(
+        let request = SnapshotLoadRequest::new(
             format!("/restore/{RESTORE_STATE_FILE}"),
             self.spec.mem_backend.clone(),
             self.spec.track_dirty_pages,
-            self.spec.resume_vm,
-        )
+            false,
+        )?;
+        if !super::load_request_paused_only(
+            request.resume_vm,
+            request.clock_realtime,
+            request.network_overrides.is_empty(),
+        ) {
+            return Err(invalid(
+                "template snapshot load must remain paused without network remap",
+            ));
+        }
+        Ok(request)
     }
 
     /// Access the validated specification.
@@ -150,7 +170,7 @@ fn open_verified_template_file(
     template_dir: &File,
     name: &str,
     expected_owner: u32,
-) -> Result<(File, FileStamp), RuntimeError> {
+) -> Result<(File, FileStamp, u64), RuntimeError> {
     let file = File::from(
         fs::openat(
             template_dir,
@@ -172,8 +192,9 @@ fn open_verified_template_file(
         ));
     }
     matches_entry(template_dir, OsStr::new(name), &file)?;
+    let len = metadata.len();
     let stamp = FileStamp::from_metadata(&metadata);
-    Ok((file, stamp))
+    Ok((file, stamp, len))
 }
 
 #[derive(Clone, Copy)]
@@ -226,28 +247,23 @@ fn clone_into_jail(
     Ok((destination, stamp, len))
 }
 
-/// Zero-copy XFS `ioctl_ficlone` staging of `base-state.bin`, `base-mem.bin`,
-/// and `base-rootfs.ext4` into `jail_root/restore/` and `jail_root/rootfs.ext4`.
-///
-/// # Errors
-/// Returns [`RuntimeError`] if template verification fails, source files are
-/// writable/symlinks/hardlinked, or `ioctl_ficlone` is unsupported/fails.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn stage_template_snapshot_files(
+struct VerifiedTemplateSource {
+    base_state: File,
+    base_mem: File,
+    base_rootfs: File,
+    base_state_stamp: FileStamp,
+    base_mem_stamp: FileStamp,
+    base_rootfs_stamp: FileStamp,
+    state_bytes: u64,
+    memory_bytes: u64,
+    disk_bytes: u64,
+}
+
+fn open_verified_template_bundle(
     template_dir_path: &Path,
-    jail_root: &File,
-    layout: Option<&SnapshotLayout>,
     expected_template_owner: u32,
     expected_memory_bytes: u64,
-    target_user: u32,
-    target_group: u32,
-    use_file_backend: bool,
-) -> Result<StagedTemplateFiles, RuntimeError> {
-    let owner = JailOwner {
-        user: target_user,
-        group: target_group,
-    };
-    let start = Instant::now();
+) -> Result<VerifiedTemplateSource, RuntimeError> {
     let template_dir = File::from(
         fs::open(
             template_dir_path,
@@ -266,19 +282,45 @@ pub(crate) fn stage_template_snapshot_files(
         ));
     }
 
-    let (base_state, base_state_stamp) =
+    let (base_state, base_state_stamp, state_bytes) =
         open_verified_template_file(&template_dir, BASE_STATE_FILE, expected_template_owner)?;
-    let (base_mem, base_mem_stamp) =
+    let (base_mem, base_mem_stamp, memory_bytes) =
         open_verified_template_file(&template_dir, BASE_MEMORY_FILE, expected_template_owner)?;
-    let (base_rootfs, base_rootfs_stamp) =
+    let (base_rootfs, base_rootfs_stamp, disk_bytes) =
         open_verified_template_file(&template_dir, BASE_ROOTFS_FILE, expected_template_owner)?;
 
-    if expected_memory_bytes > 0 && base_mem.metadata()?.len() != expected_memory_bytes {
+    if expected_memory_bytes > 0 && memory_bytes != expected_memory_bytes {
         return Err(invalid(
             "base-mem.bin length differs from configured VM memory_mib",
         ));
     }
+    Ok(VerifiedTemplateSource {
+        base_state,
+        base_mem,
+        base_rootfs,
+        base_state_stamp,
+        base_mem_stamp,
+        base_rootfs_stamp,
+        state_bytes,
+        memory_bytes,
+        disk_bytes,
+    })
+}
 
+#[allow(clippy::too_many_arguments)]
+fn stage_verified_template_files(
+    source: &VerifiedTemplateSource,
+    jail_root: &File,
+    layout: Option<&SnapshotLayout>,
+    target_user: u32,
+    target_group: u32,
+    use_file_backend: bool,
+    start: Instant,
+) -> Result<StagedTemplateFiles, RuntimeError> {
+    let owner = JailOwner {
+        user: target_user,
+        group: target_group,
+    };
     fs::mkdirat(jail_root, "restore", Mode::RWXU).map_err(std::io::Error::from)?;
     let backing_dir = File::from(
         fs::openat(
@@ -294,7 +336,7 @@ pub(crate) fn stage_template_snapshot_files(
     }
 
     let (state_file, state_stamp, state_bytes) = clone_into_jail(
-        &base_state,
+        &source.base_state,
         &backing_dir,
         RESTORE_STATE_FILE,
         owner,
@@ -302,15 +344,21 @@ pub(crate) fn stage_template_snapshot_files(
         false,
     )?;
     let (memory_file, memory_stamp, memory_bytes) = clone_into_jail(
-        &base_mem,
+        &source.base_mem,
         &backing_dir,
         RESTORE_MEMORY_FILE,
         owner,
         0o400,
         use_file_backend,
     )?;
-    let (disk_file, disk_stamp, disk_bytes) =
-        clone_into_jail(&base_rootfs, jail_root, ROOTFS_FILE, owner, 0o600, false)?;
+    let (disk_file, disk_stamp, disk_bytes) = clone_into_jail(
+        &source.base_rootfs,
+        jail_root,
+        ROOTFS_FILE,
+        owner,
+        0o600,
+        false,
+    )?;
 
     fs::fchown(
         &backing_dir,
@@ -324,9 +372,9 @@ pub(crate) fn stage_template_snapshot_files(
     drop((state_file, memory_file, disk_file));
     super::sync_restore_staging(jail_root, &backing_dir)?;
 
-    if FileStamp::from_metadata(&base_state.metadata()?) != base_state_stamp
-        || FileStamp::from_metadata(&base_mem.metadata()?) != base_mem_stamp
-        || FileStamp::from_metadata(&base_rootfs.metadata()?) != base_rootfs_stamp
+    if FileStamp::from_metadata(&source.base_state.metadata()?) != source.base_state_stamp
+        || FileStamp::from_metadata(&source.base_mem.metadata()?) != source.base_mem_stamp
+        || FileStamp::from_metadata(&source.base_rootfs.metadata()?) != source.base_rootfs_stamp
     {
         return Err(invalid(
             "base template files mutated during FICLONE staging",
@@ -345,13 +393,163 @@ pub(crate) fn stage_template_snapshot_files(
     })
 }
 
-fn template_binding_digest(template_dir: &Path, staged: &StagedTemplateFiles) -> [u8; 32] {
+/// Zero-copy XFS `ioctl_ficlone` staging of `base-state.bin`, `base-mem.bin`,
+/// and `base-rootfs.ext4` into `jail_root/restore/` and `jail_root/rootfs.ext4`.
+///
+/// # Errors
+/// Returns [`RuntimeError`] if template verification fails, source files are
+/// writable/symlinks/hardlinked, or `ioctl_ficlone` is unsupported/fails.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stage_template_snapshot_files(
+    template_dir_path: &Path,
+    jail_root: &File,
+    layout: Option<&SnapshotLayout>,
+    expected_template_owner: u32,
+    expected_memory_bytes: u64,
+    target_user: u32,
+    target_group: u32,
+    use_file_backend: bool,
+) -> Result<StagedTemplateFiles, RuntimeError> {
+    let start = Instant::now();
+    let source = open_verified_template_bundle(
+        template_dir_path,
+        expected_template_owner,
+        expected_memory_bytes,
+    )?;
+    stage_verified_template_files(
+        &source,
+        jail_root,
+        layout,
+        target_user,
+        target_group,
+        use_file_backend,
+        start,
+    )
+}
+
+fn template_binding_digest_from_lengths(
+    template_dir: &Path,
+    state_bytes: u64,
+    memory_bytes: u64,
+    disk_bytes: u64,
+) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(template_dir.as_os_str().as_encoded_bytes());
-    hasher.update(staged.state_bytes.to_le_bytes());
-    hasher.update(staged.memory_bytes.to_le_bytes());
-    hasher.update(staged.disk_bytes.to_le_bytes());
+    hasher.update(state_bytes.to_le_bytes());
+    hasher.update(memory_bytes.to_le_bytes());
+    hasher.update(disk_bytes.to_le_bytes());
     hasher.finalize().into()
+}
+
+struct StagedDiffParent {
+    root: File,
+    backing_dir: File,
+    memory: File,
+    stamp: FileStamp,
+}
+
+enum StagedLaunchOutcome {
+    NoDiffParent,
+    #[cfg(test)]
+    WithStamp(FileStamp),
+    WithFiles(StagedDiffParent),
+}
+
+impl StagedLaunchOutcome {
+    fn stamp(&self) -> Option<FileStamp> {
+        match self {
+            Self::NoDiffParent => None,
+            #[cfg(test)]
+            Self::WithStamp(stamp) => Some(stamp.clone()),
+            Self::WithFiles(parent) => Some(parent.stamp.clone()),
+        }
+    }
+}
+
+type ApiExchangeFn<'a> =
+    &'a mut dyn FnMut(&str, &str, Option<&[u8]>, Duration) -> Result<Vec<u8>, RuntimeError>;
+
+struct TemplateRestoreHooks<'a> {
+    persist_intent: &'a mut dyn FnMut(&RestoreIntent) -> Result<(), RuntimeError>,
+    launch_and_stage: &'a mut dyn FnMut() -> Result<StagedLaunchOutcome, RuntimeError>,
+    verify_diff_parent: &'a mut dyn FnMut(&StagedLaunchOutcome) -> Result<(), RuntimeError>,
+    api_call: ApiExchangeFn<'a>,
+    observe_loaded: &'a mut dyn FnMut() -> Result<LoadedSnapshotObservation, RuntimeError>,
+    persist_loaded: &'a mut dyn FnMut(&LoadedRecord) -> Result<(), RuntimeError>,
+    patch_balloon: &'a mut dyn FnMut(u32) -> Result<(), RuntimeError>,
+    configure_mmds: &'a mut dyn FnMut() -> Result<(), RuntimeError>,
+}
+
+fn execute_template_restore_flow(
+    creator: &TemplateSnapshotCreate,
+    spec: &TemplateSnapshotSpec,
+    intent: &RestoreIntent,
+    has_mmds: bool,
+    hooks: TemplateRestoreHooks<'_>,
+) -> Result<LoadedSnapshotObservation, RuntimeError> {
+    // Persist restore-intent.json BEFORE VM launch so crash recovery always sees
+    // the exact template binding and track_dirty_pages configuration.
+    (hooks.persist_intent)(intent)?;
+
+    let staged_outcome = (hooks.launch_and_stage)()?;
+
+    if spec.track_dirty_pages {
+        require_snapshot_version(&(hooks.api_call)(
+            "GET",
+            "/version",
+            None,
+            Duration::from_secs(2),
+        )?)?;
+    }
+    let load_request = creator.build_load_request()?;
+    let load_bytes = load_request.to_json_bytes()?;
+    (hooks.api_call)("PUT", "/snapshot/load", Some(&load_bytes), spec.timeout)?;
+
+    (hooks.verify_diff_parent)(&staged_outcome)?;
+    let paused = (hooks.observe_loaded)()?;
+    if paused.state != LoadedSnapshotState::Paused {
+        return Err(invalid(
+            "template snapshot load left candidate in unexpected state",
+        ));
+    }
+
+    // Persist restore-loaded.json and verify diff_parent while still Paused,
+    // strictly before any PATCH /vm {"state":"Resumed"}.
+    let loaded = LoadedRecord {
+        intent_sha256: intent.digest()?,
+        process: paused.process.clone(),
+        diff_parent: staged_outcome.stamp(),
+    };
+    (hooks.persist_loaded)(&loaded)?;
+
+    if let Some(balloon_mib) = spec.balloon_amount_mib {
+        (hooks.patch_balloon)(balloon_mib)?;
+    }
+    if !spec.resume_vm {
+        return Ok(paused);
+    }
+    if has_mmds {
+        (hooks.configure_mmds)()?;
+    }
+    let api_call = hooks.api_call;
+    let observe_loaded = hooks.observe_loaded;
+    super::activate_same_loaded_candidate(
+        &paused,
+        &paused.process,
+        || {
+            api_call(
+                "PATCH",
+                "/vm",
+                Some(&serde_json::to_vec(
+                    &serde_json::json!({"state":"Resumed"}),
+                )?),
+                Duration::from_secs(2),
+            )?;
+            Ok(())
+        },
+        observe_loaded,
+    )
 }
 
 impl Runtime {
@@ -420,47 +618,64 @@ impl Runtime {
         self.create_from_template_snapshot_inner(id, spec, layout, |_, _| Ok(()))
     }
 
-    fn load_and_activate_template_snapshot(
+    #[allow(clippy::too_many_arguments)]
+    fn launch_and_stage_template_vm(
         &self,
         id: &str,
-        creator: &TemplateSnapshotCreate,
+        claim: &Path,
+        source: &VerifiedTemplateSource,
+        layout: Option<&SnapshotLayout>,
         spec: &TemplateSnapshotSpec,
+        start: Instant,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
-    ) -> Result<(), RuntimeError> {
+    ) -> Result<(Option<crate::RuntimeHelperGuard>, StagedLaunchOutcome), RuntimeError> {
+        self.reserve_jail(id, 0)?;
+        self.prepare_cgroup(id)?;
+        if self.config.private_netns.is_some() {
+            self.prepare_private_network(id, claim)?;
+        }
+        let gate = self.acquire_helper_gate()?;
+        let record = self.spawn_jailer(id, claim)?;
+        self.wait_api_socket(id, record.pid)?;
+        self.require_launch_jail(id, 0)?;
+
+        let root = File::from(
+            fs::open(
+                self.root_path(id).as_path(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        self.stage_restore_kernel(id, &root, false)?;
+        let staged = stage_verified_template_files(
+            source,
+            &root,
+            layout,
+            self.config.vm_uid,
+            self.config.vm_gid,
+            matches!(spec.mem_backend, MemBackend::File { .. }),
+            start,
+        )?;
+        let diff_parent = if spec.track_dirty_pages {
+            let (memory, stamp) = self.restored_memory_backing(&staged.backing_dir)?;
+            StagedLaunchOutcome::WithFiles(StagedDiffParent {
+                root,
+                backing_dir: staged.backing_dir,
+                memory,
+                stamp,
+            })
+        } else {
+            StagedLaunchOutcome::NoDiffParent
+        };
+
         let jail_root_path = self.root_path(id);
         prepare_uffd(
             &jail_root_path,
             &jail_root_path.join("restore").join(RESTORE_MEMORY_FILE),
         )?;
         self.require_launch_jail(id, 0)?;
-        if spec.track_dirty_pages {
-            require_snapshot_version(&self.api(id, "GET", "/version", None)?)?;
-        }
-        let defer_resume_for_mmds = spec.resume_vm && self.config.access_token_hash.is_some();
-        let mut load_request = creator.build_load_request()?;
-        if defer_resume_for_mmds {
-            load_request.resume_vm = false;
-        }
-        let load_bytes = load_request.to_json_bytes()?;
-        self.api_with_timeout(id, "PUT", "/snapshot/load", Some(&load_bytes), spec.timeout)?;
-
-        if defer_resume_for_mmds {
-            self.configure_access_metadata(id)?;
-        }
-        if let Some(balloon_mib) = spec.balloon_amount_mib {
-            self.patch_balloon(id, balloon_mib)?;
-        }
-        if defer_resume_for_mmds {
-            self.api(
-                id,
-                "PATCH",
-                "/vm",
-                Some(&serde_json::to_vec(
-                    &serde_json::json!({"state":"Resumed"}),
-                )?),
-            )?;
-        }
-        Ok(())
+        Ok((gate, diff_parent))
     }
 
     fn create_from_template_snapshot_inner(
@@ -480,45 +695,16 @@ impl Runtime {
         check_trusted_path(&self.config.kernel)?;
         check_trusted_path(&spec.template_dir)?;
 
-        let claim = self.claim_resource(id)?;
-        self.reserve_jail(id, 0)?;
-        self.prepare_cgroup(id)?;
-        if self.config.private_netns.is_some() {
-            self.prepare_private_network(id, &claim)?;
-        }
-        let _gate = self.acquire_helper_gate()?;
-        let record = self.spawn_jailer(id, &claim)?;
-        self.wait_api_socket(id, record.pid)?;
-        self.require_launch_jail(id, 0)?;
-
-        let root = File::from(
-            fs::open(
-                self.root_path(id).as_path(),
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(std::io::Error::from)?,
-        );
-        self.stage_restore_kernel(id, &root, false)?;
-        let staged = stage_template_snapshot_files(
+        let start = Instant::now();
+        let source =
+            open_verified_template_bundle(&spec.template_dir, 0, spec.expected_memory_bytes)?;
+        let work_sha256 = template_binding_digest_from_lengths(
             &spec.template_dir,
-            &root,
-            layout,
-            0,
-            spec.expected_memory_bytes,
-            self.config.vm_uid,
-            self.config.vm_gid,
-            matches!(spec.mem_backend, MemBackend::File { .. }),
-        )?;
-        let diff_parent = if spec.track_dirty_pages {
-            Some(self.restored_memory_backing(&staged.backing_dir)?)
-        } else {
-            None
-        };
-
-        self.load_and_activate_template_snapshot(id, &creator, spec, prepare_uffd)?;
-
-        let work_sha256 = template_binding_digest(&spec.template_dir, &staged);
+            source.state_bytes,
+            source.memory_bytes,
+            source.disk_bytes,
+        );
+        let claim = self.claim_resource(id)?;
         let intent = RestoreIntent {
             version: 1,
             resource_id: id.into(),
@@ -529,35 +715,61 @@ impl Runtime {
             protected_boot_plan: None,
             track_dirty_pages: spec.track_dirty_pages,
         };
-        self.write_new_record(&claim.join("restore-intent.json"), &intent)?;
-        if let Some((memory, stamp)) = &diff_parent {
-            matches_entry(&root, OsStr::new("restore"), &staged.backing_dir)?;
-            matches_entry(&staged.backing_dir, OsStr::new(RESTORE_MEMORY_FILE), memory)?;
-            if FileStamp::from_metadata(&memory.metadata()?) != *stamp {
-                return Err(invalid(
-                    "dirty template backing changed during snapshot load",
-                ));
-            }
-        }
-        let observed = self.observe_loaded_snapshot(id, TEMPLATE_SENTINEL_DIGEST, work_sha256)?;
-        let expected_state = if spec.resume_vm {
-            LoadedSnapshotState::Running
-        } else {
-            LoadedSnapshotState::Paused
-        };
-        if observed.state != expected_state {
+
+        let mut _gate = None;
+        let mut prepare_uffd = Some(prepare_uffd);
+
+        execute_template_restore_flow(
+            &creator,
+            spec,
+            &intent,
+            self.config.access_token_hash.is_some(),
+            TemplateRestoreHooks {
+                persist_intent: &mut |intent| {
+                    self.write_new_record(&claim.join("restore-intent.json"), intent)
+                },
+                launch_and_stage: &mut || {
+                    let cb = prepare_uffd
+                        .take()
+                        .ok_or(invalid("duplicate template UFFD setup"))?;
+                    let (gate, outcome) = self.launch_and_stage_template_vm(
+                        id, &claim, &source, layout, spec, start, cb,
+                    )?;
+                    _gate = gate;
+                    Ok(outcome)
+                },
+                verify_diff_parent: &mut verify_staged_diff_parent,
+                api_call: &mut |method, path, body, timeout| {
+                    self.api_with_timeout(id, method, path, body, timeout)
+                },
+                observe_loaded: &mut || {
+                    self.observe_loaded_snapshot(id, TEMPLATE_SENTINEL_DIGEST, work_sha256)
+                },
+                persist_loaded: &mut |loaded| {
+                    self.write_new_record(&claim.join("restore-loaded.json"), loaded)
+                },
+                patch_balloon: &mut |balloon_mib| self.patch_balloon(id, balloon_mib),
+                configure_mmds: &mut || self.configure_access_metadata(id),
+            },
+        )
+    }
+}
+
+fn verify_staged_diff_parent(outcome: &StagedLaunchOutcome) -> Result<(), RuntimeError> {
+    if let StagedLaunchOutcome::WithFiles(parent) = outcome {
+        matches_entry(&parent.root, OsStr::new("restore"), &parent.backing_dir)?;
+        matches_entry(
+            &parent.backing_dir,
+            OsStr::new(RESTORE_MEMORY_FILE),
+            &parent.memory,
+        )?;
+        if FileStamp::from_metadata(&parent.memory.metadata()?) != parent.stamp {
             return Err(invalid(
-                "template snapshot load left candidate in unexpected state",
+                "dirty template backing changed during snapshot load",
             ));
         }
-        let loaded = LoadedRecord {
-            intent_sha256: intent.digest()?,
-            process: observed.process.clone(),
-            diff_parent: diff_parent.map(|(_, stamp)| stamp),
-        };
-        self.write_new_record(&claim.join("restore-loaded.json"), &loaded)?;
-        Ok(observed)
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -609,6 +821,7 @@ mod tests {
         spec.mem_backend = MemBackend::Uffd {
             uds_path: "/restore/uffd.sock".into(),
         };
+        spec.track_dirty_pages = false;
         spec.resume_vm = true;
         let uffd_req = TemplateSnapshotCreate::new(spec)
             .unwrap()
@@ -621,8 +834,182 @@ mod tests {
             uffd_req["mem_backend"]["backend_path"],
             "/restore/uffd.sock"
         );
-        assert_eq!(uffd_req["track_dirty_pages"], true);
-        assert_eq!(uffd_req["resume_vm"], true);
+        assert_eq!(uffd_req["track_dirty_pages"], false);
+        assert_eq!(uffd_req["resume_vm"], false);
+    }
+
+    #[test]
+    fn template_snapshot_create_rejects_uffd_with_track_dirty_pages_and_enforces_timeout() {
+        let mut bad_uffd = TemplateSnapshotSpec::for_fast_create(
+            "/var/lib/sandproof/templates/python-3.12",
+            2048,
+            Duration::from_secs(10),
+        );
+        bad_uffd.mem_backend = MemBackend::Uffd {
+            uds_path: "/restore/uffd.sock".into(),
+        };
+        bad_uffd.track_dirty_pages = true;
+        assert!(TemplateSnapshotCreate::new(bad_uffd).is_err());
+
+        let bad_timeout = TemplateSnapshotSpec::for_fast_create(
+            "/var/lib/sandproof/templates/python-3.12",
+            2048,
+            Duration::from_secs(300) + Duration::from_nanos(1),
+        );
+        assert!(TemplateSnapshotCreate::new(bad_timeout).is_err());
+    }
+
+    #[test]
+    fn template_snapshot_create_persists_intent_and_loaded_before_resume_and_sends_paused_load() {
+        use std::cell::{Cell, RefCell};
+        let temp = tempfile::tempdir().unwrap();
+        let claim = temp.path().join(".claims").join("vm-tmpl-1");
+        std::fs::create_dir_all(&claim).unwrap();
+        let mut spec =
+            TemplateSnapshotSpec::for_fast_create(temp.path(), 128, Duration::from_secs(10));
+        spec.resume_vm = true;
+        let creator = TemplateSnapshotCreate::new(spec.clone()).unwrap();
+        let intent = RestoreIntent {
+            version: 1,
+            resource_id: "vm-tmpl-1".into(),
+            config: crate::RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                guest_instance_id: "guest".into(),
+                console_policy: None,
+                host_slot: None,
+                jailer: "/usr/bin/true".into(),
+                firecracker: "/usr/bin/true".into(),
+                chroot_base: temp.path().to_path_buf(),
+                kernel: "/kernel".into(),
+                rootfs: "/rootfs".into(),
+                vm_uid: 10001,
+                vm_gid: 10001,
+                vcpu_count: 1,
+                memory_mib: 128,
+                host_resources: None,
+                private_netns: None,
+                access_token_hash: None,
+            },
+            directory_key: TEMPLATE_SENTINEL_DIGEST,
+            manifest_sha256: TEMPLATE_SENTINEL_DIGEST,
+            work_sha256: [9_u8; 32],
+            protected_boot_plan: None,
+            track_dirty_pages: true,
+        };
+        let process = crate::RuntimeProcessIdentity {
+            pid: 42,
+            start_time_ticks: 99,
+            boot_id: "00000000-0000-0000-0000-000000000001".into(),
+        };
+        let events: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let vm_state = Cell::new(LoadedSnapshotState::Paused);
+        let backing_file = temp.path().join("restore-memory.bin");
+        std::fs::write(&backing_file, b"mem").unwrap();
+        let diff_stamp = FileStamp::from_metadata(&std::fs::metadata(&backing_file).unwrap());
+        let observed = execute_template_restore_flow(
+            &creator,
+            &spec,
+            &intent,
+            true,
+            TemplateRestoreHooks {
+                persist_intent: &mut |intent| {
+                    crate::linux::write_new_record(&claim.join("restore-intent.json"), intent)?;
+                    events.borrow_mut().push("persist_intent".into());
+                    Ok(())
+                },
+                launch_and_stage: &mut || {
+                    assert!(
+                        claim.join("restore-intent.json").exists(),
+                        "restore-intent.json must exist BEFORE VM launch"
+                    );
+                    events.borrow_mut().push("launch_and_stage".into());
+                    Ok(StagedLaunchOutcome::WithStamp(diff_stamp.clone()))
+                },
+                verify_diff_parent: &mut |_| {
+                    assert_eq!(vm_state.get(), LoadedSnapshotState::Paused);
+                    events.borrow_mut().push("verify_diff_parent".into());
+                    Ok(())
+                },
+                api_call: &mut |method, path, body, _timeout| {
+                    if (method, path) == ("GET", "/version") {
+                        events.borrow_mut().push("GET /version".into());
+                        return Ok(br#"{"firecracker_version":"1.16.1"}"#.to_vec());
+                    }
+                    if (method, path) == ("PUT", "/snapshot/load") {
+                        assert!(
+                            claim.join("restore-intent.json").exists(),
+                            "restore-intent.json must exist before PUT /snapshot/load"
+                        );
+                        assert!(
+                            !claim.join("restore-loaded.json").exists(),
+                            "restore-loaded.json is written after load while paused"
+                        );
+                        let payload: serde_json::Value =
+                            serde_json::from_slice(body.unwrap()).unwrap();
+                        assert_eq!(
+                            payload["resume_vm"], false,
+                            "PUT /snapshot/load must strictly send resume_vm = false"
+                        );
+                        assert_eq!(payload["track_dirty_pages"], true);
+                        events.borrow_mut().push("PUT /snapshot/load".into());
+                        return Ok(Vec::new());
+                    }
+                    if (method, path) == ("PATCH", "/vm") {
+                        assert!(
+                            claim.join("restore-intent.json").exists(),
+                            "restore-intent.json must exist before PATCH /vm Resumed"
+                        );
+                        assert!(
+                            claim.join("restore-loaded.json").exists(),
+                            "restore-loaded.json must exist before PATCH /vm Resumed"
+                        );
+                        assert_eq!(vm_state.get(), LoadedSnapshotState::Paused);
+                        vm_state.set(LoadedSnapshotState::Running);
+                        events.borrow_mut().push("PATCH /vm Resumed".into());
+                        return Ok(Vec::new());
+                    }
+                    unreachable!("unexpected API call {method} {path}");
+                },
+                observe_loaded: &mut || {
+                    events.borrow_mut().push("observe_loaded".into());
+                    Ok(LoadedSnapshotObservation {
+                        process: process.clone(),
+                        state: vm_state.get(),
+                    })
+                },
+                persist_loaded: &mut |loaded| {
+                    assert_eq!(vm_state.get(), LoadedSnapshotState::Paused);
+                    crate::linux::write_new_record(&claim.join("restore-loaded.json"), loaded)?;
+                    events.borrow_mut().push("persist_loaded".into());
+                    Ok(())
+                },
+                patch_balloon: &mut |_| unreachable!(),
+                configure_mmds: &mut || {
+                    assert!(claim.join("restore-loaded.json").exists());
+                    assert_eq!(vm_state.get(), LoadedSnapshotState::Paused);
+                    events.borrow_mut().push("configure_mmds".into());
+                    Ok(())
+                },
+            },
+        )
+        .unwrap();
+        assert_eq!(observed.state, LoadedSnapshotState::Running);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                "persist_intent",
+                "launch_and_stage",
+                "GET /version",
+                "PUT /snapshot/load",
+                "verify_diff_parent",
+                "observe_loaded",
+                "persist_loaded",
+                "configure_mmds",
+                "PATCH /vm Resumed",
+                "observe_loaded",
+            ]
+        );
     }
 
     #[test]

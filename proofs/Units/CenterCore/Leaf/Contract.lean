@@ -69,12 +69,13 @@ def SandboxPhaseUnloadVariants : Prop :=
     (op.unloaded = none →
       sandbox_phase_of (some op) released = ok SessionPhase.Unloading)
 
-/-- `normalized_renewal_end` never panics and always clamps the resulting deadline to `maximum_ms`. -/
+/-- `normalized_renewal_end` never panics and always equals
+`min (now_ms + seconds * 1000) maximum_ms` (without 64-bit overflow or wrap). -/
 @[qedup.spec id := "normalized_renewal_end_clamped", root := "sandproof_center_core::lifecycle::normalized_renewal_end"]
 def NormalizedRenewalEndClamped : Prop :=
   ∀ (now_ms seconds maximum_ms : Std.U64),
     ∃ res : Std.U64,
       normalized_renewal_end now_ms seconds maximum_ms = ok res ∧
-      res.val ≤ maximum_ms.val
+      res.val = min (now_ms.val + seconds.val * 1000) maximum_ms.val
 
 end Proofs.Units.CenterCore.Leaf

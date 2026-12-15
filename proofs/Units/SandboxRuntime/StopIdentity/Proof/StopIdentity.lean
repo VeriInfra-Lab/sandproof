@@ -87,4 +87,98 @@ theorem classify_verified_process_signal_iff_ok :
     cases cmd_ok <;>
     simp [hs, hZ, hX]
 
+@[qedup.proof of := ValidBootIdBytesIff]
+theorem valid_boot_id_bytes_iff_ok : ValidBootIdBytesIff := by
+  intro bytes
+  unfold valid_boot_id_bytes
+  by_cases hlen : bytes.length = 36
+  · have hlen_u : Slice.len bytes = 36#usize := by
+      apply UScalar.eq_of_val_eq
+      simpa using hlen
+    simp only [hlen_u, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, hlen, true_and]
+    let propAt (i : Nat) : Prop :=
+      (i = 8 ∨ i = 13 ∨ i = 18 ∨ i = 23 → bytes[i]! = 45#u8) ∧
+      (i ≠ 8 → i ≠ 13 → i ≠ 18 → i ≠ 23 →
+        (48 ≤ (bytes[i]!).val ∧ (bytes[i]!).val ≤ 57) ∨
+        (97 ≤ (bytes[i]!).val ∧ (bytes[i]!).val ≤ 102))
+    have hloop :
+        Aeneas.Std.WP.spec
+          (valid_boot_id_bytes_loop bytes 0#usize)
+          (fun b => b = true ↔ ∀ i, i < 36 → propAt i) := by
+      unfold valid_boot_id_bytes_loop
+      apply Aeneas.Std.loop.spec_decr_nat
+        (measure := fun idx => 36 - idx.val)
+        (inv := fun idx => idx.val ≤ 36 ∧ ∀ k, k < idx.val → propAt k)
+        (post := fun b => b = true ↔ ∀ i, i < 36 → propAt i)
+      · intro idx ⟨hidx_le, hinv⟩
+        unfold valid_boot_id_bytes_loop.body
+        by_cases hlt : idx < 36#usize
+        · have hlt_nat : idx.val < 36 := by scalar_tac
+          have hbound : idx.val < bytes.length := by omega
+          simp only [hlt, ↓reduceIte]
+          obtain ⟨b, hb_eq, hb_val⟩ :=
+            Aeneas.Std.WP.spec_imp_exists (Slice.index_usize_spec bytes idx hbound)
+          rw [hb_eq, bind_tc_ok]
+          subst hb_val
+          have hbyte_spec := valid_boot_id_byte_spec_ok idx bytes.val[idx.val]
+          have hbyte_res :
+              ∃ res : Bool, valid_boot_id_byte idx bytes.val[idx.val] = ok res := by
+            unfold valid_boot_id_byte
+            split_ifs <;> exact ⟨_, rfl⟩
+          obtain ⟨res, hres⟩ := hbyte_res
+          rw [hres, bind_tc_ok]
+          cases res
+          · simp only [Bool.false_eq_true, ↓reduceIte, Aeneas.Std.WP.spec_ok,
+              false_iff, not_forall]
+            refine ⟨idx.val, hlt_nat, ?_⟩
+            intro hprop
+            have htrue : valid_boot_id_byte idx bytes.val[idx.val] = ok true := by
+              have hget : bytes[idx.val]! = bytes.val[idx.val] := by
+                simp [Slice.getElem!_Nat_eq, List.getElem!_eq_getElem?_getD,
+                  List.getElem?_eq_getElem hbound]
+              dsimp only [propAt] at hprop
+              rw [hget] at hprop
+              by_cases hsep : idx.val = 8 ∨ idx.val = 13 ∨ idx.val = 18 ∨ idx.val = 23
+              · exact (hbyte_spec.1 hsep).mpr (hprop.1 hsep)
+              · push Not at hsep
+                exact (hbyte_spec.2 hsep.1 hsep.2.1 hsep.2.2.1 hsep.2.2.2).mpr
+                  (hprop.2 hsep.1 hsep.2.1 hsep.2.2.1 hsep.2.2.2)
+            rw [hres] at htrue
+            simp at htrue
+          · simp only [↓reduceIte]
+            obtain ⟨next, hnext, hnext_val⟩ :=
+              Aeneas.Std.WP.spec_imp_exists
+                (Usize.add_spec (x := idx) (y := 1#usize) (by scalar_tac))
+            rw [hnext, bind_tc_ok]
+            simp only [Aeneas.Std.WP.spec_ok]
+            refine ⟨⟨by scalar_tac, ?_⟩, by scalar_tac⟩
+            intro k hk
+            by_cases hkeq : k = idx.val
+            · subst hkeq
+              have hget : bytes[idx.val]! = bytes.val[idx.val] := by
+                simp [Slice.getElem!_Nat_eq, List.getElem!_eq_getElem?_getD,
+                  List.getElem?_eq_getElem hbound]
+              dsimp only [propAt]
+              rw [hget]
+              constructor
+              · intro hsep
+                exact (hbyte_spec.1 hsep).mp hres
+              · intro h1 h2 h3 h4
+                exact (hbyte_spec.2 h1 h2 h3 h4).mp hres
+            · exact hinv k (by scalar_tac)
+        · simp only [hlt, ↓reduceIte, Aeneas.Std.WP.spec_ok, true_iff]
+          intro i hi
+          exact hinv i (by scalar_tac)
+      · exact ⟨by scalar_tac, fun k hk => by scalar_tac⟩
+    rcases Aeneas.Std.WP.spec_imp_exists hloop with ⟨b, hb_eq, hb_iff⟩
+    rw [hb_eq]
+    simpa [propAt] using hb_iff
+  · have hlen_ne : (Slice.len bytes != 36#usize) = true := by
+      simp only [bne_iff_ne, ne_eq]
+      intro heq
+      apply hlen
+      have hv : (Slice.len bytes).val = (36#usize).val := congrArg UScalar.val heq
+      simpa using hv
+    simp [hlen_ne, hlen]
+
 end Proofs.Units.SandboxRuntime.StopIdentity

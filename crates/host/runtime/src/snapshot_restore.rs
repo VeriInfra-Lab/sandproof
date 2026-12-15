@@ -239,12 +239,13 @@ fn load_request(track_dirty_pages: bool) -> serde_json::Value {
 
 // Keep the actual state-dependent resume decision shared with the interruption
 // regression. The caller still holds the original helper gate and intent.
-fn activate_same_loaded_candidate(
+pub(super) fn activate_same_loaded_candidate(
     before: &LoadedSnapshotObservation,
+    expected: &RuntimeProcessIdentity,
     resume: impl FnOnce() -> Result<(), RuntimeError>,
     observe: impl FnOnce() -> Result<LoadedSnapshotObservation, RuntimeError>,
 ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-    match decide_activation_step(before.state, true) {
+    match decide_activation_step(before.state, before.process == *expected) {
         Some(ActivationStep::SendResume) => resume()?,
         Some(ActivationStep::AlreadyRunning) => {}
         None => return Err(invalid("restore candidate exited")),
@@ -269,13 +270,15 @@ impl RestoreIntent {
         manifest: [u8; 32],
         work: [u8; 32],
     ) -> Result<(), RuntimeError> {
+        let boot_plan_ok =
+            require_snapshot_boot_plan(&runtime.config, self.protected_boot_plan).is_ok();
         if !restore_intent_valid(
             self.version,
             self.resource_id == id,
             self.config == runtime.config,
             self.manifest_sha256 == manifest,
             self.work_sha256 == work,
-            true,
+            boot_plan_ok,
         ) {
             return Err(invalid("restore candidate intent differs"));
         }
@@ -376,6 +379,11 @@ impl Runtime {
         uffd_uds_path: &str,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        if options.track_dirty_pages {
+            return Err(RuntimeError::InvalidConfiguration(
+                "UFFD memory backend does not support dirty-page diff tracking",
+            ));
+        }
         let mem_backend = uffd::MemBackend::Uffd {
             uds_path: uffd_uds_path.to_owned(),
         };
@@ -410,6 +418,11 @@ impl Runtime {
             track_dirty_pages,
             protected_boot_plan,
         } = options;
+        if track_dirty_pages && matches!(mem_backend, uffd::MemBackend::Uffd { .. }) {
+            return Err(RuntimeError::InvalidConfiguration(
+                "UFFD memory backend does not support dirty-page diff tracking",
+            ));
+        }
         require_snapshot_boot_plan(&self.config, protected_boot_plan)?;
         if !restore_timeout_valid(timeout.as_secs(), timeout.subsec_nanos()) {
             return Err(invalid("restore API timeout"));
@@ -603,8 +616,11 @@ impl Runtime {
         let record = self.read_record(id)?;
         let process = record.source_identity()?;
         match read_trusted_record::<LoadedRecord>(&claim.join("restore-loaded.json")) {
-            Ok(loaded) if loaded.intent_sha256 == intent.digest()? && loaded.process == process => {
-            }
+            Ok(loaded)
+                if loaded_record_matches(
+                    loaded.intent_sha256 == intent.digest()?,
+                    loaded.process == process,
+                ) => {}
             Ok(_) => return Err(invalid("restore loaded process differs")),
             Err(RuntimeError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -648,6 +664,7 @@ impl Runtime {
         }
         activate_same_loaded_candidate(
             &before,
+            expected,
             || {
                 self.configure_access_metadata(id)?;
                 self.api(
@@ -744,8 +761,10 @@ mod tests {
     fn effectful_lost_resume_recovers_running_identity_without_second_patch() {
         let state = Cell::new(LoadedSnapshotState::Paused);
         let patches = Cell::new(0);
+        let expected = candidate(LoadedSnapshotState::Paused).process;
         let failed = activate_same_loaded_candidate(
             &candidate(state.get()),
+            &expected,
             || {
                 patches.set(patches.get() + 1);
                 state.set(LoadedSnapshotState::Running);
@@ -757,6 +776,7 @@ mod tests {
         assert_eq!(state.get(), LoadedSnapshotState::Running);
         let recovered = activate_same_loaded_candidate(
             &candidate(state.get()),
+            &expected,
             || panic!("an already running candidate must not be resumed again"),
             || Ok(candidate(state.get())),
         )
@@ -767,9 +787,11 @@ mod tests {
 
     #[test]
     fn activation_refuses_exit_and_replacement_instead_of_reloading() {
+        let expected = candidate(LoadedSnapshotState::Paused).process;
         assert!(
             activate_same_loaded_candidate(
                 &candidate(LoadedSnapshotState::Exited),
+                &expected,
                 || panic!("cannot resume a dead candidate"),
                 || panic!("cannot adopt a new candidate")
             )
@@ -778,6 +800,7 @@ mod tests {
         assert!(
             activate_same_loaded_candidate(
                 &candidate(LoadedSnapshotState::Running),
+                &expected,
                 || panic!("running must not send PATCH"),
                 || {
                     let mut foreign = candidate(LoadedSnapshotState::Running);
@@ -836,5 +859,81 @@ mod tests {
         let root_fd = File::open(dir.path()).unwrap();
         let backing_fd = File::open(&sub).unwrap();
         sync_restore_staging(&root_fd, &backing_fd).unwrap();
+    }
+
+    #[test]
+    fn load_paused_snapshot_with_uffd_rejects_track_dirty_pages() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(temp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let owner = rustix::process::geteuid().as_raw();
+        let layout =
+            SnapshotLayout::initialize_for_owner_without_xfs_probe(temp.path(), [1; 32], owner)
+                .unwrap();
+        let key = [7_u8; 32];
+        let mut hex = String::from("capture-");
+        for byte in key {
+            use std::fmt::Write as _;
+            write!(&mut hex, "{byte:02x}").unwrap();
+        }
+        let bundle_dir = layout.store_root().join(hex);
+        std::fs::create_dir(&bundle_dir).unwrap();
+        for (name, bytes) in [
+            ("manifest.json", b"manifest" as &[u8]),
+            ("state.bin", b"state"),
+            ("memory.bin", b"memory"),
+            ("disk-0.img", b"disk"),
+        ] {
+            let p = bundle_dir.join(name);
+            std::fs::write(&p, bytes).unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        std::fs::set_permissions(&bundle_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let bundle = layout
+            .open_bundle_for_test(
+                key,
+                crate::snapshot_store::BundleReadLimits {
+                    state_bytes: 64,
+                    memory_bytes: 64,
+                    disk_bytes: 64,
+                },
+            )
+            .unwrap();
+        let runtime = Runtime {
+            config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                guest_instance_id: "guest".into(),
+                console_policy: None,
+                host_slot: None,
+                jailer: "/usr/bin/true".into(),
+                firecracker: "/usr/bin/true".into(),
+                chroot_base: layout.runtime_root(),
+                kernel: "/kernel".into(),
+                rootfs: "/rootfs".into(),
+                vm_uid: owner,
+                vm_gid: rustix::process::getegid().as_raw(),
+                vcpu_count: 1,
+                memory_mib: 128,
+                host_resources: None,
+                private_netns: None,
+                access_token_hash: None,
+            },
+        };
+        let result = runtime.load_paused_snapshot_with_uffd(
+            "vm-uffd-dirty",
+            &bundle,
+            &layout,
+            [1; 32],
+            [2; 32],
+            SnapshotRestoreOptions {
+                timeout: Duration::from_secs(5),
+                track_dirty_pages: true,
+                protected_boot_plan: None,
+            },
+            "/restore/uffd.sock",
+            |_, _| Ok(()),
+        );
+        std::fs::set_permissions(&bundle_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(result, Err(RuntimeError::InvalidConfiguration(_))));
     }
 }

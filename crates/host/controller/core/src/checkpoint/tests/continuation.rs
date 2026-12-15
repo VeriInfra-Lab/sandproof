@@ -812,3 +812,46 @@ fn no_request_uses_the_original_seal_and_cannot_be_replayed_as_a_different_end_k
         Err(ControllerReject::Capture(CaptureReject::ReceiptConflict))
     );
 }
+
+#[test]
+fn h7_retired_original_continued_pause_then_pause_kill_retire_roundtrips_checkpoint() {
+    let (_live_world, binding) = live();
+    let world = continued(&failed_pause(true));
+    // Now Running after Pause(Failed / OriginalContinued). Run a second Pause -> Kill -> Retire!
+    let world = advance(
+        &world,
+        ControllerInput::Request(Request::Pause(PauseRequest {
+            actor: Actor::Tenant(OWNER),
+            sandbox: binding.sandbox,
+            operation: OperationId(50),
+        })),
+    );
+    let epoch = world.sandbox_record(binding.sandbox).unwrap().epoch;
+    let fence = effect(
+        &world,
+        binding.sandbox,
+        |c| matches!(c, Command::InstallFence { epoch: found, terminal: false, .. } if *found == epoch),
+    );
+    let world = finish(&world, fence);
+    let world = advance(
+        &world,
+        ControllerInput::Request(Request::Kill(KillRequest {
+            actor: Actor::Tenant(OWNER),
+            sandbox: binding.sandbox,
+            operation: OperationId(51),
+        })),
+    );
+    let world = stop_destroy(&world, binding);
+    let world = advance(
+        &world,
+        ControllerInput::Publication(PublicationInput::Destroyed(binding.sandbox)),
+    );
+    let world = cleanup(&world, binding);
+    let world = release(&world, 0, binding);
+    let world = retire(&world, binding.sandbox);
+    assert!(world.sandbox_record(binding.sandbox).is_none());
+    // Must survive checkpoint::capture and restore!
+    let image = capture(&world, LIMITS)
+        .expect("checkpoint after OriginalContinued -> Pause -> Kill -> Retire");
+    assert_eq!(restore(image, LIMITS).unwrap(), world);
+}

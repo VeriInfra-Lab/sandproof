@@ -38,6 +38,9 @@ impl<H: HostPort, T: TemplateProvider>
             _ => return Err(PortError::Busy),
         };
         let after = self.now()?;
+        if after < before {
+            return Err(PortError::OutcomeUnknown);
+        }
         time_left(deadline)?;
         if policy
             .healthy_until(before, after, facts.observed_at_ms)

@@ -159,9 +159,9 @@ fn planned_vms_stopped(world: &World, sandbox: SandboxId, plan: &crate::Operatio
             return false;
         };
         if vm.sandbox != sandbox
-            || vm.generation != plan.generation
+            || vm.generation > plan.generation
             || !matches!(vm.status, VmStatus::Stopped | VmStatus::Reclaimed)
-            || !vm_has_stop_receipt(world, sandbox, plan.generation, vm_id)
+            || !vm_has_stop_receipt(world, sandbox, vm.generation, vm_id)
         {
             return false;
         }
@@ -177,7 +177,7 @@ fn planned_slots_inactive(world: &World, sandbox: SandboxId, plan: &crate::Opera
         let Some(slot) = world.net_slots.get(&slot_id) else {
             return false;
         };
-        if slot.sandbox != sandbox || slot.generation != plan.generation || slot.active {
+        if slot.sandbox != sandbox || slot.generation > plan.generation || slot.active {
             return false;
         }
         cursor += 1;
@@ -615,6 +615,19 @@ const fn recoverable_operation_kind(kind: OperationKind) -> bool {
     }
 }
 
+fn no_unresolved_effects(world: &World, sandbox: SandboxId) -> bool {
+    let mut cursor = 0;
+    while cursor < world.effect_keys.len() {
+        let item = &world.effect_keys[cursor];
+        if item.command().sandbox() == sandbox && crate::effect::outcome_is_unresolved(world, item)
+        {
+            return false;
+        }
+        cursor += 1;
+    }
+    true
+}
+
 pub(crate) fn publish_destroyed_closure_guard(
     world: &World,
     sandbox: SandboxId,
@@ -627,6 +640,9 @@ pub(crate) fn publish_destroyed_closure_guard(
         return Err(PublicationReject::StopReceiptsMissing);
     }
     if !indexed_slots_closed(world, sandbox) {
+        return Err(PublicationReject::ResourcesNotClosed);
+    }
+    if !no_unresolved_effects(world, sandbox) {
         return Err(PublicationReject::ResourcesNotClosed);
     }
     let Some(operation) = record.current_operation else {
@@ -1421,5 +1437,35 @@ mod tests {
         assert_eq!(record.phase, Phase::Paused);
         assert_eq!(record.durable_snapshot, Some(source));
         assert_eq!(record.desired, record.effective);
+    }
+
+    #[test]
+    fn m4_publish_destroyed_rejects_non_discharged_unresolved_effect() {
+        for status in [EffectStatus::Dispatched, EffectStatus::OutcomeUnknown] {
+            let mut world = terminal_ready_world(OperationKind::Kill, OperationStatus::Pending);
+            let stray = EffectId::initial(Command::ApplyFilePolicy {
+                sandbox: SID,
+                epoch: 5,
+                generation: 3,
+                workspace: WORKSPACE,
+                policy: FILE_POLICY,
+            });
+            world.effects.put(stray.clone(), status);
+            world.logical_effects.put(
+                stray.logical.clone(),
+                crate::model::LogicalEffectRecord {
+                    origin: crate::model::EffectOrigin::Operation(operation_key(SID, OPERATION)),
+                    current_attempt: 0,
+                    remaining_retries: 0,
+                    result: None,
+                },
+            );
+            world.effect_keys.push(stray);
+            assert_eq!(
+                handle_publish_destroyed(&world, SID),
+                Err(PublicationReject::ResourcesNotClosed),
+                "unresolved effect ({status:?}) must block handle_publish_destroyed"
+            );
+        }
     }
 }

@@ -1,0 +1,1179 @@
+use super::*;
+use crate::application::DataLease;
+use crate::application::branching::{BranchAccessSelector, BranchBatchIdentity, BranchTarget};
+use crate::application::coordinator::branching::BranchPins;
+use crate::application::{HostBranchBatchKey, HostBranchLimits};
+use crate::capture::{FullCaptureWorkRequest, RawSourceObservation, SourceProcessIdentity};
+use crate::controller::tests_support::lifecycle_application as fixture;
+use fixture::fixture::{State, TestClock, TestEpoch, TestHost};
+use sandbox_controller_core as core;
+use sandproof_protocol::checkpoint::host::{SaveDispatch, SaveIntent};
+use sandproof_protocol::checkpoint::restore::RestoreRouteIdentity;
+use sandproof_protocol::checkpoint::{TargetExecution, TargetId};
+use sandproof_protocol::lifecycle::{
+    AcceptedLifecycleIntent, ContentDigest, ExpectedSession, LifecycleAccessIdentity,
+    LifecycleOperation, LifecycleWindowClose, TerminalLifecycleObservation, TerminalStatus,
+    VmCompatibility, WritableDrive,
+};
+use std::sync::{Arc, Mutex, atomic::AtomicI64};
+
+fn running_app_with_state(
+    path: &std::path::Path,
+    state: Arc<Mutex<State>>,
+) -> (
+    ControllerApplication<TestHost>,
+    AcceptedLifecycleIntent,
+    crate::InternalLocalBinding,
+    Arc<TestClock>,
+) {
+    let clock = Arc::new(TestClock(AtomicI64::new(10)));
+    let app =
+        fixture::application(path, state, true).with_clock(Arc::clone(&clock) as Arc<dyn Clock>);
+    let create = fixture::request();
+    let context = fixture::context();
+    app.record_lifecycle_intent(&create, &context).unwrap();
+    app.establish_lifecycle_host_epoch().unwrap();
+    let work = app
+        .advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+    let local = work.local.unwrap();
+    (app, create, local, clock)
+}
+
+fn prepare_unload_state(
+    app: &ControllerApplication<TestHost>,
+    state: &Mutex<State>,
+    create: &AcceptedLifecycleIntent,
+) -> AcceptedLifecycleIntent {
+    let context = fixture::context();
+    let mut unload = create.clone();
+    unload.accepted_version = 2;
+    unload.request.binding.expected = ExpectedSession::Version(1);
+    unload.request.binding.key.sequence = 2.try_into().unwrap();
+    unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    app.record_lifecycle_intent(&unload, &context).unwrap();
+    let question = app
+        .prepare_lifecycle_source_work(&unload, &context)
+        .unwrap();
+    state.lock().unwrap().source_probe = Some(Box::new(|r| {
+        Ok(RawSourceObservation {
+            work_binding: r.work_binding,
+            resource: r.resource.clone(),
+            source: r.source.clone(),
+            configuration: br#"{"vcpu_count":1}"#.to_vec(),
+            executable_sha256: [11; 32],
+            kernel_sha256: [12; 32],
+            kernel_bytes: 100,
+            disk_bytes: 4096,
+        })
+    }));
+    let source = app
+        .observe_lifecycle_source_work(&question.work, &context)
+        .unwrap();
+    state.lock().unwrap().full_proposal = Some(FullCaptureWorkRequest {
+        pause: source.work.pause_request().unwrap(),
+        compatibility: VmCompatibility {
+            snapshot_format: 1,
+            tool: ContentDigest::from_sha256([1; 32]),
+            cpu: ContentDigest::from_sha256([2; 32]),
+            devices: ContentDigest::from_sha256([3; 32]),
+            image_configuration: ContentDigest::from_sha256([4; 32]),
+            writable_drives: vec![WritableDrive {
+                drive_id: "rootfs".try_into().unwrap(),
+                jail_relative_path: "rootfs.ext4".into(),
+            }],
+        },
+        state_bytes: 4096,
+        memory_bytes: 4096,
+        disk_bytes: 4096,
+        api_timeout_ms: 1000,
+        worker_timeout_ms: 1000,
+    });
+    unload
+}
+
+fn running_state() -> Arc<Mutex<State>> {
+    Arc::new(Mutex::new(State {
+        epoch: TestEpoch::Matching,
+        source: Some(SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        }),
+        ..State::default()
+    }))
+}
+
+#[test]
+fn h1_admit_pausing_revokes_data_and_spawn_data_relay_rejects_pausing_immediately() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = running_state();
+    let (app, create, local, clock) =
+        running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
+    let context = fixture::context();
+    let identity = LifecycleAccessIdentity {
+        protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+        center: create.center.clone(),
+        node: create.request.binding.node.clone(),
+        session: create.request.binding.session.clone(),
+        operation: create.request.binding.key.clone(),
+        accepted_version: create.accepted_version,
+        incarnation: 101.try_into().unwrap(),
+    };
+    let (permit, _) = app
+        .lifecycle_data_authorization(&identity, &context, DataKind::Exec)
+        .unwrap();
+    assert!(!*permit.revocation.borrow());
+
+    let unload = prepare_unload_state(&app, &state, &create);
+
+    // Block advance_current_workflow at acquire_sandbox so prepare_unload_drain does NOT run yet;
+    // admit_lifecycle_frozen_full_capture alone must revoke existing permits when committing Pausing.
+    app.inner
+        .lock()
+        .unwrap()
+        .active_sandboxes
+        .insert(local.sandbox);
+    let res = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+    assert_eq!(res, Err(ApplicationError::Busy));
+    app.inner
+        .lock()
+        .unwrap()
+        .active_sandboxes
+        .remove(&local.sandbox);
+    assert!(
+        *permit.revocation.borrow(),
+        "H1: committing Phase::Pausing must revoke data permits immediately before dropping lock"
+    );
+
+    // Test spawn_data_relay with an unrevoked DataPermit while sandbox is in Phase::Pausing
+    // and its lifetime is expired: permits_relay_spawn must reject with NotFound BEFORE live_lifetime.
+    let (_tx, rx) = watch::channel(false);
+    let synthetic_permit = DataPermit {
+        sandbox: permit.sandbox,
+        kind: DataKind::Exec,
+        target: permit.target,
+        revocation: rx,
+        drain: DataLease::default(),
+        helper_gate: None,
+        lifecycle: None,
+    };
+    clock
+        .0
+        .store(i64::MAX / 2, std::sync::atomic::Ordering::SeqCst);
+    let spawn_err = match app.spawn_data_relay(&synthetic_permit, false) {
+        Ok(_) => panic!("spawn_data_relay must fail on Pausing sandbox"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        spawn_err,
+        ApplicationError::NotFound,
+        "H1: spawn_data_relay must pass real record.phase to permits_relay_spawn and reject Pausing immediately"
+    );
+}
+
+#[test]
+fn h2_mode1_prepare_unload_drain_fails_closed_when_phase_mutates_across_host_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = running_state();
+    let (app, create, local, _) =
+        running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
+    let unload = prepare_unload_state(&app, &state, &create);
+
+    app.inner
+        .lock()
+        .unwrap()
+        .active_sandboxes
+        .insert(local.sandbox);
+    let _ = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+    app.inner
+        .lock()
+        .unwrap()
+        .active_sandboxes
+        .remove(&local.sandbox);
+    assert!(
+        app.inner.lock().unwrap().branch_data_pins.is_empty(),
+        "Mode 1 test must have no branch_data_pins"
+    );
+
+    let app_arc = Arc::new(app);
+    let app_hook = Arc::clone(&app_arc);
+    let sandbox = local.sandbox;
+    state.lock().unwrap().data_gate_drained_hook = Some(Box::new(move |_| {
+        let mut inner = app_hook.inner.lock().unwrap();
+        let world = inner.journal.world().unwrap();
+        let next_op = world
+            .sandbox_record(sandbox)
+            .and_then(|r| r.current_operation)
+            .map_or(10, |o| o.id.0 + 1);
+        inner
+            .journal
+            .apply(
+                core::ControllerInput::Request(core::Request::Kill(core::KillRequest {
+                    actor: core::Actor::Tenant(local.owner),
+                    sandbox,
+                    operation: core::OperationId(next_op),
+                })),
+                &mut NeverCrash,
+            )
+            .unwrap();
+        Ok(true)
+    }));
+
+    let host = { Arc::clone(&app_arc.inner.lock().unwrap().host) };
+    let result = app_arc.prepare_unload_drain(sandbox, host.as_ref());
+    assert!(
+        result.is_err(),
+        "H2: Mode 1 prepare_unload_drain must fail closed when phase mutates across host.data_gate_drained, got {result:?}"
+    );
+}
+
+#[test]
+fn h3_observe_or_dispatch_branch_freeze_checks_host_drain_when_lease_unknown() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = running_state();
+    let (app, create, local, _) =
+        running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
+    let context = fixture::context();
+    let parent = LifecycleAccessIdentity {
+        protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+        center: create.center.clone(),
+        node: create.request.binding.node.clone(),
+        session: create.request.binding.session.clone(),
+        operation: create.request.binding.key.clone(),
+        accepted_version: create.accepted_version,
+        incarnation: 101.try_into().unwrap(),
+    };
+    app.configure_host_branching(HostBranchLimits {
+        max_batches: 2,
+        max_branches_per_vm: 2,
+    })
+    .unwrap();
+    let mut op = parent.operation.clone();
+    op.sequence = 9.try_into().unwrap();
+    let key = HostBranchBatchKey {
+        operation: op,
+        batch: BranchBatchIdentity {
+            parent: parent.session.clone(),
+            incarnation: parent.incarnation,
+            checkpoint: "checkpoint".try_into().unwrap(),
+            batch: "batch".try_into().unwrap(),
+        },
+    };
+    let planned = [BranchTarget {
+        sandbox: "branch-a".try_into().unwrap(),
+        port: 31_000.try_into().unwrap(),
+    }];
+    app.reserve_host_branch_batch(&parent, &context, &key, &planned)
+        .unwrap();
+    app.publish_host_branch_batch(&parent, &context, &key, &planned)
+        .unwrap();
+
+    // Create an unknown exit on parent data lease (strong_count=1, routes_dropped=true, drained=false).
+    let (permit, _) = app
+        .lifecycle_data_authorization(&parent, &context, DataKind::Exec)
+        .unwrap();
+    permit.drain.mark_unknown();
+    drop(permit);
+
+    // Build the Unload intent, observe branch snapshot BEFORE recording Unload, then record frozen Unload.
+    let mut unload = create.clone();
+    unload.accepted_version = 2;
+    unload.request.binding.expected = ExpectedSession::Version(1);
+    unload.request.binding.key.sequence = 2.try_into().unwrap();
+    unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    let snapshot = crate::application::branching::BranchSnapshot::from_observation(
+        &unload,
+        vec![crate::application::branching::BranchSnapshotMember {
+            selector: BranchAccessSelector {
+                batch: key.batch,
+                operation: key.operation,
+                branch: planned[0].sandbox.clone(),
+            },
+            target: planned[0].clone(),
+            restored: None,
+        }],
+    )
+    .unwrap();
+    app.record_frozen_branch_unload(&snapshot, &context)
+        .unwrap();
+    let question = app
+        .prepare_lifecycle_source_work(&unload, &context)
+        .unwrap();
+    state.lock().unwrap().source_probe = Some(Box::new(|r| {
+        Ok(RawSourceObservation {
+            work_binding: r.work_binding,
+            resource: r.resource.clone(),
+            source: r.source.clone(),
+            configuration: br#"{"vcpu_count":1}"#.to_vec(),
+            executable_sha256: [11; 32],
+            kernel_sha256: [12; 32],
+            kernel_bytes: 100,
+            disk_bytes: 4096,
+        })
+    }));
+    let source = app
+        .observe_lifecycle_source_work(&question.work, &context)
+        .unwrap();
+    state.lock().unwrap().full_proposal = Some(FullCaptureWorkRequest {
+        pause: source.work.pause_request().unwrap(),
+        compatibility: VmCompatibility {
+            snapshot_format: 1,
+            tool: ContentDigest::from_sha256([1; 32]),
+            cpu: ContentDigest::from_sha256([2; 32]),
+            devices: ContentDigest::from_sha256([3; 32]),
+            image_configuration: ContentDigest::from_sha256([4; 32]),
+            writable_drives: vec![WritableDrive {
+                drive_id: "rootfs".try_into().unwrap(),
+                jail_relative_path: "rootfs.ext4".into(),
+            }],
+        },
+        state_bytes: 4096,
+        memory_bytes: 4096,
+        disk_bytes: 4096,
+        api_timeout_ms: 1000,
+        worker_timeout_ms: 1000,
+    });
+
+    {
+        let mut guard = state.lock().unwrap();
+        guard.data_gate_drained_result = Some(false);
+        guard.data_gate_drained_checks = 0;
+    }
+
+    let err = app
+        .advance_recorded_frozen_lifecycle_unload(&unload, &unload.request.binding.node, &snapshot)
+        .unwrap_err();
+    assert_eq!(err, ApplicationError::Busy);
+    assert!(
+        state.lock().unwrap().data_gate_drained_checks >= 1,
+        "H3: observe_or_dispatch_branch_freeze must consult host.data_gate_drained when DataLease::is_unknown()"
+    );
+    let world = app.inner.lock().unwrap().journal.world().unwrap();
+    assert_eq!(
+        world.sandbox_record(local.sandbox).unwrap().phase,
+        core::Phase::Running,
+        "H3: must not freeze or admit Pausing while host data gate is undrained"
+    );
+}
+
+#[test]
+fn h3_data_permit_and_data_target_reject_once_unload_or_destroy_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = running_state();
+    let (app, create, local, _) =
+        running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
+    let context = fixture::context();
+    let secret = {
+        let inner = app.inner.lock().unwrap();
+        let world = inner.journal.world().unwrap();
+        let generation = world.sandbox_record(local.sandbox).unwrap().generation;
+        super::data_credentials::verify_target(&inner, local.sandbox, generation).unwrap()
+    };
+    assert!(app.data_permit(&secret, DataKind::Exec).is_ok());
+
+    let mut unload = create.clone();
+    unload.accepted_version = 2;
+    unload.request.binding.expected = ExpectedSession::Version(1);
+    unload.request.binding.key.sequence = 2.try_into().unwrap();
+    unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    app.record_lifecycle_intent(&unload, &context).unwrap();
+
+    let err = match app.data_permit(&secret, DataKind::Exec) {
+        Ok(_) => panic!("H3: data_permit must fail once Unload is recorded"),
+        Err(err) => err,
+    };
+    assert_eq!(
+        err,
+        ApplicationError::NotFound,
+        "H3: data_permit/data_target must reject once Unload is recorded in controller_lifecycle_inbox"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn h8_reclaimed_slot_release_propagates_save_backing_and_confirms_save_exit() {
+    use crate::controller::checkpoint_material::{
+        digest,
+        tests::{material_version, plan, save_intent_for_plan},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let material_root = dir.path().canonicalize().unwrap().join("materials");
+    std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+        .create(&material_root)
+        .unwrap();
+    let state = running_state();
+    let app = fixture::application(&db, Arc::clone(&state), true);
+    app.configure_checkpoint_materials(
+        &material_root,
+        crate::HostCheckpointMaterialLimits {
+            max_checkpoints: 4,
+            max_bytes: 1_048_576,
+        },
+    )
+    .unwrap();
+
+    let create = fixture::request();
+    let context = fixture::context();
+    app.record_lifecycle_intent(&create, &context).unwrap();
+    app.establish_lifecycle_host_epoch().unwrap();
+    let local = app
+        .advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap()
+        .local
+        .unwrap();
+
+    let slot = app
+        .inner
+        .lock()
+        .unwrap()
+        .journal
+        .host_slot_context(local.sandbox)
+        .unwrap()
+        .unwrap();
+
+    let mut material = plan("whole-root-exit", 2);
+    material.scope = sandproof_protocol::checkpoint::host::WHOLE_ROOT_SCOPE
+        .try_into()
+        .unwrap();
+    material.operation.deployment = create.request.binding.node.deployment_id.clone();
+    material.source.node = create.request.binding.node.clone();
+    material.source.session = create.request.binding.session.clone();
+    material.source.incarnation = 101.try_into().unwrap();
+    material.operation.owner = create.request.binding.key.owner.clone();
+    material.files[0].name = "process".try_into().unwrap();
+    material.files[1].name = "layer-00".try_into().unwrap();
+    let mut intent: SaveIntent = save_intent_for_plan(&material, 128);
+    intent.node = create.request.binding.node.clone();
+    let mut parent_key = create.request.binding.key.clone();
+    parent_key.sequence = 1.try_into().unwrap();
+    let dispatch = SaveDispatch {
+        source_route: None,
+        parent: LifecycleAccessIdentity {
+            protocol_version: sandproof_protocol::lifecycle::PROTOCOL_VERSION,
+            center: create.center.clone(),
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            operation: parent_key,
+            accepted_version: create.accepted_version,
+            incarnation: 101.try_into().unwrap(),
+        },
+        intent,
+    };
+    let backing = crate::HostSaveBacking {
+        slot,
+        source: SourceProcessIdentity {
+            pid: 1234,
+            start_time_ticks: 5678,
+            boot_id: "fixture-boot".into(),
+        },
+        backing: digest(b"whole-root backing"),
+    };
+    let version = material_version(
+        &material,
+        crate::CheckpointMaterialFormat::WholeRootV1,
+        b"runtime",
+    );
+    {
+        let mut inner = app.inner.lock().unwrap();
+        inner
+            .journal
+            .register_checkpoint_material_version(&material_root, &version)
+            .unwrap();
+        material.accepted_request = serde_json::to_vec(&dispatch.intent).unwrap();
+        let template = material.template;
+        inner
+            .journal
+            .bind_captured_whole_root_version(&material_root, &mut material, template)
+            .unwrap();
+        inner
+            .journal
+            .admit_checkpoint_capture(
+                &material_root,
+                &dispatch.intent,
+                Some(&version.key),
+                Some((&dispatch, &backing)),
+            )
+            .unwrap();
+    }
+    let operation = material.key().unwrap();
+    let (encoded, _) = material.encoding().unwrap();
+    let manifest = digest(&encoded);
+    {
+        let inner = app.inner.lock().unwrap();
+        inner
+            .journal
+            .test_connection()
+            .execute(
+                "INSERT INTO host_checkpoint_material_failed(operation,checkpoint,digest,plan) VALUES(?1,?2,?3,?4)",
+                rusqlite::params![operation, material.checkpoint.as_str(), manifest.as_bytes(), encoded],
+            )
+            .unwrap();
+    }
+
+    // H8 part (b): Unload MUST be rejected while unsettled host_checkpoint_save_exit(released=0) exists.
+    let mut unload = create.clone();
+    unload.accepted_version = 2;
+    unload.request.binding.expected = ExpectedSession::Version(1);
+    unload.request.binding.key.sequence = 2.try_into().unwrap();
+    unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    assert!(
+        app.record_lifecycle_intent(&unload, &context).is_err(),
+        "H8(b): Unload must be rejected while unsettled host_checkpoint_save_exit(released=0) exists"
+    );
+
+    // H8 part (a): Kill/reclaim + release_reclaimed_slots must propagate backing and mark released=1.
+    state.lock().unwrap().save_backing_on_release = Some(backing);
+    let mut destroy = unload.clone();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    app.record_lifecycle_intent(&destroy, &context).unwrap();
+    app.advance_current_workflow(local.sandbox).unwrap();
+
+    let settled = app
+        .checkpoint_save_exit(&context, &dispatch, &material_root)
+        .unwrap();
+    assert!(
+        settled.is_some(),
+        "H8(a): release_reclaimed_slots must propagate HostSaveBacking into save_exit::confirm so released=1"
+    );
+}
+
+#[test]
+fn h9_unknown_branch_pin_cleaned_on_slot_release_and_window_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = running_state();
+    let (app, create, local, _) =
+        running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
+    let context = fixture::context();
+    let selector = BranchAccessSelector {
+        batch: BranchBatchIdentity {
+            parent: create.request.binding.session.clone(),
+            incarnation: 101.try_into().unwrap(),
+            checkpoint: "checkpoint".try_into().unwrap(),
+            batch: "batch".try_into().unwrap(),
+        },
+        operation: create.request.binding.key.clone(),
+        branch: "branch-a".try_into().unwrap(),
+    };
+    app.inner.lock().unwrap().branch_data_pins.insert(
+        local.sandbox.0,
+        [("branch-a".to_owned(), BranchPins::test_unknown(selector))]
+            .into_iter()
+            .collect(),
+    );
+
+    let mut destroy = create.clone();
+    destroy.accepted_version = 2;
+    destroy.request.binding.expected = ExpectedSession::Version(1);
+    destroy.request.binding.key.sequence = 2.try_into().unwrap();
+    destroy.request.operation = LifecycleOperation::Destroy {};
+    app.record_lifecycle_intent(&destroy, &context).unwrap();
+    app.advance_current_workflow(local.sandbox).unwrap();
+    assert!(app.lifecycle_destroy_cleaned(&destroy, &context).unwrap());
+    let terminal = TerminalLifecycleObservation {
+        request: destroy,
+        status: TerminalStatus::Cleaned,
+    };
+    app.confirm_lifecycle_terminal(&terminal, &context).unwrap();
+    let close = LifecycleWindowClose { terminal };
+    assert!(
+        app.close_lifecycle_window(&close, &context).is_ok(),
+        "H9: close_lifecycle_window must succeed after Destroy + slot release even when branch pin hit mark_unknown()"
+    );
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct FullTestEvidence {
+    resource: sandproof_protocol::ResourceRef,
+    command: core::Command,
+}
+impl sandproof_protocol::ResourceEvidence for FullTestEvidence {
+    fn resource(&self) -> &sandproof_protocol::ResourceRef {
+        &self.resource
+    }
+}
+impl crate::HostEvidence for FullTestEvidence {
+    fn validates(&self, command: &core::Command) -> bool {
+        &self.command == command
+    }
+    fn capture_manifest_digest(&self, command: &core::Command) -> Option<ContentDigest> {
+        (self.command == *command
+            && matches!(
+                command,
+                core::Command::SealSnapshot { .. } | core::Command::CommitSnapshot { .. }
+            ))
+        .then_some(ContentDigest::from_sha256([88; 32]))
+    }
+    fn capture_material_bytes(&self, command: &core::Command) -> Option<u64> {
+        self.capture_manifest_digest(command).map(|_| 12288)
+    }
+}
+
+#[test]
+fn m5_kill_sandbox_refuses_host_slot_releasing_race() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = running_state();
+    let (app, create, local, _) =
+        running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
+    let context = fixture::context();
+    let unload = prepare_unload_state(&app, &state, &create);
+    let full = state.lock().unwrap().full_proposal.clone().unwrap();
+
+    // Advance into Phase::Pausing via production advance_recorded_lifecycle_unload (blocking
+    // advance_current_workflow at active_sandboxes so we drive the Paused steps deterministically).
+    app.inner
+        .lock()
+        .unwrap()
+        .active_sandboxes
+        .insert(local.sandbox);
+    let _ = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+    app.inner
+        .lock()
+        .unwrap()
+        .active_sandboxes
+        .remove(&local.sandbox);
+
+    // Drive journal capture workflow through Paused (all VM/slot resources reclaimed, non-terminal).
+    let external_id = {
+        let mut inner = app.inner.lock().unwrap();
+        let record = inner
+            .journal
+            .lifecycle_source_work(&create.request.binding.node)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.work.request() == &unload)
+            .unwrap();
+        for _ in 0..32 {
+            let world = inner.journal.world().unwrap();
+            match core::workflow::next_step(&world, local.sandbox) {
+                core::workflow::WorkflowStep::Apply(input) => {
+                    inner.journal.apply(*input, &mut NeverCrash).unwrap();
+                }
+                core::workflow::WorkflowStep::Claim => {
+                    let action = inner
+                        .journal
+                        .claim_next(Some(local.sandbox), &mut NeverCrash)
+                        .unwrap()
+                        .unwrap();
+                    let seal_worker =
+                        if matches!(action.command.command(), core::Command::SealSnapshot { .. }) {
+                            let binding = crate::capture::CaptureWorkerBinding::new(
+                                SourceProcessIdentity {
+                                    pid: 1235,
+                                    start_time_ticks: 5679,
+                                    boot_id: "fixture-boot".into(),
+                                },
+                                ContentDigest::from_sha256([5; 32]),
+                            )
+                            .unwrap();
+                            let _ = inner
+                                .journal
+                                .authorize_lifecycle_full_capture(
+                                    &record.work,
+                                    &context,
+                                    &action,
+                                    binding.clone(),
+                                    10,
+                                    &mut NeverCrash,
+                                )
+                                .unwrap();
+                            Some(binding)
+                        } else {
+                            None
+                        };
+                    let receipt = sandproof_protocol::WorkReceipt {
+                        identity: action.identity.clone(),
+                        outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(
+                            FullTestEvidence {
+                                resource: action.identity.resource.clone(),
+                                command: action.command.command().clone(),
+                            },
+                        ),
+                    };
+                    inner.journal.complete(&receipt, &mut NeverCrash).unwrap();
+                    if let Some(binding) = seal_worker {
+                        let observation = crate::capture::CaptureRequestEndObservation {
+                            action,
+                            full_work_binding: full.binding_digest().unwrap(),
+                            worker: binding,
+                            source: record.work.requirement().source.clone(),
+                            outcome: crate::capture::CaptureRequestEndOutcome::Returned {
+                                http_status: 204,
+                            },
+                        };
+                        inner
+                            .journal
+                            .record_lifecycle_capture_request_end(
+                                &record.work,
+                                &context,
+                                observation,
+                                &mut NeverCrash,
+                            )
+                            .unwrap();
+                    }
+                }
+                core::workflow::WorkflowStep::Complete => break,
+                other => panic!("unexpected workflow step: {other:?}"),
+            }
+        }
+        let slot = inner
+            .journal
+            .host_slot_context(local.sandbox)
+            .unwrap()
+            .unwrap();
+        let external_id = inner
+            .journal
+            .sandbox_id(local.sandbox)
+            .unwrap()
+            .as_str()
+            .to_owned();
+        inner
+            .journal
+            .begin_host_slot_release(slot, &mut NeverCrash)
+            .unwrap();
+        external_id
+    };
+
+    let err = app
+        .kill(&local.owner.0.to_string(), &external_id)
+        .unwrap_err();
+    assert_eq!(
+        err,
+        ApplicationError::OutcomeUnknown,
+        "M5: kill must refuse when host slot is in HostSlotPhase::Releasing"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn m9_release_reclaimed_slots_retains_live_restored_data_revocations() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = running_state();
+    let (app, create, local, _) =
+        running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
+
+    let mut inner = app.inner.lock().unwrap();
+    let (tx, rx) = watch::channel(true);
+    drop(rx);
+    inner.data_revocations.insert(local.sandbox.0, vec![tx]);
+    let pin = super::checkpoint_sdk_data::RestoredDataPins::new(RestoreRouteIdentity {
+        operation: create.request.binding.key.clone(),
+        execution: TargetExecution {
+            session: create.request.binding.session.clone(),
+            incarnation: 101.try_into().unwrap(),
+            generation: 2.try_into().unwrap(),
+            target: TargetId::Original {
+                session: create.request.binding.session,
+            },
+        },
+        port: 31_000.try_into().unwrap(),
+        listener: ContentDigest::from_sha256([9; 32]),
+    });
+    let _active_rx = pin.subscribe();
+    inner
+        .restored_data_revocations
+        .insert(local.sandbox.0, [(31_000, pin)].into_iter().collect());
+
+    release_reclaimed_slots(&mut inner).unwrap();
+    assert!(
+        inner
+            .restored_data_revocations
+            .contains_key(&local.sandbox.0),
+        "M9: release_reclaimed_slots must NOT remove live/undrained restored_data_revocations"
+    );
+}
+
+#[test]
+fn h2_mode1_prepare_unload_drain_fails_closed_when_context_mutates_across_host_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = running_state();
+    let (app, create, local, _) =
+        running_app_with_state(&dir.path().join("db"), Arc::clone(&state));
+    let unload = prepare_unload_state(&app, &state, &create);
+
+    app.inner
+        .lock()
+        .unwrap()
+        .active_sandboxes
+        .insert(local.sandbox);
+    let _ = app.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+    app.inner
+        .lock()
+        .unwrap()
+        .active_sandboxes
+        .remove(&local.sandbox);
+
+    // Mutate host_slot_context (unbind/clear slot binding on sandbox via maintenance) while
+    // unlocked inside host.data_gate_drained, keeping phase == Pausing!
+    let app_arc = Arc::new(app);
+    let app_hook = Arc::clone(&app_arc);
+    let sandbox = local.sandbox;
+    state.lock().unwrap().data_gate_drained_hook = Some(Box::new(move |_| {
+        let inner = app_hook.inner.lock().unwrap();
+        let slot = inner.journal.host_slot_context(sandbox).unwrap().unwrap();
+        // Force slot release/context change directly on host_slots table or via journal.
+        // Changing binding.generation in host_slots simulates a slot rebind/context drift.
+        inner
+            .journal
+            .test_connection()
+            .execute(
+                "DELETE FROM controller_host_slots WHERE position = ?1",
+                [i64::try_from(slot.position.0).unwrap()],
+            )
+            .unwrap();
+        Ok(true)
+    }));
+
+    let host = { Arc::clone(&app_arc.inner.lock().unwrap().host) };
+    let result = app_arc.prepare_unload_drain(sandbox, host.as_ref());
+    assert!(
+        result.is_err(),
+        "H2: Mode 1 prepare_unload_drain must fail closed when host_slot_context changes across host.data_gate_drained, got {result:?}"
+    );
+}
+
+#[test]
+fn h9_branch_pins_routes_dropped_allows_unknown_lease_when_revoked_and_unpinned() {
+    let create = fixture::request();
+    let selector = BranchAccessSelector {
+        batch: BranchBatchIdentity {
+            parent: create.request.binding.session,
+            incarnation: 101.try_into().unwrap(),
+            checkpoint: "checkpoint".try_into().unwrap(),
+            batch: "batch".try_into().unwrap(),
+        },
+        operation: create.request.binding.key,
+        branch: "branch-a".try_into().unwrap(),
+    };
+    let pin = BranchPins::test_unknown(selector);
+    assert!(
+        !pin.routes_dropped(),
+        "unrevoked pin must not report routes_dropped"
+    );
+    pin.revoke();
+    assert!(
+        pin.routes_dropped(),
+        "H9: revoked & unpinned branch pin with unknown exit must report routes_dropped() so reconfirm_recorded_branch_cleanup reaches host.branch_data_gate_drained"
+    );
+    assert!(
+        !pin.drained(),
+        "pin.drained() remains false until host confirms drain"
+    );
+}
+
+#[test]
+fn c6_c7_matches_current_stop_and_abort_prepare_accept_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let journal = fixture::open(&dir.path().join("db"));
+    let ns = "0123456789abcdef";
+    let owner = core::TenantId(1);
+    let actor = core::Actor::Tenant(owner);
+    let sandbox = core::SandboxId(1);
+    let workspace = core::FsId(1);
+    let file_policy = core::FilePolicyRef {
+        digest: core::PolicyDigest(1),
+    };
+    let mut world = core::handle_controller(
+        &core::initial_world(),
+        core::ControllerInput::Request(core::Request::Create(core::CreateRequest {
+            actor: actor.clone(),
+            owner,
+            sandbox,
+            workspace,
+            file_policy,
+            policy: core::NetworkPolicy::DenyAll,
+            operation: core::OperationId(1),
+        })),
+    )
+    .unwrap()
+    .next;
+
+    let drive_to_stable = |w: &mut core::World| {
+        for _ in 0..64 {
+            let ready = w
+                .effect_ids()
+                .iter()
+                .find(|id| {
+                    w.effect_status(id) == Some(core::EffectStatus::Committed)
+                        && core::handle_controller(
+                            w,
+                            core::ControllerInput::Effect(core::EffectInput::Dispatch(
+                                (*id).clone(),
+                            )),
+                        )
+                        .is_ok_and(|d| {
+                            core::handle_controller(
+                                &d.next,
+                                core::ControllerInput::Worker((*id).clone()),
+                            )
+                            .is_ok()
+                        })
+                })
+                .cloned();
+            if let Some(id) = ready {
+                *w = core::handle_controller(
+                    w,
+                    core::ControllerInput::Effect(core::EffectInput::Dispatch(id.clone())),
+                )
+                .unwrap()
+                .next;
+                *w = core::handle_controller(w, core::ControllerInput::Worker(id.clone()))
+                    .unwrap()
+                    .next;
+                *w = core::handle_controller(
+                    w,
+                    core::ControllerInput::Effect(core::EffectInput::Receipt(
+                        id,
+                        core::EffectOutcome::Succeeded(core::ResultDigest(1)),
+                    )),
+                )
+                .unwrap()
+                .next;
+                continue;
+            }
+            match core::workflow::next_step(w, sandbox) {
+                core::workflow::WorkflowStep::Apply(input) => {
+                    *w = core::handle_controller(w, *input).unwrap().next;
+                }
+                core::workflow::WorkflowStep::PublishRunning => {
+                    *w = core::handle_controller(
+                        w,
+                        core::ControllerInput::Publication(core::PublicationInput::Running(
+                            sandbox,
+                        )),
+                    )
+                    .unwrap()
+                    .next;
+                    break;
+                }
+                core::workflow::WorkflowStep::Complete => break,
+                other => panic!("unexpected workflow step: {other:?}"),
+            }
+        }
+    };
+
+    drive_to_stable(&mut world);
+    world = core::handle_controller(
+        &world,
+        core::ControllerInput::Request(core::Request::Pause(core::PauseRequest {
+            actor: actor.clone(),
+            sandbox,
+            operation: core::OperationId(2),
+        })),
+    )
+    .unwrap()
+    .next;
+    drive_to_stable(&mut world);
+    let resume_op = core::OperationId(3);
+    let resumed = core::handle_controller(
+        &world,
+        core::ControllerInput::Request(core::Request::Resume(core::ResumeRequest {
+            actor,
+            sandbox,
+            operation: resume_op,
+        })),
+    )
+    .unwrap()
+    .next;
+
+    let fail_resume_on = |mut w: core::World, fail_activate: bool| -> core::World {
+        for _ in 0..32 {
+            if w.sandbox_record(sandbox)
+                .is_some_and(|r| r.phase == core::Phase::Revoking)
+            {
+                break;
+            }
+            let ready = w
+                .effect_ids()
+                .iter()
+                .find(|id| {
+                    w.effect_status(id) == Some(core::EffectStatus::Committed)
+                        && core::handle_controller(
+                            &w,
+                            core::ControllerInput::Effect(core::EffectInput::Dispatch(
+                                (*id).clone(),
+                            )),
+                        )
+                        .is_ok_and(|d| {
+                            let target = if fail_activate {
+                                matches!(id.command(), core::Command::ActivateVm { .. })
+                            } else {
+                                matches!(id.command(), core::Command::PrepareVm { .. })
+                            };
+                            target
+                                || core::handle_controller(
+                                    &d.next,
+                                    core::ControllerInput::Worker((*id).clone()),
+                                )
+                                .is_ok()
+                        })
+                })
+                .cloned();
+            if let Some(id) = ready {
+                w = core::handle_controller(
+                    &w,
+                    core::ControllerInput::Effect(core::EffectInput::Dispatch(id.clone())),
+                )
+                .unwrap()
+                .next;
+                let target = if fail_activate {
+                    matches!(id.command(), core::Command::ActivateVm { .. })
+                } else {
+                    matches!(id.command(), core::Command::PrepareVm { .. })
+                };
+                if target {
+                    w = core::handle_controller(
+                        &w,
+                        core::ControllerInput::Effect(core::EffectInput::Receipt(
+                            id,
+                            core::EffectOutcome::Failed(core::FailureKind::InternalFailure),
+                        )),
+                    )
+                    .unwrap()
+                    .next;
+                    continue;
+                }
+                w = core::handle_controller(&w, core::ControllerInput::Worker(id.clone()))
+                    .unwrap()
+                    .next;
+                w = core::handle_controller(
+                    &w,
+                    core::ControllerInput::Effect(core::EffectInput::Receipt(
+                        id,
+                        core::EffectOutcome::Succeeded(core::ResultDigest(1)),
+                    )),
+                )
+                .unwrap()
+                .next;
+                continue;
+            }
+            match core::workflow::next_step(&w, sandbox) {
+                core::workflow::WorkflowStep::Apply(input) => {
+                    w = core::handle_controller(&w, *input).unwrap().next;
+                }
+                other => panic!("unexpected resume step: {other:?}"),
+            }
+        }
+        if let core::workflow::WorkflowStep::Apply(input) = core::workflow::next_step(&w, sandbox) {
+            w = core::handle_controller(&w, *input).unwrap().next;
+        }
+        w
+    };
+
+    let abort_world = fail_resume_on(resumed.clone(), false);
+    let abort_record = abort_world.sandbox_record(sandbox).unwrap();
+    assert_eq!(abort_record.phase, core::Phase::Revoking);
+    assert_eq!(
+        abort_record.current_operation.unwrap().kind,
+        core::OperationKind::Resume
+    );
+    let abort_plan = abort_world
+        .operation_plan(core::OperationKey {
+            sandbox,
+            operation: resume_op,
+        })
+        .unwrap();
+
+    let stop_world = fail_resume_on(resumed, true);
+    let stop_record = stop_world.sandbox_record(sandbox).unwrap();
+    assert_eq!(stop_record.phase, core::Phase::Revoking);
+    assert_eq!(
+        stop_record.current_operation.unwrap().kind,
+        core::OperationKind::Resume
+    );
+    let stop_plan = stop_world
+        .operation_plan(core::OperationKey {
+            sandbox,
+            operation: resume_op,
+        })
+        .unwrap();
+
+    let make_action = |command: core::Command, epoch, generation, vm: core::VmId| {
+        let logical = core::LogicalEffectId { command };
+        sandproof_protocol::WorkAction {
+            identity: sandproof_protocol::ActionIdentity {
+                protocol_version: sandproof_protocol::PROTOCOL_VERSION,
+                owner: sandproof_protocol::TenantId::try_from("tenant-1").unwrap(),
+                sandbox: sandproof_protocol::SandboxId::try_from(format!("sb-{ns}-1")).unwrap(),
+                operation: sandproof_protocol::OperationId::try_from(format!("op-{ns}-1-3"))
+                    .unwrap(),
+                epoch,
+                generation,
+                logical_action: sandproof_protocol::LogicalActionId::try_from("act-1").unwrap(),
+                attempt: 1,
+                resource: sandproof_protocol::ResourceRef {
+                    kind: sandproof_protocol::ResourceKind::Vm,
+                    id: sandproof_protocol::ResourceId::try_from(format!("vm-{}", vm.0)).unwrap(),
+                },
+            },
+            command: core::EffectId {
+                logical,
+                attempt: 1,
+            },
+        }
+    };
+    let stop_vm = stop_plan.vm.unwrap();
+    let stop_action = make_action(
+        core::Command::StopVm {
+            sandbox,
+            epoch: stop_record.epoch,
+            generation: stop_record.generation,
+            vm: stop_vm,
+        },
+        stop_record.epoch,
+        stop_record.generation,
+        stop_vm,
+    );
+    let abort_vm = abort_plan.vm.unwrap();
+    let abort_slot = abort_plan.slot.unwrap();
+    let abort_action = make_action(
+        core::Command::AbortPrepare {
+            sandbox,
+            epoch: abort_record.epoch,
+            generation: abort_record.generation,
+            vm: abort_vm,
+            slot: abort_slot,
+        },
+        abort_record.epoch,
+        abort_record.generation,
+        abort_vm,
+    );
+    assert!(
+        journal
+            .matches_current_stop(&stop_world, &stop_action)
+            .unwrap(),
+        "C7 glue: matches_current_stop must accept OperationKind::Resume"
+    );
+    assert!(
+        journal
+            .matches_current_abort_prepare(&abort_world, &abort_action)
+            .unwrap(),
+        "C6 glue: matches_current_abort_prepare must accept OperationKind::Resume"
+    );
+}

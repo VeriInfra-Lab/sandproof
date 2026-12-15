@@ -36,8 +36,8 @@ def NonPauseCompensationRevokesAndTerminates : Prop :=
     (operation : Operation) (failure : FailureKind),
     operation.kind ≠ OperationKind.Pause →
     begin_compensation world sandbox record operation failure = ok next →
-    ∃ baseSandboxes updated : _,
-      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId baseSandboxes sandbox updated =
+    ∃ updated : SandboxRecord,
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
         ok next.sandboxes ∧
       updated.phase = Phase.Revoking ∧
       updated.terminal = true ∧

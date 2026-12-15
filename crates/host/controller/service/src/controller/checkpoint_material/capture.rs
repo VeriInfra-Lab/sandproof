@@ -106,8 +106,31 @@ pub(super) fn check_parent_unload_captures(
         [],
         |row| row.get(0),
     )?;
+    let save_exit_schema: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_checkpoint_save_exit')",
+        [],
+        |row| row.get(0),
+    )?;
+    let release_schema: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='host_checkpoint_capture_release')",
+        [],
+        |row| row.get(0),
+    )?;
     let terminal_filter = if failure_schema {
-        "AND NOT EXISTS(SELECT 1 FROM host_checkpoint_material_failed f WHERE f.operation=c.operation)"
+        if save_exit_schema {
+            if release_schema {
+                "AND (NOT EXISTS(SELECT 1 FROM host_checkpoint_material_failed f WHERE f.operation=c.operation)
+                      OR EXISTS(SELECT 1 FROM host_checkpoint_save_exit e
+                                WHERE e.operation=c.operation AND e.released=0
+                                  AND NOT EXISTS(SELECT 1 FROM host_checkpoint_capture_release g WHERE g.operation=c.operation)))"
+            } else {
+                "AND (NOT EXISTS(SELECT 1 FROM host_checkpoint_material_failed f WHERE f.operation=c.operation)
+                      OR EXISTS(SELECT 1 FROM host_checkpoint_save_exit e
+                                WHERE e.operation=c.operation AND e.released=0))"
+            }
+        } else {
+            "AND NOT EXISTS(SELECT 1 FROM host_checkpoint_material_failed f WHERE f.operation=c.operation)"
+        }
     } else {
         ""
     };

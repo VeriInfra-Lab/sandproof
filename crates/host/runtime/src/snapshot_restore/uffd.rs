@@ -212,6 +212,7 @@ pub(crate) fn parse_uffd_mappings(
         return Err(RuntimeError::Protocol("UFFD mapping list is empty"));
     }
     let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(mappings.len());
+    let mut file_ranges: Vec<(u64, u64)> = Vec::with_capacity(mappings.len());
     for region in &mappings {
         if matches!(region.page_size_kib, Some(0)) {
             return Err(RuntimeError::Protocol("invalid UFFD region page_size_kib"));
@@ -240,12 +241,23 @@ pub(crate) fn parse_uffd_mappings(
             .base_host_virt_addr
             .checked_add(region.size)
             .ok_or(RuntimeError::Protocol("UFFD region address overflow"))?;
+        let file_end = region
+            .offset
+            .checked_add(region.size)
+            .ok_or(RuntimeError::Protocol("UFFD region file offset overflow"))?;
         ranges.push((region.base_host_virt_addr, end));
+        file_ranges.push((region.offset, file_end));
     }
     ranges.sort_unstable_by_key(|&(start, _)| start);
     for pair in ranges.windows(2) {
         if pair[0].1 > pair[1].0 {
             return Err(RuntimeError::Protocol("overlapping UFFD memory regions"));
+        }
+    }
+    file_ranges.sort_unstable_by_key(|&(start, _)| start);
+    for pair in file_ranges.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(RuntimeError::Protocol("overlapping UFFD file offsets"));
         }
     }
     Ok(mappings)
@@ -446,6 +458,44 @@ mod tests {
         assert_eq!(parsed.len(), 1);
         assert_eq!(parsed[0].page_size, Some(4096));
         assert_eq!(parsed[0].page_size_kib, Some(4096));
+    }
+
+    #[test]
+    fn parse_uffd_mappings_rejects_file_offset_overflow_and_overlap() {
+        let offset_overflow = serde_json::to_vec(&vec![GuestRegionUffdMapping {
+            base_host_virt_addr: 0x1000,
+            size: 8192,
+            offset: u64::MAX - 4095,
+            page_size: Some(4096),
+            page_size_kib: None,
+        }])
+        .unwrap();
+        assert!(
+            parse_uffd_mappings(&offset_overflow).is_err(),
+            "offset + size overflow must be rejected"
+        );
+
+        let overlapping_offsets = serde_json::to_vec(&vec![
+            GuestRegionUffdMapping {
+                base_host_virt_addr: 0x1000,
+                size: 8192,
+                offset: 0,
+                page_size: Some(4096),
+                page_size_kib: None,
+            },
+            GuestRegionUffdMapping {
+                base_host_virt_addr: 0x4000,
+                size: 4096,
+                offset: 4096,
+                page_size: Some(4096),
+                page_size_kib: None,
+            },
+        ])
+        .unwrap();
+        assert!(
+            parse_uffd_mappings(&overlapping_offsets).is_err(),
+            "overlapping UFFD file offsets must be rejected"
+        );
     }
 
     #[test]

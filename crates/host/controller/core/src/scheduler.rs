@@ -63,6 +63,34 @@ const fn stoppable_vm_status(status: crate::VmStatus) -> bool {
     }
 }
 
+pub(crate) fn resume_prepare_unresolved(
+    world: &World,
+    sandbox: SandboxId,
+    plan: &crate::OperationPlan,
+) -> bool {
+    let (Some(vm), Some(slot)) = (plan.vm, plan.slot) else {
+        return false;
+    };
+    let prepare = Command::PrepareVm {
+        sandbox,
+        epoch: plan.epoch,
+        generation: plan.generation,
+        vm,
+        slot,
+        source: plan.restore_from,
+    };
+    let mut index = 0;
+    let mut found = false;
+    while index < world.effect_ids().len() && !found {
+        let id = &world.effect_ids()[index];
+        if id.command() == &prepare && crate::effect::outcome_is_unresolved(world, id) {
+            found = true;
+        }
+        index += 1;
+    }
+    found
+}
+
 /// The only uncertainty permitted to coexist with terminal startup cleanup:
 /// an exact `PrepareVm` from the same sealed create plan. Other unknown host
 /// actions still block every new dispatch.
@@ -860,8 +888,10 @@ pub fn handle_schedule_abort_prepare(
     let operation = record
         .current_operation
         .ok_or(SchedulerReject::OperationUnavailable)?;
-    if operation.kind != OperationKind::Create
-        || !matches!(operation.status, OperationStatus::Compensating(_))
+    if !matches!(
+        operation.kind,
+        OperationKind::Create | OperationKind::Resume
+    ) || !matches!(operation.status, OperationStatus::Compensating(_))
     {
         return Err(SchedulerReject::WrongPhase);
     }
@@ -884,6 +914,9 @@ pub fn handle_schedule_abort_prepare(
     }
     if world.vms.contains_key(&vm) || world.net_slots.contains_key(&slot) {
         return Err(SchedulerReject::ResourceAlreadyExists);
+    }
+    if operation.kind == OperationKind::Resume && resume_prepare_unresolved(world, sandbox, plan) {
+        return Err(SchedulerReject::ResourceNotReady);
     }
     if world.worker_fences.get(&sandbox)
         != Some(&WorkerFence {

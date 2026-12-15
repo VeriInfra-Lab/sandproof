@@ -25,19 +25,28 @@ def DecideRecordingUnloadKernelModeNoOp : Prop :=
       }
 
 /-- **Site 1 Active-DeltaBox Non-Bypass (`recording.rs`)**:
-On `Unload`, an active branch roster, registered branching extension, or registered
-checkpoint-material extension is never silently bypassed as `NoOp`. -/
+Exact full-struct decision characterization on `Unload` (`is_unload = true`): every branch
+and checkpoint-material `DeltaBox` flag combination maps to its exact struct output with zero
+existentials, and whenever any extension or roster is active, the result is never `(NoOp, NoOp)`. -/
 @[qedup.spec id := "decide_recording_unload_active_deltabox_no_bypass", root := "sandproof_controller_service::controller::deltabox_guard::decide_recording_unload_hooks"]
 def DecideRecordingUnloadActiveDeltaboxNoBypass : Prop :=
-  (∀ (branching_registered checkpoint_registered : Bool),
-    ∃ m, decide_recording_unload_hooks true true branching_registered checkpoint_registered =
-      ok { branch := RecordingUnloadBranchAction.SaveFrozenBranchRoster, material := m }) ∧
-  (∀ (checkpoint_registered : Bool),
-    ∃ m, decide_recording_unload_hooks true false true checkpoint_registered =
-      ok { branch := RecordingUnloadBranchAction.CheckParentUnload, material := m }) ∧
-  (∀ (has_roster branching_registered : Bool),
-    ∃ b, decide_recording_unload_hooks true has_roster branching_registered true =
-      ok { branch := b, material := RecordingUnloadMaterialAction.CheckParentUnload })
+  ∀ (has_roster branching_registered checkpoint_registered : Bool),
+    decide_recording_unload_hooks true has_roster branching_registered checkpoint_registered =
+      ok {
+        branch :=
+          if has_roster then RecordingUnloadBranchAction.SaveFrozenBranchRoster
+          else if branching_registered then RecordingUnloadBranchAction.CheckParentUnload
+          else RecordingUnloadBranchAction.NoOp,
+        material :=
+          if checkpoint_registered then RecordingUnloadMaterialAction.CheckParentUnload
+          else RecordingUnloadMaterialAction.NoOp
+      } ∧
+    ((has_roster = true ∨ branching_registered = true ∨ checkpoint_registered = true) →
+      decide_recording_unload_hooks true has_roster branching_registered checkpoint_registered ≠
+        ok {
+          branch := RecordingUnloadBranchAction.NoOp,
+          material := RecordingUnloadMaterialAction.NoOp
+        })
 
 /-- **Site 2 Kernel-Mode No-Op (`window.rs`)**:
 When there is no local binding (`has_local = false`), OR in Mode 1 kernel mode
@@ -74,22 +83,36 @@ def DecideWindowTerminalFencedExitVetoNoBypass : Prop :=
       }
 
 /-- **Site 2 Active Terminal Preservation & Branch Retirement Non-Bypass (`window.rs`)**:
-When `native_retired = true` and the fenced-exit schema is present, `PreserveTerminal` is
-selected; when branching is registered and the fenced-exit veto does not fire,
-`RetireClosedParent` is never bypassed. -/
+Exact full-struct decision characterization (zero existentials): when `native_retired = true`,
+`fenced_exit` is `PreserveTerminal` iff `has_fenced_exit_schema = true` and `branch` is
+`RetireClosedParent` iff `branching_registered = true`; when `native_retired = false` and the
+fenced-exit veto does not fire, `fenced_exit = NoOp` and `branch` is `RetireClosedParent` iff
+`branching_registered = true`. -/
 @[qedup.spec id := "decide_window_terminal_preserve_and_branch_no_bypass", root := "sandproof_controller_service::controller::deltabox_guard::decide_window_terminal_hooks"]
 def DecideWindowTerminalPreserveAndBranchNoBypass : Prop :=
-  (∀ (has_incarnation has_release_witness has_matching_fence branching_registered : Bool),
-    ∃ b, decide_window_terminal_hooks true true has_incarnation has_release_witness
-      has_matching_fence true branching_registered =
-      ok { fenced_exit := WindowFencedExitAction.PreserveTerminal, branch := b }) ∧
-  (∀ (native_retired has_incarnation has_release_witness has_matching_fence
-      has_fenced_exit_schema : Bool),
-    (native_retired = true ∨
-      ¬(has_incarnation = true ∧ has_release_witness = true ∧ has_matching_fence = true)) →
-    ∃ f, decide_window_terminal_hooks true native_retired has_incarnation has_release_witness
-      has_matching_fence has_fenced_exit_schema true =
-      ok { fenced_exit := f, branch := WindowBranchAction.RetireClosedParent })
+  (∀ (has_incarnation has_release_witness has_matching_fence
+      has_fenced_exit_schema branching_registered : Bool),
+    decide_window_terminal_hooks true true has_incarnation has_release_witness
+      has_matching_fence has_fenced_exit_schema branching_registered =
+      ok {
+        fenced_exit :=
+          if has_fenced_exit_schema then WindowFencedExitAction.PreserveTerminal
+          else WindowFencedExitAction.NoOp,
+        branch :=
+          if branching_registered then WindowBranchAction.RetireClosedParent
+          else WindowBranchAction.NoOp
+      }) ∧
+  (∀ (has_incarnation has_release_witness has_matching_fence
+      has_fenced_exit_schema branching_registered : Bool),
+    ¬(has_incarnation = true ∧ has_release_witness = true ∧ has_matching_fence = true) →
+    decide_window_terminal_hooks true false has_incarnation has_release_witness
+      has_matching_fence has_fenced_exit_schema branching_registered =
+      ok {
+        fenced_exit := WindowFencedExitAction.NoOp,
+        branch :=
+          if branching_registered then WindowBranchAction.RetireClosedParent
+          else WindowBranchAction.NoOp
+      })
 
 /-- **Site 3 Kernel-Mode No-Op (`native_retirement.rs`)**:
 Whenever any prerequisite for fenced-exit retirement recording is absent (`has_release = false`,

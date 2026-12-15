@@ -162,8 +162,10 @@ impl LifecycleOperationRecord {
             },
             running: None,
             unloaded: None,
-            previous_effective_end_at_ms: if matches!(submission, LifecycleSubmission::Renew { .. })
-            {
+            previous_effective_end_at_ms: if matches!(
+                submission,
+                LifecycleSubmission::Renew { .. } | LifecycleSubmission::Unload { .. }
+            ) {
                 previous.running().map(|facts| facts.end_at_ms)
             } else {
                 None
@@ -584,7 +586,9 @@ impl CenterState {
             .iter()
             .filter_map(|record| {
                 let operation = record.operations.last()?;
-                if operation.unloaded.is_some() {
+                if operation.unloaded.is_some()
+                    && (operation.running().is_none() || record.unconfirmed_sdk_renewal().is_none())
+                {
                     return None;
                 }
                 if operation.running().is_some() && record.unconfirmed_sdk_renewal().is_none() {

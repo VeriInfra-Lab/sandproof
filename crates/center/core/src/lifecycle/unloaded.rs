@@ -45,8 +45,8 @@ pub(crate) fn unload_outcome_lifetime_valid(
     prior_end_at_ms: u64,
     prior_max_end_at_ms: u64,
     prior_startup_deadline_ms: u64,
-    accepted_ms: u64,
-    now_ms: u64,
+    _accepted_ms: u64,
+    _now_ms: u64,
 ) -> bool {
     match outcome {
         UnloadOutcome::Pending => false,
@@ -61,8 +61,8 @@ pub(crate) fn unload_outcome_lifetime_valid(
                 && facts.end_at_ms == prior_end_at_ms
                 && facts.max_end_at_ms == prior_max_end_at_ms
                 && facts.startup_deadline_ms == prior_startup_deadline_ms
-                && facts.observed_at_ms >= accepted_ms
-                && facts.observed_at_ms <= now_ms
+                && facts.observed_at_ms >= prior_started_at_ms
+                && facts.observed_at_ms < prior_end_at_ms
         }
     }
 }

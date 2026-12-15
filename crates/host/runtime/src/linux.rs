@@ -1007,7 +1007,7 @@ impl Runtime {
             .join(".claims")
             .join(id)
             .join("network.json");
-        let network: NetworkRecord = serde_json::from_reader(File::open(path)?)?;
+        let network: NetworkRecord = read_trusted_record(&path)?;
         if network.resource_id != id || network.namespace_inode == 0 {
             return Err(RuntimeError::IdentityMismatch("network record fields"));
         }
@@ -1446,14 +1446,18 @@ impl Runtime {
             .join(".claims")
             .join(id)
             .join("record.json");
-        let file = File::open(path).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                RuntimeError::MissingRecord
+        let record: ProcessRecord =
+            if cfg!(not(test)) || rustix::process::geteuid().as_raw() == 0 {
+                read_trusted_record(&path)
             } else {
-                RuntimeError::Io(error)
+                read_bounded_record_fd(&path, Some(rustix::process::geteuid().as_raw()))
             }
-        })?;
-        let record: ProcessRecord = serde_json::from_reader(file)?;
+            .map_err(|error| match error {
+                RuntimeError::Io(io_error) if io_error.kind() == io::ErrorKind::NotFound => {
+                    RuntimeError::MissingRecord
+                }
+                other => other,
+            })?;
         if record.resource_id != id || record.pid == 0 || record.start_time_ticks == 0 {
             return Err(RuntimeError::IdentityMismatch("record fields"));
         }
@@ -1972,8 +1976,24 @@ pub(crate) fn write_new_record<T: Serialize>(path: &Path, value: &T) -> Result<(
 }
 
 fn netns_has_processes_via_proc(expected_dev: u64, expected_ino: u64) -> Option<bool> {
-    let proc_dir = fs::read_dir("/proc").ok()?;
+    netns_has_processes_via_proc_at(Path::new("/proc"), expected_dev, expected_ino)
+}
+
+fn netns_has_processes_via_proc_at(
+    proc_root: &Path,
+    expected_dev: u64,
+    expected_ino: u64,
+) -> Option<bool> {
+    let proc_dir = fs::read_dir(proc_root).ok()?;
     let is_root = rustix::process::geteuid().as_raw() == 0;
+    let check_ns_path = |path: &Path| -> Result<bool, ()> {
+        match fs::metadata(path) {
+            Ok(meta) => Ok(meta.dev() == expected_dev && meta.ino() == expected_ino),
+            Err(error) if proc_entry_gone(&error) => Ok(false),
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_root => Ok(false),
+            Err(_) => Err(()),
+        }
+    };
     for entry in proc_dir {
         let Ok(entry) = entry else {
             continue;
@@ -1982,20 +2002,52 @@ fn netns_has_processes_via_proc(expected_dev: u64, expected_ino: u64) -> Option<
         let Some(name) = file_name.to_str() else {
             continue;
         };
-        if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
         }
-        match fs::metadata(entry.path().join("ns/net")) {
-            Ok(meta) => {
-                if meta.dev() == expected_dev && meta.ino() == expected_ino {
+        let tasks = match fs::read_dir(entry.path().join("task")) {
+            Ok(tasks) => tasks,
+            Err(error) if proc_entry_gone(&error) => continue,
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_root => continue,
+            Err(_) => return None,
+        };
+        for task in tasks {
+            let Ok(task) = task else {
+                continue;
+            };
+            let task_name = task.file_name();
+            let Some(tid) = task_name.to_str() else {
+                continue;
+            };
+            if tid.is_empty() || !tid.bytes().all(|byte| byte.is_ascii_digit()) {
+                continue;
+            }
+            let descriptors = match fs::read_dir(task.path().join("fd")) {
+                Ok(descriptors) => descriptors,
+                Err(error) if proc_entry_gone(&error) => continue,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_root => {
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            for descriptor in descriptors {
+                let Ok(descriptor) = descriptor else {
+                    continue;
+                };
+                let fd_name = descriptor.file_name();
+                let Some(fd_str) = fd_name.to_str() else {
+                    continue;
+                };
+                if fd_str.is_empty() || !fd_str.bytes().all(|byte| byte.is_ascii_digit()) {
+                    continue;
+                }
+                if check_ns_path(&descriptor.path()).ok()? {
                     return Some(true);
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error)
-                if rustix::io::Errno::from_io_error(&error) == Some(rustix::io::Errno::SRCH) => {}
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_root => {}
-            Err(_) => return None,
+            if check_ns_path(&task.path().join("ns/net")).ok()? {
+                return Some(true);
+            }
         }
     }
     Some(false)
@@ -2009,16 +2061,47 @@ fn path_present(path: &Path) -> Result<bool, RuntimeError> {
     }
 }
 
-pub(crate) fn read_trusted_record<T: DeserializeOwned>(path: &Path) -> Result<T, RuntimeError> {
-    check_trusted_path(path)?;
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.mode() & 0o077 != 0 {
+fn read_bounded_record_fd<T: DeserializeOwned>(
+    path: &Path,
+    expected_owner: Option<u32>,
+) -> Result<T, RuntimeError> {
+    let file = File::from(
+        rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(errno_to_io)?,
+    );
+    let metadata = file.metadata()?;
+    if !metadata.is_file()
+        || metadata.nlink() != 1
+        || metadata.mode() & 0o077 != 0
+        || expected_owner.is_some_and(|owner| metadata.uid() != owner)
+    {
         return Err(RuntimeError::IdentityMismatch("record type or permissions"));
     }
+    if metadata.len() > MAX_CLAIM_RECORD_BYTES {
+        return Err(RuntimeError::IdentityMismatch("record exceeds byte bound"));
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CLAIM_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CLAIM_RECORD_BYTES {
+        return Err(RuntimeError::IdentityMismatch("record exceeds byte bound"));
+    }
+    Ok(serde_json::from_slice(&bytes)?)
+}
+
+pub(crate) fn read_trusted_record<T: DeserializeOwned>(path: &Path) -> Result<T, RuntimeError> {
+    check_trusted_path(path)?;
     if path.parent().is_none() {
         return Err(RuntimeError::InvalidId);
     }
-    Ok(serde_json::from_reader(File::open(path)?)?)
+    read_bounded_record_fd(path, Some(0))
 }
 
 #[cfg(test)]
@@ -2079,11 +2162,16 @@ struct ProcStatus {
     start_time_ticks: u64,
 }
 
+fn proc_entry_gone(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound
+        || rustix::io::Errno::from_io_error(error) == Some(rustix::io::Errno::SRCH)
+}
+
 fn read_proc(pid: u32) -> Result<Option<ProcStatus>, RuntimeError> {
     let path = format!("/proc/{pid}/stat");
     let stat = match fs::read_to_string(path) {
         Ok(value) => value,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if proc_entry_gone(&error) => return Ok(None),
         Err(error) => return Err(error.into()),
     };
     Ok(Some(parse_proc_stat(&stat)?))
@@ -2138,6 +2226,56 @@ pub(crate) fn classify_verified_process(
     ObservedProcessDisposition::SignalTarget
 }
 
+fn verify_cmdline_or_recheck(
+    record: &ProcessRecord,
+    status_start_time_ticks: u64,
+    state_byte: u8,
+    mut read_proc_fn: impl FnMut(u32) -> Result<Option<ProcStatus>, RuntimeError>,
+    mut read_cmdline_fn: impl FnMut(u32) -> io::Result<Vec<u8>>,
+) -> Result<bool, RuntimeError> {
+    let cmdline = match read_cmdline_fn(record.pid) {
+        Ok(bytes) => bytes,
+        Err(error) if proc_entry_gone(&error) => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let args: Vec<&[u8]> = cmdline
+        .split(|byte| *byte == 0)
+        .filter(|arg| !arg.is_empty())
+        .collect();
+    let exact_id = format!("--id={}", record.resource_id);
+    let id_pair = args
+        .windows(2)
+        .any(|part| part[0] == b"--id" && part[1] == record.resource_id.as_bytes());
+    let cmdline_matches_id = args.contains(&exact_id.as_bytes()) || id_pair;
+    match classify_verified_process(
+        record.start_time_ticks,
+        status_start_time_ticks,
+        state_byte,
+        cmdline_matches_id,
+    ) {
+        ObservedProcessDisposition::SignalTarget => Ok(true),
+        ObservedProcessDisposition::AlreadyExitedOrReused => Ok(false),
+        ObservedProcessDisposition::CmdlineMismatch => {
+            // Re-verify /proc/<pid>/stat in case the process exited or became
+            // zombie while reading cmdline (which yields an empty cmdline).
+            let Some(rechecked) = read_proc_fn(record.pid)? else {
+                return Ok(false);
+            };
+            let rechecked_state = u8::try_from(u32::from(rechecked.state)).unwrap_or(0);
+            if classify_verified_process(
+                record.start_time_ticks,
+                rechecked.start_time_ticks,
+                rechecked_state,
+                false,
+            ) == ObservedProcessDisposition::AlreadyExitedOrReused
+            {
+                return Ok(false);
+            }
+            Err(RuntimeError::IdentityMismatch("process command line"))
+        }
+    }
+}
+
 fn verified_process(record: &ProcessRecord) -> Result<Option<std::os::fd::OwnedFd>, RuntimeError> {
     if !record.source_identity()?.is_alive()? {
         return Ok(None);
@@ -2165,27 +2303,16 @@ fn verified_process(record: &ProcessRecord) -> Result<Option<std::os::fd::OwnedF
     {
         return Ok(None);
     }
-    let cmdline = fs::read(format!("/proc/{}/cmdline", record.pid))?;
-    let args: Vec<&[u8]> = cmdline
-        .split(|byte| *byte == 0)
-        .filter(|arg| !arg.is_empty())
-        .collect();
-    let exact_id = format!("--id={}", record.resource_id);
-    let id_pair = args
-        .windows(2)
-        .any(|part| part[0] == b"--id" && part[1] == record.resource_id.as_bytes());
-    let cmdline_matches_id = args.contains(&exact_id.as_bytes()) || id_pair;
-    match classify_verified_process(
-        record.start_time_ticks,
+    if verify_cmdline_or_recheck(
+        record,
         status.start_time_ticks,
         state_byte,
-        cmdline_matches_id,
-    ) {
-        ObservedProcessDisposition::SignalTarget => Ok(Some(pidfd)),
-        ObservedProcessDisposition::AlreadyExitedOrReused => Ok(None),
-        ObservedProcessDisposition::CmdlineMismatch => {
-            Err(RuntimeError::IdentityMismatch("process command line"))
-        }
+        read_proc,
+        |pid| fs::read(format!("/proc/{pid}/cmdline")),
+    )? {
+        Ok(Some(pidfd))
+    } else {
+        Ok(None)
     }
 }
 
@@ -2195,13 +2322,40 @@ fn errno_to_io(error: rustix::io::Errno) -> io::Error {
 
 fn wait_pidfd_exit(pidfd: &std::os::fd::OwnedFd, timeout: Duration) -> Result<bool, RuntimeError> {
     let mut fds = [PollFd::new(pidfd, PollFlags::IN)];
-    let timeout = Timespec {
-        tv_sec: i64::try_from(timeout.as_secs())
-            .map_err(|_| RuntimeError::Protocol("invalid stop timeout"))?,
-        tv_nsec: i64::from(timeout.subsec_nanos()),
-    };
-    let ready = poll(&mut fds, Some(&timeout)).map_err(errno_to_io)?;
-    Ok(ready > 0 && fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP))
+    let _ = i64::try_from(timeout.as_secs())
+        .map_err(|_| RuntimeError::Protocol("invalid stop timeout"))?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(RuntimeError::Protocol("invalid stop timeout"))?;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let ts = Timespec {
+            tv_sec: i64::try_from(remaining.as_secs())
+                .map_err(|_| RuntimeError::Protocol("invalid stop timeout"))?,
+            tv_nsec: i64::from(remaining.subsec_nanos()),
+        };
+        match poll(&mut fds, Some(&ts)) {
+            Ok(ready) => {
+                return Ok(ready > 0 && fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP));
+            }
+            Err(rustix::io::Errno::INTR) if Instant::now() < deadline => {}
+            Err(rustix::io::Errno::INTR) => {
+                let zero = Timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                match poll(&mut fds, Some(&zero)) {
+                    Ok(ready) => {
+                        return Ok(ready > 0
+                            && fds[0].revents().intersects(PollFlags::IN | PollFlags::HUP));
+                    }
+                    Err(rustix::io::Errno::INTR) => return Ok(false),
+                    Err(error) => return Err(errno_to_io(error).into()),
+                }
+            }
+            Err(error) => return Err(errno_to_io(error).into()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2845,6 +2999,211 @@ mod p3_cleanup_tests {
             },
         };
         assert!(rt_net.has_private_netns());
+    }
+
+    #[test]
+    fn read_record_rejects_symlink_loose_mode_and_oversized_record() {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let id = "vm-m2-record";
+        let claim = dir.path().join(".claims").join(id);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&claim)
+            .unwrap();
+        let runtime = Runtime {
+            config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                guest_instance_id: "guest".into(),
+                console_policy: None,
+                host_slot: None,
+                jailer: PathBuf::from("/usr/bin/true"),
+                firecracker: PathBuf::from("/usr/bin/firecracker"),
+                chroot_base: dir.path().to_path_buf(),
+                kernel: PathBuf::new(),
+                rootfs: PathBuf::new(),
+                vm_uid: 10001,
+                vm_gid: 10001,
+                vcpu_count: 1,
+                memory_mib: 128,
+                host_resources: None,
+                private_netns: None,
+                access_token_hash: None,
+            },
+        };
+        let target = dir.path().join("external-record.json");
+        let record = ProcessRecord {
+            resource_id: id.into(),
+            pid: 12345,
+            start_time_ticks: 67890,
+            boot_id: "11111111-2222-4333-8444-555555555555".into(),
+            launch_cpu_domain: vec![0],
+        };
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&target)
+            .unwrap()
+            .write_all(&serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        let record_path = claim.join("record.json");
+        symlink(&target, &record_path).unwrap();
+        assert!(
+            runtime.read_record(id).is_err(),
+            "read_record must reject symlinked record.json"
+        );
+        fs::remove_file(&record_path).unwrap();
+
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&record_path)
+            .unwrap()
+            .write_all(&serde_json::to_vec(&record).unwrap())
+            .unwrap();
+        fs::set_permissions(&record_path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            runtime.read_record(id).is_err(),
+            "read_record must reject group/other readable 0644 record.json"
+        );
+
+        fs::set_permissions(&record_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let huge = fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(&record_path)
+            .unwrap();
+        huge.set_len(MAX_CLAIM_RECORD_BYTES + 1).unwrap();
+        assert!(
+            runtime.read_record(id).is_err(),
+            "read_record must reject oversized record.json"
+        );
+    }
+
+    #[test]
+    fn netns_has_processes_via_proc_detects_non_main_thread_and_open_fd() {
+        let proc_root = tempfile::tempdir().unwrap();
+        let task_main = proc_root.path().join("123/task/123");
+        let task_worker = proc_root.path().join("123/task/124");
+        fs::create_dir_all(proc_root.path().join("123/ns")).unwrap();
+        fs::create_dir_all(task_main.join("ns")).unwrap();
+        fs::create_dir_all(task_main.join("fd")).unwrap();
+        fs::create_dir_all(task_worker.join("ns")).unwrap();
+        fs::create_dir_all(task_worker.join("fd")).unwrap();
+
+        fs::write(proc_root.path().join("123/ns/net"), b"host-net").unwrap();
+        fs::write(task_main.join("ns/net"), b"host-net").unwrap();
+        let target_ns = proc_root.path().join("target-netns");
+        fs::write(&target_ns, b"target-netns").unwrap();
+        let target_meta = fs::metadata(&target_ns).unwrap();
+        let dev = target_meta.dev();
+        let ino = target_meta.ino();
+
+        // Non-main thread holding target namespace in ns/net must be detected.
+        fs::hard_link(&target_ns, task_worker.join("ns/net")).unwrap();
+        assert_eq!(
+            netns_has_processes_via_proc_at(proc_root.path(), dev, ino),
+            Some(true),
+            "non-main thread ns/net must be detected"
+        );
+
+        // Move target namespace to an open fd in the non-main thread.
+        fs::rename(task_worker.join("ns/net"), task_worker.join("fd/7")).unwrap();
+        assert_eq!(
+            netns_has_processes_via_proc_at(proc_root.path(), dev, ino),
+            Some(true),
+            "open netns fd in task/<tid>/fd/* must be detected"
+        );
+
+        // Once closed, namespace is clear.
+        fs::remove_file(task_worker.join("fd/7")).unwrap();
+        assert_eq!(
+            netns_has_processes_via_proc_at(proc_root.path(), dev, ino),
+            Some(false)
+        );
+
+        // Unreadable/non-dir fd table returns None (unknown).
+        fs::remove_dir(task_worker.join("fd")).unwrap();
+        fs::write(task_worker.join("fd"), b"unreadable").unwrap();
+        assert_eq!(
+            netns_has_processes_via_proc_at(proc_root.path(), dev, ino),
+            None
+        );
+    }
+
+    #[test]
+    fn verified_process_cmdline_race_and_esrch_handling() {
+        let rec = ProcessRecord {
+            resource_id: "vm-esrch".into(),
+            pid: 9999,
+            start_time_ticks: 77,
+            boot_id: "11111111-2222-4333-8444-555555555555".into(),
+            launch_cpu_domain: vec![0],
+        };
+        assert!(proc_entry_gone(&io::Error::from_raw_os_error(
+            rustix::io::Errno::SRCH.raw_os_error(),
+        )));
+        assert!(proc_entry_gone(&io::Error::from(io::ErrorKind::NotFound)));
+
+        // ESRCH on cmdline read -> exited (Ok(false)).
+        assert_eq!(
+            verify_cmdline_or_recheck(
+                &rec,
+                77,
+                b'S',
+                |_| unreachable!(),
+                |_| Err(io::Error::from_raw_os_error(
+                    rustix::io::Errno::SRCH.raw_os_error(),
+                )),
+            )
+            .unwrap(),
+            false
+        );
+
+        // Empty cmdline during exit race -> re-verifies read_proc and sees exit -> Ok(false).
+        assert_eq!(
+            verify_cmdline_or_recheck(&rec, 77, b'S', |_| Ok(None), |_| Ok(Vec::new())).unwrap(),
+            false
+        );
+
+        // Empty cmdline when read_proc re-verify sees zombie -> Ok(false).
+        assert_eq!(
+            verify_cmdline_or_recheck(
+                &rec,
+                77,
+                b'S',
+                |_| {
+                    Ok(Some(ProcStatus {
+                        state: 'Z',
+                        start_time_ticks: 77,
+                    }))
+                },
+                |_| Ok(Vec::new()),
+            )
+            .unwrap(),
+            false
+        );
+
+        // Live non-zombie process with wrong cmdline -> IdentityMismatch error.
+        assert!(
+            verify_cmdline_or_recheck(
+                &rec,
+                77,
+                b'S',
+                |_| {
+                    Ok(Some(ProcStatus {
+                        state: 'S',
+                        start_time_ticks: 77,
+                    }))
+                },
+                |_| Ok(b"firecracker\0--id=other\0".to_vec()),
+            )
+            .is_err()
+        );
     }
 }
 

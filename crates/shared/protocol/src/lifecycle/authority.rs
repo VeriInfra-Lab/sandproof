@@ -206,7 +206,7 @@ mod tests {
                             window: 1.try_into().unwrap(),
                             sequence: 1.try_into().unwrap(),
                         },
-                        expected: ExpectedSession::Version(0),
+                        expected: ExpectedSession::Version(1),
                     },
                     operation: LifecycleOperation::Unload {
                         source_incarnation: IncarnationId::try_from(1).unwrap(),
@@ -220,7 +220,7 @@ mod tests {
 
     #[test]
     fn center_and_receiver_are_checked_against_separate_original_context() {
-        let (mut value, context) = intent(1);
+        let (mut value, context) = intent(2);
         assert_eq!(value.validate(&context), Ok(()));
         value.center.center = "another-center".try_into().unwrap();
         assert_eq!(
@@ -237,8 +237,17 @@ mod tests {
 
     #[test]
     fn version_zero_is_a_number_and_exhaustion_never_wraps() {
-        let (mut value, context) = intent(1);
+        let (mut value, context) = intent(2);
         assert_eq!(value.validate(&context), Ok(()));
+        value.request.binding.expected = ExpectedSession::Version(0);
+        value.accepted_version = 1;
+        assert_eq!(
+            value.validate(&context),
+            Err(AcceptedIntentError::Request(
+                ValidationError::InvalidExpectation
+            ))
+        );
+        value.request.binding.expected = ExpectedSession::Version(1);
         value.accepted_version = 0;
         assert_eq!(
             value.validate(&context),
@@ -254,7 +263,7 @@ mod tests {
 
     #[test]
     fn retained_position_is_explicit_and_its_window_never_defaults_from_client_key() {
-        let (mut value, context) = intent(1);
+        let (mut value, context) = intent(2);
         for slot in [0, 4097] {
             value.retention.slot = slot;
             assert_eq!(

@@ -233,9 +233,12 @@ impl CenterState {
             let Some(prior) = previous.running() else {
                 return false;
             };
-            let Some(accepted) = op.acceptance_time.sampled_at_ms() else {
+            let Some(previous_end) = op.previous_effective_end_at_ms else {
                 return false;
             };
+            if op.acceptance_time.sampled_at_ms().is_none() {
+                return false;
+            }
             if !observation.matches_request(&op.intent) || op.running.is_some() {
                 return false;
             }
@@ -243,16 +246,17 @@ impl CenterState {
                 sandproof_protocol::lifecycle::UnloadOutcome::Pending => false,
                 sandproof_protocol::lifecycle::UnloadOutcome::Unloaded { facts } => {
                     facts.started_at_ms == prior.started_at_ms
-                        && facts.end_at_ms == prior.end_at_ms
+                        && facts.end_at_ms == previous_end
                         && facts.max_end_at_ms == prior.max_end_at_ms
                         && facts.startup_deadline_ms == prior.startup_deadline_ms
                 }
                 sandproof_protocol::lifecycle::UnloadOutcome::OriginalContinued { facts } => {
                     facts.started_at_ms == prior.started_at_ms
-                        && facts.end_at_ms == prior.end_at_ms
+                        && facts.end_at_ms == previous_end
                         && facts.max_end_at_ms == prior.max_end_at_ms
                         && facts.startup_deadline_ms == prior.startup_deadline_ms
-                        && facts.observed_at_ms >= accepted
+                        && facts.observed_at_ms >= prior.started_at_ms
+                        && facts.observed_at_ms < previous_end
                 }
             };
             if !valid {
@@ -371,10 +375,18 @@ impl CenterState {
                 else {
                     return false;
                 };
+                let Some(prior) = previous.running() else {
+                    return false;
+                };
+                let Some(previous_end) = op.previous_effective_end_at_ms else {
+                    return false;
+                };
                 request.binding.expected == ExpectedSession::Version(*expected_version)
                     && named == &request.binding.session
-                    && previous.running().is_some()
-                    && op.previous_effective_end_at_ms.is_none()
+                    && previous_end > prior.started_at_ms
+                    && previous_end <= prior.max_end_at_ms
+                    && (*expected_version != previous.intent.accepted_version
+                        || previous_end == prior.end_at_ms)
                     && Some(*source_incarnation) == previous.running_incarnation()
                     && super::resume::next_capture(history) == Ok(*capture)
                     && op.acceptance_time.sampled_at_ms().is_some()

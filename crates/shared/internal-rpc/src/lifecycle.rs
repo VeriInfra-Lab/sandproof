@@ -160,7 +160,7 @@ mod tests {
                     window: RequestWindowId::try_from(1).unwrap(),
                     sequence: RequestSequence::try_from(1).unwrap(),
                 },
-                expected: ExpectedSession::Version(0),
+                expected: ExpectedSession::Version(1),
             },
             operation: LifecycleOperation::Unload {
                 source_incarnation: IncarnationId::try_from(1).unwrap(),

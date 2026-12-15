@@ -68,7 +68,9 @@ open Proofs.Units.CenterStore.Authority
     "unit:controller_service::restore_claim#decide_activation_claim_records_first_activation",
     "unit:controller_service::restore_claim#decide_activation_claim_allows_same_replay",
     "unit:controller_service::restore_claim#decide_activation_claim_write_once_barrier",
-    "unit:controller_service::restore_claim#permits_resume_claim_rejects_reloaded_or_ineligible"
+    "unit:controller_service::restore_claim#decide_activation_claim_allows_non_activate",
+    "unit:controller_service::restore_claim#permits_resume_claim_rejects_reloaded_or_ineligible",
+    "unit:controller_service::restore_claim#permits_resume_claim_iff"
   ],
   stack := "pure_lean"]
 def V9ResumeLineageSafety : Prop :=
@@ -100,7 +102,9 @@ def V9ResumeLineageSafety : Prop :=
   DecideActivationClaimRecordsFirstActivation ∧
   DecideActivationClaimAllowsSameReplay ∧
   DecideActivationClaimWriteOnceBarrier ∧
-  PermitsResumeClaimRejectsReloadedOrIneligible
+  DecideActivationClaimAllowsNonActivate ∧
+  PermitsResumeClaimRejectsReloadedOrIneligible ∧
+  PermitsResumeClaimIff
 
 @[qedup.proof of := V9ResumeLineageSafety]
 theorem v9_resume_lineage_safety_ok : V9ResumeLineageSafety :=
@@ -132,7 +136,9 @@ theorem v9_resume_lineage_safety_ok : V9ResumeLineageSafety :=
    decide_activation_claim_records_first_activation_ok,
    decide_activation_claim_allows_same_replay_ok,
    decide_activation_claim_write_once_barrier_ok,
-   permits_resume_claim_rejects_reloaded_or_ineligible_ok⟩
+   decide_activation_claim_allows_non_activate_ok,
+   permits_resume_claim_rejects_reloaded_or_ineligible_ok,
+   permits_resume_claim_iff_ok⟩
 
 /-- Formal rejection of Counterexample M2 (duplicate activation / split-brain reload after
 `MayHaveExecuted` or blind commit under an unlifted unknown-write fence). -/
@@ -148,7 +154,9 @@ theorem v9_resume_lineage_safety_ok : V9ResumeLineageSafety :=
 def V9CounterexampleM2Rejected : Prop :=
   RestoreLineageUnique ∧
   DecideActivationClaimWriteOnceBarrier ∧
+  DecideActivationClaimAllowsNonActivate ∧
   PermitsResumeClaimRejectsReloadedOrIneligible ∧
+  PermitsResumeClaimIff ∧
   PermitsCommitStartBlocksFenced ∧
   RecoverLiftsFenceRequiresReaffirm
 

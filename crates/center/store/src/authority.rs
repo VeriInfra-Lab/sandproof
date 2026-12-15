@@ -196,12 +196,26 @@ impl<S: AuthorityState> CenterAuthority<S> {
     /// Read/reconnect alone cannot lift an unknown-write fence: reaffirm durably.
     pub fn recover(&mut self) -> Result<(), AuthorityError> {
         self.observed = None;
-        self.ledger.reconnect()?;
-        let observed = self.ledger.read()?;
-        let committed = self.ledger.reaffirm(&observed)?;
-        if recover_lifts_fence(true, true, true) {
-            self.observed = Some(committed.into_observed());
+        let reconnect_result = self.ledger.reconnect();
+        let reconnected = reconnect_result.is_ok();
+        reconnect_result?;
+        let read_result = self.ledger.read();
+        let read_ok = read_result.is_ok();
+        let observed = read_result?;
+        permits_attach(
+            observed.state().required_block_bytes(),
+            self.ledger.max_block_bytes(),
+            observed.state().center().deployment() == self.ledger.deployment(),
+        )?;
+        let reaffirm_result = self.ledger.reaffirm(&observed);
+        let reaffirmed = reaffirm_result.is_ok();
+        if recover_lifts_fence(reconnected, read_ok, reaffirmed) {
+            self.observed = Some(reaffirm_result?.into_observed());
+            Ok(())
+        } else {
+            Err(reaffirm_result
+                .err()
+                .map_or(AuthorityError::RecoveryRequired, Into::into))
         }
-        Ok(())
     }
 }

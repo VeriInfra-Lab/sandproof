@@ -372,6 +372,21 @@ fn historical_success(world: &World, command: &Command) -> Result<(), Reject> {
             effect::command_result_present(world, command)
                 || crate::capture::continuation::historical_freeze_after_continue(world, command)
         }
+        Command::ActivateVm {
+            sandbox,
+            epoch,
+            generation,
+            vm,
+        } => {
+            effect::command_result_present(world, command)
+                || crate::capture::continuation::historical_activation_before_later_freeze(
+                    world,
+                    *sandbox,
+                    *epoch,
+                    *generation,
+                    *vm,
+                )
+        }
         _ => effect::command_result_present(world, command),
     };
     if !valid {

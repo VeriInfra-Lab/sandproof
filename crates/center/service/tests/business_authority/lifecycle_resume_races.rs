@@ -85,7 +85,7 @@ fn resume_reply(entry: Entry, destroy: bool) {
         started.elapsed() < REPLY_TIMEOUT,
         "race exceeded original reply budget; cannot count timeout as stale rejection"
     );
-    assert_outcome(outcome, destroy, &ready);
+    assert_outcome(outcome, destroy, &ready, PublicSessionPhase::Terminating);
     let after = app.snapshot().unwrap();
     let current = after.lifecycle_session(&owner, &session).unwrap();
     assert_eq!(current.operations()[2].intent(), &ready.request);
@@ -123,14 +123,19 @@ fn resume_reply(entry: Entry, destroy: bool) {
     }
 }
 
-fn assert_outcome(outcome: Outcome, rejected: bool, ready: &ResumeObservation) {
+fn assert_outcome(
+    outcome: Outcome,
+    superseded: bool,
+    ready: &ResumeObservation,
+    expected_superseded_phase: PublicSessionPhase,
+) {
     match outcome {
-        Outcome::Background(result) => assert_eq!(result, Ok(usize::from(!rejected))),
+        Outcome::Background(result) => assert_eq!(result, Ok(usize::from(!superseded))),
         Outcome::Query(result) => {
-            if rejected {
-                assert_eq!(result, Err(PortError::Conflict));
+            let view = result.unwrap();
+            if superseded {
+                assert_eq!(view.phase, expected_superseded_phase);
             } else {
-                let view = result.unwrap();
                 assert_eq!(view.phase, PublicSessionPhase::Running);
                 assert_eq!(view.operation, ready.current_request.request.binding.key);
                 assert_eq!(view.current_version, ready.current_request.accepted_version);
@@ -244,7 +249,7 @@ fn resume_reply_after_state_lost(entry: Entry) {
         started.elapsed() < REPLY_TIMEOUT,
         "old Ready exceeded its original deadline; timeout is not a stale-observation result"
     );
-    assert_outcome(outcome, true, &ready);
+    assert_outcome(outcome, true, &ready, PublicSessionPhase::StateLost);
     assert_eq!(saved.phase, PublicSessionPhase::StateLost);
     assert_eq!(saved.operation, ready.request.request.binding.key);
     assert_eq!(saved.current_version, ready.request.accepted_version);

@@ -151,23 +151,59 @@ private theorem material_retirement_closure_eq_true {c1 c2 : MaterialRetirementC
           rfl
       · simp [hrel] at h
 
+private theorem list_u8_allM_eq :
+    ∀ (l1 l2 : List Std.U8),
+      l1.length = l2.length →
+      List.allM (fun (x0, x1) => core.cmp.PartialEqU8.eq x0 x1) (List.zip l1 l2) = ok true →
+      l1 = l2
+  | [], [], _, _ => rfl
+  | a :: l1, b :: l2, hLen, hAll => by
+    simp only [List.zip_cons_cons, List.allM, bind_tc_ok] at hAll
+    by_cases hab : a = b
+    · subst hab
+      have hRest :
+          List.allM (fun x => liftFun2 core.cmp.impls.PartialEqU8.eq x.1 x.2) (l1.zip l2) =
+            ok true := by
+        simpa [core.cmp.PartialEqU8, core.cmp.impls.PartialEqU8.eq] using hAll
+      have hTail := list_u8_allM_eq l1 l2 (by simpa using hLen) (by
+        simpa [core.cmp.PartialEqU8] using hRest)
+      subst hTail
+      rfl
+    · have hFalse : core.cmp.impls.PartialEqU8.eq a b = false := by
+        simp [core.cmp.impls.PartialEqU8.eq, hab]
+      rw [hFalse] at hAll
+      have hPureFalse : (pure false : Result Bool) = ok false := rfl
+      rw [hPureFalse] at hAll
+      cases Result.ok_injective hAll
+
+private theorem vec_u8_eq_true (v1 v2 : alloc.vec.Vec Std.U8)
+    (h : alloc.vec.partial_eq.PartialEqVec.eq core.cmp.PartialEqU8 v1 v2 = ok true) :
+    v1 = v2 := by
+  unfold alloc.vec.partial_eq.PartialEqVec.eq at h
+  by_cases hLen : v1.length = v2.length
+  · simp only [hLen, ↓reduceIte] at h
+    exact alloc.vec.Vec.ext v1 v2 (list_u8_allM_eq v1.val v2.val hLen h)
+  · simp [hLen] at h
+
 private theorem material_retirement_plan_eq_fields {p1 p2 : MaterialRetirementPlan}
     (h : MaterialRetirementPlan.Insts.CoreCmpPartialEqMaterialRetirementPlan.eq p1 p2 = ok true) :
+    p1.bytes = p2.bytes ∧
     p1.work_binding = p2.work_binding ∧
     p1.plan_binding = p2.plan_binding ∧
     p1.closure = p2.closure := by
   unfold MaterialRetirementPlan.Insts.CoreCmpPartialEqMaterialRetirementPlan.eq at h
-  rcases bind_eq_ok h with ⟨b0, _, h⟩
+  rcases bind_eq_ok h with ⟨b0, hb0, h⟩
   cases b0
   · simp at h
   · simp only [↓reduceIte,
       sandproof_protocol.lifecycle.digest.ContentDigest.Insts.CoreCmpPartialEqContentDigest.eq,
       bind_tc_ok] at h
+    have hBytes : p1.bytes = p2.bytes := vec_u8_eq_true p1.bytes p2.bytes hb0
     by_cases hw : p1.work_binding = p2.work_binding
     · simp only [hw, decide_true, ↓reduceIte] at h
       by_cases hp : p1.plan_binding = p2.plan_binding
       · simp only [hp, decide_true, ↓reduceIte] at h
-        exact ⟨hw, hp, material_retirement_closure_eq_true h⟩
+        exact ⟨hBytes, hw, hp, material_retirement_closure_eq_true h⟩
       · simp [hp] at h
     · simp [hw] at h
 
@@ -217,215 +253,260 @@ theorem decide_keep_witness_write_once_ok : DecideKeepWitnessWriteOnce := by
     subst hrF
     simp [decide_keep_witness, hr]
 
+private theorem preserves_saved_facts_split (old new : SourceWorkRecord)
+    (hPres : preserves_saved_facts old new = ok true) :
+    (∀ w, old.material_release.producer = some w → new.material_release.producer = some w) ∧
+    (∀ w, old.material_release.consumer = some w → new.material_release.consumer = some w) ∧
+    (match old.retirement with
+     | none => True
+     | some (MaterialRetirementState.Retiring p) =>
+       ∃ p' nextState,
+         new.retirement = some nextState ∧
+         (nextState = MaterialRetirementState.Retiring p' ∨
+           ∃ s', nextState = MaterialRetirementState.Settled p' s') ∧
+         p'.bytes = p.bytes ∧
+         p'.work_binding = p.work_binding ∧
+         p'.plan_binding = p.plan_binding ∧
+         p'.closure = p.closure
+     | some (MaterialRetirementState.Settled p s) =>
+       ∃ p' s',
+         new.retirement = some (MaterialRetirementState.Settled p' s') ∧
+         p'.bytes = p.bytes ∧
+         p'.work_binding = p.work_binding ∧
+         p'.plan_binding = p.plan_binding ∧
+         p'.closure = p.closure ∧
+         s' = s) := by
+  unfold preserves_saved_facts at hPres
+  rcases bind_eq_ok hPres with ⟨bProd, hbProd, hPres⟩
+  cases bProd
+  · simp only [Bool.false_eq_true, ↓reduceIte] at hPres
+    rcases bind_eq_ok hPres with ⟨bCons, hbCons, hPres⟩
+    cases bCons
+    · simp only [Bool.false_eq_true, ↓reduceIte] at hPres
+      have hProd :
+          ∀ w, old.material_release.producer = some w →
+            new.material_release.producer = some w := by
+        intro w hw
+        rw [hw] at hbProd
+        rcases option_eq_iff HostReleaseWitness.Insts.CoreCmpPartialEqHostReleaseWitness
+          host_release_witness_eq_iff new.material_release.producer (some w) with ⟨r, hr, hiff⟩
+        simp only [core.option.Option.is_some_and,
+          preserves_saved_facts.closure.Insts.CoreOpsFunctionFnOnceTupleHostReleaseWitnessBool.call_once,
+          core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, hr,
+          bind_tc_ok] at hbProd
+        have hbEq := Result.ok_injective hbProd
+        cases r
+        · cases hbEq
+        · exact hiff.mp rfl
+      have hCons :
+          ∀ w, old.material_release.consumer = some w →
+            new.material_release.consumer = some w := by
+        intro w hw
+        rw [hw] at hbCons
+        rcases option_eq_iff HostReleaseWitness.Insts.CoreCmpPartialEqHostReleaseWitness
+          host_release_witness_eq_iff new.material_release.consumer (some w) with ⟨r, hr, hiff⟩
+        simp only [core.option.Option.is_some_and,
+          preserves_saved_facts.closure_1.Insts.CoreOpsFunctionFnOnceTupleHostReleaseWitnessBool.call_once,
+          core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, hr,
+          bind_tc_ok] at hbCons
+        have hbEq := Result.ok_injective hbCons
+        cases r
+        · cases hbEq
+        · exact hiff.mp rfl
+      refine ⟨hProd, hCons, ?_⟩
+      cases hOld : old.retirement with
+      | none => trivial
+      | some mrs =>
+        rw [hOld] at hPres
+        cases mrs with
+        | Retiring p =>
+          cases hNew : new.retirement with
+          | none => simp [hNew] at hPres
+          | some nextState =>
+            rw [hNew] at hPres
+            cases nextState with
+            | Retiring p' =>
+              simp only [plan, bind_tc_ok] at hPres
+              rcases material_retirement_plan_eq_fields hPres with ⟨hb, hw, hp, hc⟩
+              exact ⟨p', MaterialRetirementState.Retiring p', rfl, Or.inl rfl,
+                hb.symm, hw.symm, hp.symm, hc.symm⟩
+            | Settled p' s' =>
+              simp only [plan, bind_tc_ok] at hPres
+              rcases material_retirement_plan_eq_fields hPres with ⟨hb, hw, hp, hc⟩
+              exact ⟨p', MaterialRetirementState.Settled p' s', rfl, Or.inr ⟨s', rfl⟩,
+                hb.symm, hw.symm, hp.symm, hc.symm⟩
+        | Settled p s =>
+          cases hNew : new.retirement with
+          | none =>
+            simp [hNew, core.option.Option.Insts.CoreCmpPartialEqOption.eq] at hPres
+          | some mrs' =>
+            simp only [hNew, core.option.Option.Insts.CoreCmpPartialEqOption.eq] at hPres
+            cases mrs' with
+            | Retiring p' =>
+              simp [MaterialRetirementState.Insts.CoreCmpPartialEqMaterialRetirementState.eq,
+                read_discriminant, MaterialRetirementState.read_discriminant] at hPres
+            | Settled p' s' =>
+              simp only [MaterialRetirementState.Insts.CoreCmpPartialEqMaterialRetirementState.eq,
+                read_discriminant, MaterialRetirementState.read_discriminant, ↓reduceIte] at hPres
+              rcases bind_eq_ok hPres with ⟨bPlan, hbPlan, hPres⟩
+              cases bPlan
+              · simp at hPres
+              · simp only [↓reduceIte] at hPres
+                rcases material_retirement_plan_eq_fields hbPlan with ⟨hb, hw, hp, hc⟩
+                have hs : s' = s := material_retirement_settlement_eq_true hPres
+                exact ⟨p', s', rfl, hb, hw, hp, hc, hs⟩
+    · simp at hPres
+  · simp at hPres
+
 @[qedup.proof of := PreservesSavedFactsSettledStaysSettled]
 theorem preserves_saved_facts_settled_stays_settled_ok :
     PreservesSavedFactsSettledStaysSettled := by
   intro old new p s hOld hPres
-  unfold preserves_saved_facts at hPres
-  rcases bind_eq_ok hPres with ⟨b, _, hPres⟩
-  cases b
-  · simp only [Bool.false_eq_true, ↓reduceIte] at hPres
-    rcases bind_eq_ok hPres with ⟨b1, _, hPres⟩
-    cases b1
-    · simp only [Bool.false_eq_true, ↓reduceIte, hOld] at hPres
-      cases hNew : new.retirement with
-      | none =>
-        simp [hNew, core.option.Option.Insts.CoreCmpPartialEqOption.eq] at hPres
-      | some mrs' =>
-        simp only [hNew, core.option.Option.Insts.CoreCmpPartialEqOption.eq] at hPres
-        cases mrs' with
-        | Retiring p' =>
-          simp [MaterialRetirementState.Insts.CoreCmpPartialEqMaterialRetirementState.eq,
-            read_discriminant, MaterialRetirementState.read_discriminant] at hPres
-        | Settled p' s' =>
-          simp only [MaterialRetirementState.Insts.CoreCmpPartialEqMaterialRetirementState.eq,
-            read_discriminant, MaterialRetirementState.read_discriminant, ↓reduceIte] at hPres
-          rcases bind_eq_ok hPres with ⟨bPlan, hbPlan, hPres⟩
-          cases bPlan
-          · simp at hPres
-          · simp only [↓reduceIte] at hPres
-            rcases material_retirement_plan_eq_fields hbPlan with ⟨hw, hp, hc⟩
-            have hs : s' = s := material_retirement_settlement_eq_true hPres
-            exact ⟨p', s', rfl, hw, hp, hc, hs⟩
-    · simp at hPres
-  · simp at hPres
+  rcases preserves_saved_facts_split old new hPres with ⟨hProd, hCons, hRet⟩
+  rw [hOld] at hRet
+  exact ⟨hProd, hCons, hRet⟩
 
 @[qedup.proof of := PreservesSavedFactsRetiringCannotClear]
 theorem preserves_saved_facts_retiring_cannot_clear_ok :
     PreservesSavedFactsRetiringCannotClear := by
-  intro old new p hOld hNew
-  unfold preserves_saved_facts
-  have hProd : ∃ b,
-      core.option.Option.is_some_and
-        preserves_saved_facts.closure.Insts.CoreOpsFunctionFnOnceTupleHostReleaseWitnessBool
-        old.material_release.producer new = ok b := by
-    cases old.material_release.producer with
-    | none => exact ⟨false, rfl⟩
-    | some w =>
-      rcases option_eq_iff HostReleaseWitness.Insts.CoreCmpPartialEqHostReleaseWitness
-        host_release_witness_eq_iff new.material_release.producer (some w) with ⟨r, hr, _⟩
-      exact ⟨!r, by
-        simp [core.option.Option.is_some_and,
-          preserves_saved_facts.closure.Insts.CoreOpsFunctionFnOnceTupleHostReleaseWitnessBool.call_once,
-          core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, hr]⟩
-  rcases hProd with ⟨b, hb⟩
-  rw [hb, bind_tc_ok]
-  cases b
-  · simp only [Bool.false_eq_true, ↓reduceIte]
-    have hCons : ∃ b1,
+  intro old new p hOld
+  constructor
+  · intro hNew
+    unfold preserves_saved_facts
+    have hProd : ∃ b,
         core.option.Option.is_some_and
-          preserves_saved_facts.closure_1.Insts.CoreOpsFunctionFnOnceTupleHostReleaseWitnessBool
-          old.material_release.consumer new = ok b1 := by
-      cases old.material_release.consumer with
+          preserves_saved_facts.closure.Insts.CoreOpsFunctionFnOnceTupleHostReleaseWitnessBool
+          old.material_release.producer new = ok b := by
+      cases old.material_release.producer with
       | none => exact ⟨false, rfl⟩
       | some w =>
         rcases option_eq_iff HostReleaseWitness.Insts.CoreCmpPartialEqHostReleaseWitness
-          host_release_witness_eq_iff new.material_release.consumer (some w) with ⟨r, hr, _⟩
+          host_release_witness_eq_iff new.material_release.producer (some w) with ⟨r, hr, _⟩
         exact ⟨!r, by
           simp [core.option.Option.is_some_and,
-            preserves_saved_facts.closure_1.Insts.CoreOpsFunctionFnOnceTupleHostReleaseWitnessBool.call_once,
+            preserves_saved_facts.closure.Insts.CoreOpsFunctionFnOnceTupleHostReleaseWitnessBool.call_once,
             core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, hr]⟩
-    rcases hCons with ⟨b1, hb1⟩
-    rw [hb1, bind_tc_ok]
-    cases b1
-    · simp [hOld, hNew]
+    rcases hProd with ⟨b, hb⟩
+    rw [hb, bind_tc_ok]
+    cases b
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      have hCons : ∃ b1,
+          core.option.Option.is_some_and
+            preserves_saved_facts.closure_1.Insts.CoreOpsFunctionFnOnceTupleHostReleaseWitnessBool
+            old.material_release.consumer new = ok b1 := by
+        cases old.material_release.consumer with
+        | none => exact ⟨false, rfl⟩
+        | some w =>
+          rcases option_eq_iff HostReleaseWitness.Insts.CoreCmpPartialEqHostReleaseWitness
+            host_release_witness_eq_iff new.material_release.consumer (some w) with ⟨r, hr, _⟩
+          exact ⟨!r, by
+            simp [core.option.Option.is_some_and,
+              preserves_saved_facts.closure_1.Insts.CoreOpsFunctionFnOnceTupleHostReleaseWitnessBool.call_once,
+              core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default, hr]⟩
+      rcases hCons with ⟨b1, hb1⟩
+      rw [hb1, bind_tc_ok]
+      cases b1
+      · simp [hOld, hNew]
+      · simp
     · simp
-  · simp
+  · intro hPres
+    rcases preserves_saved_facts_split old new hPres with ⟨hProd, hCons, hRet⟩
+    rw [hOld] at hRet
+    exact ⟨hProd, hCons, hRet⟩
+
+private theorem permits_terminal_retirement_total
+    (facts : MaterialReleaseFacts) (restored : Bool) (row : SandboxRecord)
+    (writer_and_cleanup_closed pins_closed : Bool) :
+    ∃ b : Bool,
+      permits_terminal_retirement facts restored row writer_and_cleanup_closed pins_closed = ok b := by
+  exact ⟨facts.producer.isSome && (!restored || facts.consumer.isSome) &&
+      row.terminal && (match row.phase with | Phase.Destroyed => true | _ => false) &&
+      writer_and_cleanup_closed && pins_closed, by
+    cases hp : facts.producer <;> cases restored <;> cases hc : facts.consumer <;>
+      cases ht : row.terminal <;> cases hph : row.phase <;>
+      cases writer_and_cleanup_closed <;> cases pins_closed <;>
+      simp [permits_terminal_retirement, complete, core.option.Option.is_some,
+        hp, hc, ht, hph,
+        _root_.sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq, bind_tc_ok]⟩
+
+@[qedup.proof of := PermitsTerminalRetirementIff]
+theorem permits_terminal_retirement_iff_ok : PermitsTerminalRetirementIff := by
+  intro facts restored row writer_and_cleanup_closed pins_closed
+  cases hp : facts.producer <;> cases restored <;> cases hc : facts.consumer <;>
+    cases ht : row.terminal <;> cases hph : row.phase <;>
+    cases writer_and_cleanup_closed <;> cases pins_closed <;>
+    simp [permits_terminal_retirement, complete, core.option.Option.is_some,
+      hp, hc, ht, hph,
+      _root_.sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq, bind_tc_ok]
 
 @[qedup.proof of := PermitsTerminalRetirementRequiresClosure]
 theorem permits_terminal_retirement_requires_closure_ok :
     PermitsTerminalRetirementRequiresClosure := by
   intro facts restored row writer_and_cleanup_closed pins_closed hCond
-  unfold permits_terminal_retirement
-  rcases hCond with hPins | hWriter | hTerm | hPhase | hProd | ⟨hRest, hCons⟩
-  · subst hPins
-    cases hp : facts.producer <;> cases restored <;> cases hc : facts.consumer <;>
-      cases ht : row.terminal <;> cases hph : row.phase <;> cases writer_and_cleanup_closed <;>
-      simp [complete, core.option.Option.is_some, hp, hc, ht, hph,
-        _root_.sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq, bind_tc_ok]
-  · subst hWriter
-    cases hp : facts.producer <;> cases restored <;> cases hc : facts.consumer <;>
-      cases ht : row.terminal <;> cases hph : row.phase <;>
-      simp [complete, core.option.Option.is_some, hp, hc, ht, hph,
-        _root_.sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq, bind_tc_ok]
-  · cases hp : facts.producer <;> cases restored <;> cases hc : facts.consumer <;>
-      simp [complete, core.option.Option.is_some, hp, hc, hTerm, bind_tc_ok]
-  · cases hp : facts.producer <;> cases restored <;> cases hc : facts.consumer <;>
-      cases ht : row.terminal <;> cases hph : row.phase
-    all_goals
-      try (exact absurd hph hPhase)
-    all_goals
-      simp [complete, core.option.Option.is_some, hp, hc, ht, hph,
-        _root_.sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq, bind_tc_ok]
-  · simp [complete, core.option.Option.is_some, hProd, bind_tc_ok]
-  · subst hRest
-    cases hp : facts.producer <;>
-      simp [complete, core.option.Option.is_some, hp, hCons, bind_tc_ok]
-
-private theorem successor_capture_handoff_ok
-    (c : Option _root_.sandbox_controller_core.capture.CaptureHandoff) :
-    ∃ b, core.option.Option.is_some_and
-      successor_capture_eligible.closure.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool c () = ok b := by
-  cases c with
-  | none => exact ⟨false, rfl⟩
-  | some ch =>
-    cases hc : ch.commit_val
-    · exact ⟨false, by
-        simp [core.option.Option.is_some_and,
-          successor_capture_eligible.closure.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
-          _root_.sandbox_controller_core.capture.CaptureHandoff.commit,
-          _root_.sandbox_controller_core.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-          hc, bind_tc_ok]⟩
-    · exact ⟨false, by
-        simp [core.option.Option.is_some_and,
-          successor_capture_eligible.closure.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
-          _root_.sandbox_controller_core.capture.CaptureHandoff.commit,
-          _root_.sandbox_controller_core.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-          hc, bind_tc_ok]⟩
-    · exact ⟨true, by
-        simp [core.option.Option.is_some_and,
-          successor_capture_eligible.closure.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
-          _root_.sandbox_controller_core.capture.CaptureHandoff.commit,
-          _root_.sandbox_controller_core.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-          hc, bind_tc_ok]⟩
+  rcases permits_terminal_retirement_total
+    facts restored row writer_and_cleanup_closed pins_closed with ⟨b, hb⟩
+  cases b
+  · exact hb
+  · have hAll := (permits_terminal_retirement_iff_ok
+      facts restored row writer_and_cleanup_closed pins_closed).mp hb
+    rcases hAll with ⟨hProd, hCons, hTerm, hPhase, hWriter, hPins⟩
+    rcases hCond with hBad | hBad | hBad | hBad | hBad | ⟨hRest, hBadCons⟩
+    · rw [hPins] at hBad; cases hBad
+    · rw [hWriter] at hBad; cases hBad
+    · rw [hTerm] at hBad; cases hBad
+    · exact absurd hPhase hBad
+    · rw [hBad] at hProd; cases hProd
+    · have hSome := hCons hRest
+      rw [hBadCons] at hSome; cases hSome
 
 @[qedup.proof of := SuccessorCaptureEligibleRequiresRegisteredPause]
 theorem successor_capture_eligible_requires_registered_pause_ok :
     SuccessorCaptureEligibleRequiresRegisteredPause := by
-  intro completed material_bytes plan operation writer_closed hCond
+  intro completed material_bytes plan operation writer_closed
   unfold successor_capture_eligible
-  rcases hCond with hComp | hBytes | hKind | hStatus | hWriter
-  · simp [hComp, core.option.Option.is_some]
-  · cases completed <;> simp [hBytes, core.option.Option.is_some]
-  · cases completed <;> cases material_bytes
-    · simp [core.option.Option.is_some]
-    · simp [core.option.Option.is_some]
-    · simp [core.option.Option.is_some]
-    · simp only [core.option.Option.is_some, ↓reduceIte]
-      rcases successor_capture_handoff_ok plan.capture with ⟨b2, hb2⟩
-      rw [hb2, bind_tc_ok]
-      cases b2
-      · simp
-      · simp only [↓reduceIte]
-        cases plan.target_snapshot
-        · simp [core.option.Option.is_some]
-        · simp [core.option.Option.is_some,
-            _root_.sandbox_controller_core.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
-            hKind, bind_tc_ok]
-  · cases completed <;> cases material_bytes
-    · simp [core.option.Option.is_some]
-    · simp [core.option.Option.is_some]
-    · simp [core.option.Option.is_some]
-    · simp only [core.option.Option.is_some, ↓reduceIte]
-      rcases successor_capture_handoff_ok plan.capture with ⟨b2, hb2⟩
-      rw [hb2, bind_tc_ok]
-      cases b2
-      · simp
-      · simp only [↓reduceIte]
-        cases plan.target_snapshot
-        · simp [core.option.Option.is_some]
-        · simp only [core.option.Option.is_some, ↓reduceIte,
-            _root_.sandbox_controller_core.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
-            bind_tc_ok]
-          by_cases hk : operation.operation.kind = OperationKind.Pause
-          · simp [hk,
-              _root_.sandbox_controller_core.model.OperationStatus.Insts.CoreCmpPartialEqOperationStatus.eq,
-              hStatus, bind_tc_ok]
-          · simp [hk]
-  · subst hWriter
-    cases completed <;> cases material_bytes
-    · simp [core.option.Option.is_some]
-    · simp [core.option.Option.is_some]
-    · simp [core.option.Option.is_some]
-    · simp only [core.option.Option.is_some, ↓reduceIte]
-      rcases successor_capture_handoff_ok plan.capture with ⟨b2, hb2⟩
-      rw [hb2, bind_tc_ok]
-      cases b2
-      · simp
-      · simp only [↓reduceIte]
-        cases hts : plan.target_snapshot with
-        | none => simp [core.option.Option.is_some]
+  cases hComp : completed <;> cases hBytes : material_bytes
+  · simp [core.option.Option.is_some]
+  · simp [core.option.Option.is_some]
+  · simp [core.option.Option.is_some]
+  · simp only [core.option.Option.is_some, ↓reduceIte]
+    cases hCap : plan.capture with
+    | none =>
+      simp [core.option.Option.is_some_and]
+    | some ch =>
+      simp only [core.option.Option.is_some_and,
+        successor_capture_eligible.closure.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
+        _root_.sandbox_controller_core.capture.CaptureHandoff.commit,
+        _root_.sandbox_controller_core.capture.CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
+        bind_tc_ok]
+      cases hCommit : ch.commit_val
+      · simp [hCap, hCommit]
+      · simp [hCap, hCommit]
+      · simp only [hCommit, ↓reduceIte]
+        cases hTarget : plan.target_snapshot with
+        | none =>
+          simp [core.option.Option.is_some]
         | some rs =>
           simp only [core.option.Option.is_some, ↓reduceIte,
             _root_.sandbox_controller_core.model.OperationKind.Insts.CoreCmpPartialEqOperationKind.eq,
+            _root_.sandbox_controller_core.model.OperationStatus.Insts.CoreCmpPartialEqOperationStatus.eq,
             bind_tc_ok]
-          by_cases hk : operation.operation.kind = OperationKind.Pause
-          · simp only [hk, decide_true, ↓reduceIte,
-              _root_.sandbox_controller_core.model.OperationStatus.Insts.CoreCmpPartialEqOperationStatus.eq,
+          cases hk : operation.operation.kind <;>
+            cases hs : operation.operation.status <;>
+            simp [core.option.Option.map,
+              P.Insts.CoreOpsFunctionFnOnceTupleRestoreSourceOperationResult.call_once,
+              _root_.sandbox_controller_core.model.OperationResult.Paused.constructor,
               bind_tc_ok]
-            by_cases hs : operation.operation.status = OperationStatus.Succeeded
-            · simp only [hs, decide_true, ↓reduceIte, core.option.Option.map,
-                P.Insts.CoreOpsFunctionFnOnceTupleRestoreSourceOperationResult.call_once,
-                _root_.sandbox_controller_core.model.OperationResult.Paused.constructor,
-                bind_tc_ok]
-              cases hres : operation.result with
-              | none => simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq]
-              | some r =>
+          cases hRes : operation.result with
+          | none =>
+            simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq]
+          | some r =>
+            by_cases hEq : r = OperationResult.Paused rs
+            · cases writer_closed <;>
                 simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-                  OperationResult.Insts.CoreCmpPartialEqOperationResult,
                   _root_.sandbox_controller_core.model.OperationResult.Insts.CoreCmpPartialEqOperationResult.eq,
-                  bind_tc_ok]
-            · simp [hs]
-          · simp [hk]
+                  hComp, hBytes, hCap, hCommit, hTarget, hk, hs, hRes, hEq]
+            · simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+                _root_.sandbox_controller_core.model.OperationResult.Insts.CoreCmpPartialEqOperationResult.eq,
+                hEq]
 
 end Proofs.Units.ControllerService.Retirement

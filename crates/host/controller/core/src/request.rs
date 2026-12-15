@@ -290,6 +290,9 @@ pub fn handle_pause(world: &World, input: PauseRequest) -> Result<Decision, Reje
     if !authorized(&actor, record.owner) {
         return Err(Reject::Unauthorized);
     }
+    if slot_releasing(world, sandbox) {
+        return Err(Reject::WrongPhase);
+    }
     if record.epoch == u64::MAX {
         return Err(Reject::CounterExhausted);
     }
@@ -322,6 +325,30 @@ fn usable_snapshot_check(
         }
         None => false,
     }
+}
+
+fn slot_entry_releasing(
+    entry: &(
+        crate::maintenance::slots::HostSlotId,
+        crate::maintenance::slots::HostSlotRecord,
+    ),
+    sandbox: SandboxId,
+) -> bool {
+    entry.1.binding.sandbox == sandbox
+        && entry.1.phase == crate::maintenance::slots::HostSlotPhase::Releasing
+}
+
+fn slot_releasing(world: &World, sandbox: SandboxId) -> bool {
+    let Some(state) = &world.maintenance else {
+        return false;
+    };
+    let mut index = 0;
+    let mut found = false;
+    while index < state.slots.entries().len() && !found {
+        found = slot_entry_releasing(&state.slots.entries()[index], sandbox);
+        index += 1;
+    }
+    found
 }
 
 /// Rust implementation of Lean's `Controller.handleResume`.
@@ -362,6 +389,9 @@ pub fn handle_resume(world: &World, input: ResumeRequest) -> Result<Decision, Re
     }
     if !authorized(&actor, record.owner) {
         return Err(Reject::Unauthorized);
+    }
+    if slot_releasing(world, sandbox) {
+        return Err(Reject::WrongPhase);
     }
     if record.epoch == u64::MAX || record.generation == u64::MAX {
         return Err(Reject::CounterExhausted);
@@ -415,6 +445,9 @@ pub fn handle_kill(world: &World, input: KillRequest) -> Result<Decision, Reject
     }
     if !authorized(&actor, record.owner) {
         return Err(Reject::Unauthorized);
+    }
+    if slot_releasing(world, sandbox) {
+        return Err(Reject::WrongPhase);
     }
     if record.epoch == u64::MAX {
         return Err(Reject::CounterExhausted);
@@ -1099,6 +1132,103 @@ mod tests {
                 },
             ),
             Err(Reject::CounterExhausted)
+        );
+    }
+
+    #[test]
+    fn m5_kill_and_resume_reject_while_host_slot_is_releasing() {
+        use crate::maintenance::{
+            MaintenanceInput, MaintenanceLimits,
+            slots::{HostBinding, HostSlotId},
+            windows::WindowLimits,
+        };
+        use crate::{handle_controller, initial_world};
+
+        let mut world = handle_controller(
+            &initial_world(),
+            crate::ControllerInput::Maintenance(MaintenanceInput::Enable {
+                limits: MaintenanceLimits {
+                    max_retained_results: 4,
+                    max_host_slots: 1,
+                    windows: WindowLimits::new(1, 100).unwrap(),
+                },
+                now_ms: 0,
+            }),
+        )
+        .unwrap()
+        .next;
+        let (paused, _source) = resumable_world();
+        world.sandboxes = paused.sandboxes;
+        world.snapshots = paused.snapshots;
+        world.operations = paused.operations;
+        world.operation_plans = paused.operation_plans;
+        let record = world.sandbox_record(SID).unwrap().clone();
+        let binding = HostBinding {
+            owner: OWNER,
+            sandbox: SID,
+            generation: record.generation,
+            vm: crate::VmId(1),
+            network: crate::NetSlotId(1),
+        };
+        world.maintenance.as_mut().unwrap().sandbox_frontier = Some(SID.0);
+        world.maintenance.as_mut().unwrap().workspace_frontier = Some(WORKSPACE.0);
+        world.maintenance.as_mut().unwrap().slots.put(
+            HostSlotId(0),
+            crate::maintenance::slots::HostSlotRecord {
+                binding,
+                phase: crate::maintenance::slots::HostSlotPhase::Releasing,
+            },
+        );
+        assert_eq!(
+            handle_kill(
+                &world,
+                super::KillRequest {
+                    actor: Actor::Tenant(OWNER),
+                    sandbox: SID,
+                    operation: OperationId(91),
+                },
+            ),
+            Err(Reject::WrongPhase)
+        );
+        assert_eq!(
+            handle_resume(
+                &world,
+                super::ResumeRequest {
+                    actor: Actor::Tenant(OWNER),
+                    sandbox: SID,
+                    operation: OperationId(92),
+                },
+            ),
+            Err(Reject::WrongPhase)
+        );
+        world.maintenance.as_mut().unwrap().slots.put(
+            HostSlotId(0),
+            crate::maintenance::slots::HostSlotRecord {
+                binding,
+                phase: crate::maintenance::slots::HostSlotPhase::Free,
+            },
+        );
+        assert!(
+            handle_resume(
+                &world,
+                super::ResumeRequest {
+                    actor: Actor::Tenant(OWNER),
+                    sandbox: SID,
+                    operation: OperationId(92),
+                },
+            )
+            .is_ok()
+        );
+        assert!(
+            handle_kill(
+                &world,
+                super::KillRequest {
+                    actor: Actor::Tenant(OWNER),
+                    sandbox: SID,
+                    operation: OperationId(93),
+                },
+            )
+            .is_ok()
         );
     }
 }

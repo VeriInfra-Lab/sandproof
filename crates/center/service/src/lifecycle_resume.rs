@@ -201,25 +201,28 @@ impl<H: HostPort, T: TemplateProvider>
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?;
         if let Some(observation) = observation {
-            authority
-                .accept_lifecycle_resume_observation(&observation)
-                .map_err(authority_error)?;
-            let (current, phase) = authority.public_lifecycle_intent(owner, session)?;
-            if let CurrentResumeReadiness::Observed { facts } = observation.readiness {
-                if current != *intent
-                    || phase != SessionPhase::Running
-                    || self.now()? >= facts.end_at_ms
-                {
-                    return Err(PortError::Busy);
+            match authority.accept_lifecycle_resume_observation(&observation) {
+                Ok(()) => {
+                    let (current, phase) = authority.public_lifecycle_intent(owner, session)?;
+                    if let CurrentResumeReadiness::Observed { facts } = observation.readiness {
+                        if current != *intent
+                            || phase != SessionPhase::Running
+                            || self.now()? >= facts.end_at_ms
+                        {
+                            return Err(PortError::Busy);
+                        }
+                        return Ok(sandproof_protocol::lifecycle::PublicSessionView {
+                            session: session.clone(),
+                            operation: current.request.binding.key,
+                            current_version: current.accepted_version,
+                            phase: sandproof_protocol::lifecycle::PublicSessionPhase::Running,
+                            unload_outcome: None,
+                            create_refusal: None,
+                        });
+                    }
                 }
-                return Ok(sandproof_protocol::lifecycle::PublicSessionView {
-                    session: session.clone(),
-                    operation: current.request.binding.key,
-                    current_version: current.accepted_version,
-                    phase: sandproof_protocol::lifecycle::PublicSessionPhase::Running,
-                    unload_outcome: None,
-                    create_refusal: None,
-                });
+                Err(AuthorityError::Decision(DecisionError::Stale | DecisionError::Conflict)) => {}
+                Err(error) => return Err(authority_error(error)),
             }
         }
         authority

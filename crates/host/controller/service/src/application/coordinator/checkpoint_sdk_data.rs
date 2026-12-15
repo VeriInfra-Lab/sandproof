@@ -36,12 +36,17 @@ impl RestoredDataPins {
         )
     }
 
-    fn new(route: RestoreRouteIdentity) -> Self {
+    pub(super) fn new(route: RestoreRouteIdentity) -> Self {
         Self {
             route,
             revoked: watch::channel(false).0,
             drain: DataLease::default(),
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn subscribe(&self) -> watch::Receiver<bool> {
+        self.revoked.subscribe()
     }
 }
 
