@@ -608,6 +608,26 @@ async fn branchd_sdk_251_connect_json_exec_and_proto_rejection() {
     server.shutdown().await;
 }
 
+fn prod_register_request(
+    branch_id: &str,
+    bind_host: Option<std::net::IpAddr>,
+    root_path: PathBuf,
+    keeper_pid: Option<u32>,
+) -> RegisterBranchRequest {
+    RegisterBranchRequest {
+        branch_id: branch_id.into(),
+        port: 0,
+        bind_host,
+        root_path,
+        keeper_pid,
+        cgroup_path: None,
+        auth_token: "prod-token-123".into(),
+        default_user: None,
+        default_workdir: None,
+        env_vars: None,
+    }
+}
+
 #[tokio::test]
 async fn c5_control_socket_0600_peer_cred_concurrency_and_prod_policy() {
     let tmp = tempfile::tempdir().unwrap();
@@ -628,18 +648,12 @@ async fn c5_control_socket_0600_peer_cred_concurrency_and_prod_policy() {
     let branch_root = tmp.path().join("b_prod");
     std::fs::create_dir_all(&branch_root).unwrap();
     let no_keeper_err = client
-        .register_branch(RegisterBranchRequest {
-            branch_id: "prod-no-keeper".into(),
-            port: 0,
-            bind_host: None,
-            root_path: branch_root.clone(),
-            keeper_pid: None,
-            cgroup_path: None,
-            auth_token: "prod-token-123".into(),
-            default_user: None,
-            default_workdir: None,
-            env_vars: None,
-        })
+        .register_branch(prod_register_request(
+            "prod-no-keeper",
+            None,
+            branch_root.clone(),
+            None,
+        ))
         .await
         .unwrap_err();
     assert!(
@@ -652,18 +666,12 @@ async fn c5_control_socket_0600_peer_cred_concurrency_and_prod_policy() {
         .spawn()
         .unwrap();
     let non_loopback_err = client
-        .register_branch(RegisterBranchRequest {
-            branch_id: "prod-nonloopback".into(),
-            port: 0,
-            bind_host: Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
-            root_path: branch_root.clone(),
-            keeper_pid: Some(keeper.id()),
-            cgroup_path: None,
-            auth_token: "prod-token-123".into(),
-            default_user: None,
-            default_workdir: None,
-            env_vars: None,
-        })
+        .register_branch(prod_register_request(
+            "prod-nonloopback",
+            Some(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)),
+            branch_root.clone(),
+            Some(keeper.id()),
+        ))
         .await
         .unwrap_err();
     assert!(
@@ -673,36 +681,24 @@ async fn c5_control_socket_0600_peer_cred_concurrency_and_prod_policy() {
 
     for bad_id in [".", ".."] {
         let err = client
-            .register_branch(RegisterBranchRequest {
-                branch_id: bad_id.into(),
-                port: 0,
-                bind_host: None,
-                root_path: branch_root.clone(),
-                keeper_pid: Some(keeper.id()),
-                cgroup_path: None,
-                auth_token: "prod-token-123".into(),
-                default_user: None,
-                default_workdir: None,
-                env_vars: None,
-            })
+            .register_branch(prod_register_request(
+                bad_id,
+                None,
+                branch_root.clone(),
+                Some(keeper.id()),
+            ))
             .await
             .unwrap_err();
         assert!(err.to_string().contains("branch_id"));
     }
 
     let overflow_pid_err = client
-        .register_branch(RegisterBranchRequest {
-            branch_id: "prod-overflow-pid".into(),
-            port: 0,
-            bind_host: None,
-            root_path: branch_root,
-            keeper_pid: Some(u32::MAX),
-            cgroup_path: None,
-            auth_token: "prod-token-123".into(),
-            default_user: None,
-            default_workdir: None,
-            env_vars: None,
-        })
+        .register_branch(prod_register_request(
+            "prod-overflow-pid",
+            None,
+            branch_root,
+            Some(u32::MAX),
+        ))
         .await
         .unwrap_err();
     assert!(overflow_pid_err.to_string().contains("keeper_pid"));
@@ -1118,9 +1114,7 @@ async fn h13_unregister_aborts_stream_and_kills_process_group() {
     // Verify grandchild process in the process group was also killed (not orphaned!)
     tokio::time::sleep(Duration::from_millis(50)).await;
     let proc_stat = std::fs::read_to_string(format!("/proc/{grandchild_pid}/stat"));
-    let still_alive = proc_stat
-        .map(|s| !s.contains(") Z ") && !s.contains(") X "))
-        .unwrap_or(false);
+    let still_alive = proc_stat.is_ok_and(|s| !s.contains(") Z ") && !s.contains(") X "));
     assert!(
         !still_alive,
         "grandchild pid {grandchild_pid} survived process-group SIGKILL"
