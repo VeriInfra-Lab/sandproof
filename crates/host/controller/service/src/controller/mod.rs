@@ -42,6 +42,8 @@ pub use lifecycle_inbox::{
     MaterialRetirementQuestion, NativeCreateSnapshot, SourceWork, SourceWorkRecord,
 };
 mod private_build;
+mod promote_journal;
+pub use promote_journal::PromoteJournalError;
 mod registry;
 mod storage;
 mod transaction;

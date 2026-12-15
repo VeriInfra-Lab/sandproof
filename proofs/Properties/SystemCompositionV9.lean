@@ -9,6 +9,7 @@ import Proofs.Properties.SystemRefinement.Contract
 import Proofs.Units.CenterCore.Proof.NextLifecycleVersion
 import Proofs.Units.CenterCore.ValidityProof.Proof.ValidityProof
 import Proofs.Units.CenterService.LifecycleDispatch.Proof.LifecycleDispatch
+import Proofs.Units.ControllerCore.Promote.Proof.Promote
 import Proofs.Units.ControllerCore.StateMachine.Proof.StateMachine
 import Proofs.Units.ControllerCore.TerminalCleanup.Proof.TerminalCleanup
 import Proofs.Units.ControllerService.DeltaBoxGuard.Proof.DeltaBoxGuard
@@ -54,6 +55,7 @@ open Proofs.Properties.SystemRefinement
 open Proofs.Units.CenterCore
 open Proofs.Units.CenterCore.ValidityProof
 open Proofs.Units.CenterService.LifecycleDispatch
+open Proofs.Units.ControllerCore.Promote
 open Proofs.Units.ControllerCore.StateMachine
 open Proofs.Units.ControllerCore.TerminalCleanup
 open Proofs.Units.ControllerService.DeltaBoxGuard
@@ -396,11 +398,45 @@ theorem v9_runtime_retirement_safety_ok : V9RuntimeRetirementSafety :=
    checked_record_read_limit_bounds_ok,
    checked_u64_from_usize_bounds_ok⟩
 
+/-- Cross-layer Mode 2 -> Mode 1 `Promote` pure state-machine safety, deletion-order
+enforcement, exhaustive crash recovery, and zero-loss inductive invariant (`L3:KernelProved`,
+0 external axioms). -/
+@[qedup.property id := "v9_promote_safety",
+  uses := [
+    "unit:controller_core::promote#begin_promote_pin_winner_spec",
+    "unit:controller_core::promote#begin_promote_mode1_apply_spec",
+    "unit:controller_core::promote#commit_promote_mode1_spec",
+    "unit:controller_core::promote#decide_promote_delete_mode2_winner_iff",
+    "unit:controller_core::promote#settle_promote_delete_winner_spec",
+    "unit:controller_core::promote#recover_promote_after_crash_exhaustive",
+    "unit:controller_core::promote#winner_recoverable_before_or_after_crash"
+  ],
+  stack := "pure_lean"]
+def V9PromoteSafety : Prop :=
+  BeginPromotePinWinnerSpec ∧
+  BeginPromoteMode1ApplySpec ∧
+  CommitPromoteMode1Spec ∧
+  DecidePromoteDeleteMode2WinnerIff ∧
+  SettlePromoteDeleteWinnerSpec ∧
+  RecoverPromoteAfterCrashExhaustive ∧
+  WinnerRecoverableBeforeOrAfterCrash
+
+@[qedup.proof of := V9PromoteSafety]
+theorem v9_promote_safety_ok : V9PromoteSafety :=
+  ⟨begin_promote_pin_winner_spec_ok,
+   begin_promote_mode1_apply_spec_ok,
+   commit_promote_mode1_spec_ok,
+   decide_promote_delete_mode2_winner_iff_ok,
+   settle_promote_delete_winner_spec_ok,
+   recover_promote_after_crash_exhaustive_ok,
+   winner_recoverable_before_or_after_crash_ok⟩
+
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
-pause/unload/restore (`LC-G1..G4`, M1–M3, V1/V2/V3/V4/V5/V6/V8, center dispatch routing,
-protocol invariants, main controller state machine, DeltaBox kernel-mode guards, V4/V6
-terminal cleanup & physical retirement, and stuttering refinement trace safety) and
-Mode 2 `sandproof-branchd` multi-branch token/path/process isolation across 9 verified crates. -/
+pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness, M1–M3, V1/V2/V3/V4/V5/V6/V8,
+center dispatch routing, protocol invariants, main controller state machine, cross-layer `Promote`,
+DeltaBox kernel-mode guards, V4/V6 terminal cleanup & physical retirement, and genuine
+stuttering refinement trace safety) and Mode 2 `sandproof-branchd` multi-branch token/path/process
+isolation across 9 verified crates. -/
 @[qedup.property id := "v9_system_composition_master",
   uses := [
     "prop:pause_continue_safety#v9_pause_continue_safety",
@@ -420,11 +456,14 @@ Mode 2 `sandproof-branchd` multi-branch token/path/process isolation across 9 ve
     "prop:system_composition_v9#v9_protocol_lifecycle_safety",
     "prop:system_composition_v9#v9_center_service_dispatch_safety",
     "prop:system_composition_v9#v9_controller_state_machine_safety",
-    "prop:system_composition_v9#v9_runtime_retirement_safety"
+    "prop:system_composition_v9#v9_runtime_retirement_safety",
+    "prop:system_composition_v9#v9_promote_safety"
   ],
   stack := "pure_lean"]
 def V9SystemCompositionMaster : Prop :=
-  (LC_G1_StateContinuity ∧ LC_G2_UniqueExecution ∧ LC_G3_SafeMaterialRetention) ∧
+  (LC_G1_StateContinuity ∧ LC_G2_UniqueExecution ∧ LC_G3_SafeMaterialRetention ∧
+   LC_G4_DestroyAbsorbingAndMonotone ∧
+   LC_Liveness_PausingExitsInOneStep ∧ LC_Liveness_PausedCanResume) ∧
   V9PauseContinueSafety ∧
   V9CounterexampleM1Rejected ∧
   V9ResumeLineageSafety ∧
@@ -442,11 +481,14 @@ def V9SystemCompositionMaster : Prop :=
   V9ProtocolLifecycleSafety ∧
   V9CenterServiceDispatchSafety ∧
   V9ControllerStateMachineSafety ∧
-  V9RuntimeRetirementSafety
+  V9RuntimeRetirementSafety ∧
+  V9PromoteSafety
 
 @[qedup.proof of := V9SystemCompositionMaster]
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
-  ⟨⟨lc_g1_state_continuity_ok, lc_g2_unique_execution_ok, lc_g3_safe_material_retention_ok⟩,
+  ⟨⟨lc_g1_state_continuity_ok, lc_g2_unique_execution_ok, lc_g3_safe_material_retention_ok,
+    lc_g4_destroy_absorbing_and_monotone_ok,
+    lc_liveness_pausing_exits_in_one_step_ok, lc_liveness_paused_can_resume_ok⟩,
    v9_pause_continue_safety_ok,
    v9_counterexample_m1_rejected_ok,
    v9_resume_lineage_safety_ok,
@@ -464,6 +506,7 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_protocol_lifecycle_safety_ok,
    v9_center_service_dispatch_safety_ok,
    v9_controller_state_machine_safety_ok,
-   v9_runtime_retirement_safety_ok⟩
+   v9_runtime_retirement_safety_ok,
+   v9_promote_safety_ok⟩
 
 end Proofs.Properties.SystemCompositionV9

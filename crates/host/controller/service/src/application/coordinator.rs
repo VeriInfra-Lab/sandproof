@@ -76,6 +76,7 @@ mod lifecycle_intent;
 mod lifecycle_pending;
 mod maintenance;
 mod physical_storage;
+mod promote;
 pub(super) mod recovery;
 #[cfg(test)]
 mod regression_tests;

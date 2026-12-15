@@ -17,6 +17,7 @@ pub mod ids;
 pub mod maintenance;
 pub mod model;
 pub mod network;
+pub mod promote;
 pub mod publication;
 pub mod recovery_monitor;
 pub mod request;
