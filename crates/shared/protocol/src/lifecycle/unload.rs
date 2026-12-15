@@ -1,7 +1,7 @@
 //! A retained result from the original journal, not a capture execution request.
 use super::{
-    AcceptedLifecycleIntent, CaptureId, ContentDigest, CurrentReadyFacts, IncarnationId,
-    LifecycleOperation,
+    AcceptedLifecycleIntent, CaptureId, ContentDigest, CurrentReadyFacts, ExpectedSession,
+    IncarnationId, LifecycleOperation, RetentionBinding,
 };
 use serde::{Deserialize, Serialize};
 
@@ -61,6 +61,46 @@ impl UnloadOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UnloadExpectation {
+    pub request_matches: bool,
+    pub is_unload: bool,
+    pub source_incarnation: IncarnationId,
+    pub capture: CaptureId,
+    pub accepted_version: u64,
+    pub expected: ExpectedSession,
+    pub retention: RetentionBinding,
+}
+
+pub(crate) fn unload_matches_request_fields(
+    expectation: UnloadExpectation,
+    outcome: &UnloadOutcome,
+) -> bool {
+    expectation.request_matches
+        && expectation.is_unload
+        && expectation.accepted_version > 0
+        && super::authority::expected_accepted_version(expectation.expected)
+            == Some(expectation.accepted_version)
+        && expectation.retention.valid_for(4096)
+        && match outcome {
+            UnloadOutcome::Pending => true,
+            UnloadOutcome::Unloaded { facts } => {
+                facts.material_bytes > 0
+                    && facts.source_incarnation == expectation.source_incarnation
+                    && facts.capture == expectation.capture
+                    && facts.started_at_ms <= facts.startup_deadline_ms
+                    && facts.started_at_ms < facts.end_at_ms
+                    && facts.end_at_ms <= facts.max_end_at_ms
+            }
+            UnloadOutcome::OriginalContinued { facts } => {
+                facts.started_at_ms <= facts.startup_deadline_ms
+                    && facts.started_at_ms <= facts.observed_at_ms
+                    && facts.observed_at_ms < facts.end_at_ms
+                    && facts.end_at_ms <= facts.max_end_at_ms
+            }
+        }
+}
+
 impl UnloadObservation {
     /// Complete envelope and value shape only. The authenticated original
     /// journal supplies the material/exit facts; the center checks its ledger.
@@ -73,26 +113,17 @@ impl UnloadObservation {
         else {
             return false;
         };
-        self.request == *original
-            && original.accepted_version > 0
-            && original.accepted_version_for_request() == Some(original.accepted_version)
-            && original.retention.valid_for(4096)
-            && match &self.outcome {
-                UnloadOutcome::Pending => true,
-                UnloadOutcome::Unloaded { facts } => {
-                    facts.material_bytes > 0
-                        && facts.source_incarnation == *source_incarnation
-                        && facts.capture == *capture
-                        && facts.started_at_ms <= facts.startup_deadline_ms
-                        && facts.started_at_ms < facts.end_at_ms
-                        && facts.end_at_ms <= facts.max_end_at_ms
-                }
-                UnloadOutcome::OriginalContinued { facts } => {
-                    facts.started_at_ms <= facts.startup_deadline_ms
-                        && facts.started_at_ms <= facts.observed_at_ms
-                        && facts.observed_at_ms < facts.end_at_ms
-                        && facts.end_at_ms <= facts.max_end_at_ms
-                }
-            }
+        unload_matches_request_fields(
+            UnloadExpectation {
+                request_matches: self.request == *original,
+                is_unload: true,
+                source_incarnation: *source_incarnation,
+                capture: *capture,
+                accepted_version: original.accepted_version,
+                expected: original.request.binding.expected,
+                retention: original.retention,
+            },
+            &self.outcome,
+        )
     }
 }

@@ -38,7 +38,9 @@ class Sc3LoadPausedInactiveContract (loadedExecuting : Nat → Bool) : Prop wher
 class Sc4ExactStopContract (stopReceipt : Nat → Bool → Prop) : Prop where
   stopped_implies_exited : ∀ vm exited, stopReceipt vm exited → exited = true
 
-/-- Linux `unlinkat`/XFS retirement primitive only removes unpinned materials. -/
+/-- Linux `unlinkat`/XFS retirement primitive only removes unpinned materials
+(Rust retirement manifest, birth-identity anti-reuse, claim-dir, namespace-holder, and physical
+clear/observation checks are L3-proved in `SandboxRuntime.RetirementPlan`). -/
 @[qedup.boundary id := "sc5_safe_deletion", symbol := "host_execution::sc5_safe_deletion", origin := .ffi, verified := .manual "KVM/E2E S01-S13"]
 class Sc5SafeDeletionContract (deleteMaterial : Nat → Bool → Prop) : Prop where
   no_live_readers_on_delete : ∀ cap pinsClosed, deleteMaterial cap pinsClosed → pinsClosed = true

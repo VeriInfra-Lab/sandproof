@@ -146,14 +146,84 @@ fn different_drive(drive: &WritableDrive, earlier: &WritableDrive) -> bool {
     drive.drive_id != earlier.drive_id && drive.jail_relative_path != earlier.jail_relative_path
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotFileShape {
+    State,
+    Memory,
+    Disk,
+}
+
+pub(crate) const fn valid_drive_profile_bounds(snapshot_format: u16, drive_count: usize) -> bool {
+    snapshot_format != 0 && drive_count > 0 && drive_count <= MAX_WRITABLE_DRIVES
+}
+
+pub(crate) fn check_manifest_header(
+    format_version: u16,
+    binding_matches: bool,
+    protocol_version: u16,
+    key_deployment_matches_node: bool,
+    expected: ExpectedSession,
+    compatibility_matches: bool,
+) -> Result<(), ManifestError> {
+    if format_version != MANIFEST_FORMAT_VERSION {
+        return Err(ManifestError::UnsupportedVersion);
+    }
+    if !binding_matches {
+        return Err(ManifestError::BindingMismatch);
+    }
+    if protocol_version != super::PROTOCOL_VERSION
+        || !key_deployment_matches_node
+        || !matches!(expected, ExpectedSession::Version(_))
+    {
+        return Err(ManifestError::InvalidBinding);
+    }
+    if !compatibility_matches {
+        return Err(ManifestError::IncompatibleProfile);
+    }
+    Ok(())
+}
+
+pub(crate) fn check_snapshot_file_entry(
+    shape: SnapshotFileShape,
+    index: usize,
+    expected_drive_matches: bool,
+    path_matches: bool,
+    length: u64,
+    running_total: u64,
+) -> Result<u64, ManifestError> {
+    match shape {
+        SnapshotFileShape::State => {
+            if index != 0 {
+                return Err(ManifestError::FileSetMismatch);
+            }
+        }
+        SnapshotFileShape::Memory => {
+            if index != 1 {
+                return Err(ManifestError::FileSetMismatch);
+            }
+        }
+        SnapshotFileShape::Disk => {
+            if index < 2 || index - 2 >= MAX_WRITABLE_DRIVES || !expected_drive_matches {
+                return Err(ManifestError::FileSetMismatch);
+            }
+        }
+    }
+    if !path_matches {
+        return Err(ManifestError::InvalidPath);
+    }
+    if length == 0 {
+        return Err(ManifestError::InvalidLength);
+    }
+    running_total
+        .checked_add(length)
+        .ok_or(ManifestError::LengthOverflow)
+}
+
 impl VmCompatibility {
     /// # Errors
     /// Rejects missing/duplicate drives, path aliases and unsupported shape.
     pub fn validate(&self) -> Result<(), ManifestError> {
-        if self.snapshot_format == 0
-            || self.writable_drives.is_empty()
-            || self.writable_drives.len() > MAX_WRITABLE_DRIVES
-        {
+        if !valid_drive_profile_bounds(self.snapshot_format, self.writable_drives.len()) {
             return Err(ManifestError::InvalidDriveProfile);
         }
         let mut index = 0usize;
@@ -171,24 +241,15 @@ impl VmCompatibility {
     }
 }
 
-fn file_length(
+fn file_length_into(
     file: &SnapshotFile,
     index: usize,
     profile: &VmCompatibility,
+    running_total: u64,
 ) -> Result<u64, ManifestError> {
-    let expected_path = match &file.kind {
-        SnapshotFileKind::State {} => {
-            if index != 0 {
-                return Err(ManifestError::FileSetMismatch);
-            }
-            "state.bin".to_owned()
-        }
-        SnapshotFileKind::Memory {} => {
-            if index != 1 {
-                return Err(ManifestError::FileSetMismatch);
-            }
-            "memory.bin".to_owned()
-        }
+    let (shape, expected_drive_matches, expected_path) = match &file.kind {
+        SnapshotFileKind::State {} => (SnapshotFileShape::State, true, "state.bin".to_owned()),
+        SnapshotFileKind::Memory {} => (SnapshotFileShape::Memory, true, "memory.bin".to_owned()),
         SnapshotFileKind::Disk { drive_id } => {
             if index < 2 {
                 return Err(ManifestError::FileSetMismatch);
@@ -197,16 +258,18 @@ fn file_length(
             if *drive_id != drive.drive_id {
                 return Err(ManifestError::FileSetMismatch);
             }
-            disk_bundle_path(index - 2).ok_or(ManifestError::FileSetMismatch)?
+            let path = disk_bundle_path(index - 2).ok_or(ManifestError::FileSetMismatch)?;
+            (SnapshotFileShape::Disk, true, path)
         }
     };
-    if file.relative_path != expected_path {
-        return Err(ManifestError::InvalidPath);
-    }
-    if file.length == 0 {
-        return Err(ManifestError::InvalidLength);
-    }
-    Ok(file.length)
+    check_snapshot_file_entry(
+        shape,
+        index,
+        expected_drive_matches,
+        file.relative_path == expected_path,
+        file.length,
+        running_total,
+    )
 }
 
 impl SnapshotManifest {
@@ -224,35 +287,26 @@ impl SnapshotManifest {
         expected: &CaptureBinding,
         profile: &VmCompatibility,
     ) -> Result<u64, ManifestError> {
-        if self.format_version != MANIFEST_FORMAT_VERSION {
-            return Err(ManifestError::UnsupportedVersion);
-        }
-        if self.binding != *expected {
-            return Err(ManifestError::BindingMismatch);
-        }
         let operation = &self.binding.operation;
-        if operation.protocol_version != super::PROTOCOL_VERSION
-            || operation.key.deployment != operation.node.deployment_id
-            || !matches!(operation.expected, ExpectedSession::Version(_))
-        {
-            return Err(ManifestError::InvalidBinding);
-        }
-        if self.compatibility != *profile {
-            return Err(ManifestError::IncompatibleProfile);
-        }
+        check_manifest_header(
+            self.format_version,
+            self.binding == *expected,
+            operation.protocol_version,
+            operation.key.deployment == operation.node.deployment_id,
+            operation.expected,
+            self.compatibility == *profile,
+        )?;
         profile.validate()?;
         if self.files.len() != 2 + profile.writable_drives.len() {
             return Err(ManifestError::FileSetMismatch);
         }
         let mut total = Ok(0u64);
         let mut index = 0usize;
-        while index < self.files.len() && total.is_ok() {
-            total = match (total, file_length(&self.files[index], index, profile)) {
-                (Ok(current), Ok(length)) => current
-                    .checked_add(length)
-                    .ok_or(ManifestError::LengthOverflow),
-                (_, Err(error)) | (Err(error), _) => Err(error),
+        while index < self.files.len() {
+            let Ok(current) = total else {
+                break;
             };
+            total = file_length_into(&self.files[index], index, profile, current);
             index += 1;
         }
         total

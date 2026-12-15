@@ -81,12 +81,58 @@ pub struct RecordedLifecycleIntent {
     pub current: bool,
     pub terminal: bool,
 }
+pub(crate) const fn expected_accepted_version(expected: ExpectedSession) -> Option<u64> {
+    match expected {
+        ExpectedSession::Absent => Some(1),
+        ExpectedSession::Version(version) => version.checked_add(1),
+    }
+}
+
+pub(crate) const fn recorded_intent_matches(
+    intent_matches: bool,
+    current_session_version: u64,
+    accepted_version: u64,
+    current: bool,
+) -> bool {
+    intent_matches
+        && current_session_version >= accepted_version
+        && current == (current_session_version == accepted_version)
+}
+
+pub(crate) fn validate_accepted_intent_fields(
+    center_matches: bool,
+    center_deployment_matches_node: bool,
+    request: super::request::RequestValidationFields,
+    retention: RetentionBinding,
+    accepted_version: u64,
+) -> Result<(), AcceptedIntentError> {
+    if !center_matches {
+        return Err(AcceptedIntentError::ForeignCenter);
+    }
+    if !center_deployment_matches_node {
+        return Err(AcceptedIntentError::ForeignDeployment);
+    }
+    if let Err(err) = super::request::validate_lifecycle_request_fields(request) {
+        return Err(AcceptedIntentError::Request(err));
+    }
+    if !retention.valid_for(4096) {
+        return Err(AcceptedIntentError::InvalidRetention);
+    }
+    if expected_accepted_version(request.expected) != Some(accepted_version) {
+        return Err(AcceptedIntentError::InvalidAcceptedVersion);
+    }
+    Ok(())
+}
+
 impl RecordedLifecycleIntent {
     #[must_use]
     pub fn matches(&self, original: &AcceptedLifecycleIntent) -> bool {
-        self.intent == *original
-            && self.current_session_version >= original.accepted_version
-            && self.current == (self.current_session_version == original.accepted_version)
+        recorded_intent_matches(
+            self.intent == *original,
+            self.current_session_version,
+            original.accepted_version,
+            self.current,
+        )
     }
 }
 
@@ -109,30 +155,18 @@ impl AcceptedLifecycleIntent {
         &self,
         context: &AuthenticatedCenterContext,
     ) -> Result<(), AcceptedIntentError> {
-        if self.center != *context.center() {
-            return Err(AcceptedIntentError::ForeignCenter);
-        }
-        if self.center.deployment != context.expected_node().deployment_id {
-            return Err(AcceptedIntentError::ForeignDeployment);
-        }
-        self.request
-            .validate(context.expected_node())
-            .map_err(AcceptedIntentError::Request)?;
-        if !self.retention.valid_for(4096) {
-            return Err(AcceptedIntentError::InvalidRetention);
-        }
-        if self.accepted_version_for_request() != Some(self.accepted_version) {
-            return Err(AcceptedIntentError::InvalidAcceptedVersion);
-        }
-        Ok(())
+        validate_accepted_intent_fields(
+            self.center == *context.center(),
+            self.center.deployment == context.expected_node().deployment_id,
+            self.request.validation_fields(context.expected_node()),
+            self.retention,
+            self.accepted_version,
+        )
     }
 
     #[must_use]
     pub fn accepted_version_for_request(&self) -> Option<u64> {
-        match self.request.binding.expected {
-            ExpectedSession::Absent => Some(1),
-            ExpectedSession::Version(version) => version.checked_add(1),
-        }
+        expected_accepted_version(self.request.binding.expected)
     }
 }
 

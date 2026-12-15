@@ -1,6 +1,7 @@
 //! Explicit projection of one original application's current Create query.
 //! There are no native IDs, credentials, paths or invented host sequence here.
-use super::{AcceptedLifecycleIntent, LifecycleOperation};
+use super::request::LifecycleOperationKind;
+use super::{AcceptedLifecycleIntent, ExpectedSession, IncarnationId, LifecycleOperation};
 use serde::{Deserialize, Serialize};
 
 /// A durable refusal of the original Create before native admission. This is
@@ -20,6 +21,55 @@ pub struct CurrentReadyFacts {
     pub startup_deadline_ms: u64,
     pub observed_at_ms: u64,
 }
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn facts_match_renewed(
+    facts: &CurrentReadyFacts,
+    is_create_original: bool,
+    target_incarnation: IncarnationId,
+    create_startup_deadline_ms: u64,
+    create_max_lifetime_ms: u64,
+    is_renew_current: bool,
+    renew_incarnation: IncarnationId,
+    renew_end_at_ms: i64,
+    renew_extend_only: bool,
+) -> bool {
+    if !is_create_original || !is_renew_current || renew_end_at_ms < 0 {
+        return false;
+    }
+    // Nonnegative i64 values fit exactly in u64.
+    #[allow(clippy::cast_sign_loss, reason = "negative lifetime rejected above")]
+    let end = renew_end_at_ms as u64;
+    renew_incarnation == target_incarnation
+        && facts.startup_deadline_ms == create_startup_deadline_ms
+        && facts.started_at_ms <= facts.startup_deadline_ms
+        && facts.started_at_ms.checked_add(create_max_lifetime_ms) == Some(facts.max_end_at_ms)
+        && facts.started_at_ms <= facts.observed_at_ms
+        && facts.observed_at_ms < facts.end_at_ms
+        && facts.end_at_ms <= facts.max_end_at_ms
+        && if renew_extend_only {
+            facts.end_at_ms >= end
+        } else {
+            facts.end_at_ms == end
+        }
+}
+
+pub(crate) fn facts_match_create(
+    facts: &CurrentReadyFacts,
+    is_create: bool,
+    startup_deadline_ms: u64,
+    timeout_ms: u64,
+    max_lifetime_ms: u64,
+) -> bool {
+    is_create
+        && facts.startup_deadline_ms == startup_deadline_ms
+        && facts.started_at_ms <= facts.startup_deadline_ms
+        && facts.started_at_ms.checked_add(timeout_ms) == Some(facts.end_at_ms)
+        && facts.started_at_ms.checked_add(max_lifetime_ms) == Some(facts.max_end_at_ms)
+        && facts.started_at_ms <= facts.observed_at_ms
+        && facts.observed_at_ms < facts.end_at_ms
+        && facts.end_at_ms <= facts.max_end_at_ms
+}
+
 impl CurrentReadyFacts {
     /// Preserve the original execution and total lifetime after a normalized
     /// update. Actual application of the current Renew is a separate journal
@@ -45,21 +95,17 @@ impl CurrentReadyFacts {
         else {
             return false;
         };
-        let Ok(end) = u64::try_from(*end_at_ms) else {
-            return false;
-        };
-        *incarnation == *target_incarnation
-            && self.startup_deadline_ms == create.startup_deadline_ms
-            && self.started_at_ms <= self.startup_deadline_ms
-            && self.started_at_ms.checked_add(create.max_lifetime_ms) == Some(self.max_end_at_ms)
-            && self.started_at_ms <= self.observed_at_ms
-            && self.observed_at_ms < self.end_at_ms
-            && self.end_at_ms <= self.max_end_at_ms
-            && if *extend_only {
-                self.end_at_ms >= end
-            } else {
-                self.end_at_ms == end
-            }
+        facts_match_renewed(
+            self,
+            true,
+            *target_incarnation,
+            create.startup_deadline_ms,
+            create.max_lifetime_ms,
+            true,
+            *incarnation,
+            *end_at_ms,
+            *extend_only,
+        )
     }
     /// Shape and original-lifetime checks, not proof of physical observation.
     #[must_use]
@@ -67,13 +113,13 @@ impl CurrentReadyFacts {
         let LifecycleOperation::Create { create, .. } = &intent.request.operation else {
             return false;
         };
-        self.startup_deadline_ms == create.startup_deadline_ms
-            && self.started_at_ms <= self.startup_deadline_ms
-            && self.started_at_ms.checked_add(create.timeout_ms) == Some(self.end_at_ms)
-            && self.started_at_ms.checked_add(create.max_lifetime_ms) == Some(self.max_end_at_ms)
-            && self.started_at_ms <= self.observed_at_ms
-            && self.observed_at_ms < self.end_at_ms
-            && self.end_at_ms <= self.max_end_at_ms
+        facts_match_create(
+            self,
+            true,
+            create.startup_deadline_ms,
+            create.timeout_ms,
+            create.max_lifetime_ms,
+        )
     }
 }
 
@@ -104,6 +150,147 @@ pub struct CreateObservation {
     pub historical_create_succeeded: bool,
     pub readiness: CurrentCreateReadiness,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "flat Copy decision-input struct for Aeneas proof extraction"
+)]
+pub(crate) struct CreateObservationFields {
+    pub request_matches: bool,
+    pub original_deployment_matches: bool,
+    pub original_target_incarnation: Option<IncarnationId>,
+    pub original_startup_deadline_ms: u64,
+    pub original_timeout_ms: u64,
+    pub original_max_lifetime_ms: u64,
+    pub original_accepted_version: u64,
+    pub original_expected: ExpectedSession,
+    pub original_request_valid: bool,
+    pub current_matches_original: bool,
+    pub current_envelope_matches: bool,
+    pub current_request_valid: bool,
+    pub current_accepted_version: u64,
+    pub current_expected: ExpectedSession,
+    pub current_key_differs: bool,
+    pub current_op_kind: LifecycleOperationKind,
+    pub current_unload_source_incarnation: Option<IncarnationId>,
+    pub current_renew_incarnation: Option<IncarnationId>,
+    pub current_renew_end_at_ms: i64,
+    pub current_renew_extend_only: bool,
+    pub historical_create_succeeded: bool,
+}
+
+pub(crate) fn create_refusal_matches_fields(fields: CreateObservationFields) -> bool {
+    if fields.historical_create_succeeded
+        || fields.original_accepted_version != 1
+        || super::authority::expected_accepted_version(fields.original_expected) != Some(1)
+        || !matches!(fields.original_expected, ExpectedSession::Absent)
+        || !fields.original_request_valid
+    {
+        return false;
+    }
+    fields.current_matches_original
+        || (matches!(fields.current_op_kind, LifecycleOperationKind::Destroy)
+            && fields.current_accepted_version > fields.original_accepted_version
+            && super::authority::expected_accepted_version(fields.current_expected)
+                == Some(fields.current_accepted_version)
+            && fields.current_key_differs)
+}
+
+pub(crate) fn create_observation_matches_fields(
+    fields: CreateObservationFields,
+    readiness: &CurrentCreateReadiness,
+) -> bool {
+    let Some(target_incarnation) = fields.original_target_incarnation else {
+        return false;
+    };
+    if !fields.request_matches
+        || !fields.original_deployment_matches
+        || !fields.current_envelope_matches
+        || !fields.current_request_valid
+        || fields.current_accepted_version < fields.original_accepted_version
+        || fields.original_accepted_version == 0
+    {
+        return false;
+    }
+    if matches!(readiness, CurrentCreateReadiness::Refused { .. }) {
+        return create_refusal_matches_fields(fields);
+    }
+    if !fields.current_matches_original {
+        if matches!(fields.current_op_kind, LifecycleOperationKind::Unload)
+            && !matches!(readiness, CurrentCreateReadiness::NotCurrent)
+        {
+            return continued_request_fields(
+                Some(target_incarnation),
+                fields.current_unload_source_incarnation,
+                fields.original_accepted_version,
+                fields.original_expected,
+                fields.current_accepted_version,
+                fields.current_expected,
+                fields.current_key_differs,
+            ) && match readiness {
+                CurrentCreateReadiness::Observed { facts } => {
+                    fields.historical_create_succeeded && continued_facts(facts)
+                }
+                CurrentCreateReadiness::NotRunning
+                | CurrentCreateReadiness::Expired
+                | CurrentCreateReadiness::Pending => true,
+                _ => false,
+            };
+        }
+        if matches!(fields.current_op_kind, LifecycleOperationKind::Renew) {
+            if fields.current_accepted_version <= fields.original_accepted_version
+                || super::authority::expected_accepted_version(fields.current_expected)
+                    != Some(fields.current_accepted_version)
+            {
+                return false;
+            }
+            let Some(renew_incarnation) = fields.current_renew_incarnation else {
+                return false;
+            };
+            return match readiness {
+                CurrentCreateReadiness::Observed { facts } => {
+                    fields.historical_create_succeeded
+                        && facts_match_renewed(
+                            facts,
+                            true,
+                            target_incarnation,
+                            fields.original_startup_deadline_ms,
+                            fields.original_max_lifetime_ms,
+                            true,
+                            renew_incarnation,
+                            fields.current_renew_end_at_ms,
+                            fields.current_renew_extend_only,
+                        )
+                }
+                CurrentCreateReadiness::NotRunning
+                | CurrentCreateReadiness::Expired
+                | CurrentCreateReadiness::Pending => true,
+                CurrentCreateReadiness::NotCurrent | CurrentCreateReadiness::Refused { .. } => {
+                    false
+                }
+            };
+        }
+        return fields.current_accepted_version > fields.original_accepted_version
+            && matches!(readiness, CurrentCreateReadiness::NotCurrent);
+    }
+    match readiness {
+        CurrentCreateReadiness::NotCurrent | CurrentCreateReadiness::Refused { .. } => false,
+        CurrentCreateReadiness::Observed { facts } => {
+            fields.historical_create_succeeded
+                && facts_match_create(
+                    facts,
+                    true,
+                    fields.original_startup_deadline_ms,
+                    fields.original_timeout_ms,
+                    fields.original_max_lifetime_ms,
+                )
+        }
+        CurrentCreateReadiness::NotRunning
+        | CurrentCreateReadiness::Expired
+        | CurrentCreateReadiness::Pending => true,
+    }
+}
+
 impl CreateObservation {
     /// Full caller/response binding and finite value checks only. The sender,
     /// actual readonly call and all own checks require their original providers.
@@ -111,98 +298,77 @@ impl CreateObservation {
     pub fn matches_request(&self, original: &AcceptedLifecycleIntent) -> bool {
         let requested = &original.request.binding;
         let current = &self.current_request.request.binding;
-        if self.request != *original
-            || original.center.deployment != requested.node.deployment_id
-            || !matches!(
-                original.request.operation,
-                LifecycleOperation::Create { .. }
-            )
-            || self.current_request.center != original.center
-            || self.current_request.retention != original.retention
-            || current.node != requested.node
-            || current.session != requested.session
-            || current.key.owner != requested.key.owner
-            || current.key.deployment != requested.key.deployment
-            || self
-                .current_request
-                .request
-                .validate(&requested.node)
-                .is_err()
-            || self.current_request.accepted_version < original.accepted_version
-            || original.accepted_version == 0
-        {
-            return false;
-        }
-        if matches!(self.readiness, CurrentCreateReadiness::Refused { .. }) {
-            if self.historical_create_succeeded
-                || original.accepted_version != 1
-                || original.accepted_version_for_request() != Some(1)
-                || original.request.binding.expected != super::ExpectedSession::Absent
-                || original.request.validate(&requested.node).is_err()
-            {
-                return false;
-            }
-            return self.current_request == *original
-                || (matches!(
-                    self.current_request.request.operation,
-                    LifecycleOperation::Destroy {}
-                ) && self.current_request.accepted_version > original.accepted_version
-                    && self.current_request.accepted_version_for_request()
-                        == Some(self.current_request.accepted_version)
-                    && current.key != requested.key);
-        }
-        if self.current_request != *original {
-            if matches!(
-                self.current_request.request.operation,
-                LifecycleOperation::Unload { .. }
-            ) && self.readiness != CurrentCreateReadiness::NotCurrent
-            {
-                return continued_request(original, &self.current_request)
-                    && match &self.readiness {
-                        CurrentCreateReadiness::Observed { facts } => {
-                            self.historical_create_succeeded && continued_facts(facts)
-                        }
-                        CurrentCreateReadiness::NotRunning
-                        | CurrentCreateReadiness::Expired
-                        | CurrentCreateReadiness::Pending => true,
-                        _ => false,
-                    };
-            }
-            if matches!(
-                self.current_request.request.operation,
-                LifecycleOperation::Renew { .. }
-            ) {
-                if self.current_request.accepted_version <= original.accepted_version
-                    || self.current_request.accepted_version_for_request()
-                        != Some(self.current_request.accepted_version)
-                {
-                    return false;
-                }
-                return match &self.readiness {
-                    CurrentCreateReadiness::Observed { facts } => {
-                        self.historical_create_succeeded
-                            && facts.matches_renewed(original, &self.current_request)
-                    }
-                    CurrentCreateReadiness::NotRunning
-                    | CurrentCreateReadiness::Expired
-                    | CurrentCreateReadiness::Pending => true,
-                    CurrentCreateReadiness::NotCurrent | CurrentCreateReadiness::Refused { .. } => {
-                        false
-                    }
-                };
-            }
-            return self.current_request.accepted_version > original.accepted_version
-                && self.readiness == CurrentCreateReadiness::NotCurrent;
-        }
-        match &self.readiness {
-            CurrentCreateReadiness::NotCurrent | CurrentCreateReadiness::Refused { .. } => false,
-            CurrentCreateReadiness::Observed { facts } => {
-                self.historical_create_succeeded && facts.matches_create(original)
-            }
-            CurrentCreateReadiness::NotRunning
-            | CurrentCreateReadiness::Expired
-            | CurrentCreateReadiness::Pending => true,
-        }
+        let (
+            original_target_incarnation,
+            original_startup_deadline_ms,
+            original_timeout_ms,
+            original_max_lifetime_ms,
+        ) = match &original.request.operation {
+            LifecycleOperation::Create {
+                create,
+                target_incarnation,
+            } => (
+                Some(*target_incarnation),
+                create.startup_deadline_ms,
+                create.timeout_ms,
+                create.max_lifetime_ms,
+            ),
+            _ => (None, 0, 0, 0),
+        };
+        let (current_op_kind, _, _, _) = self.current_request.request.validation_inputs();
+        let (
+            current_unload_source_incarnation,
+            current_renew_incarnation,
+            current_renew_end_at_ms,
+            current_renew_extend_only,
+        ) = match &self.current_request.request.operation {
+            LifecycleOperation::Unload {
+                source_incarnation, ..
+            } => (Some(*source_incarnation), None, 0, false),
+            LifecycleOperation::Renew {
+                incarnation,
+                end_at_ms,
+                extend_only,
+            } => (None, Some(*incarnation), *end_at_ms, *extend_only),
+            _ => (None, None, 0, false),
+        };
+        let current_envelope_matches = self.current_request.center == original.center
+            && self.current_request.retention == original.retention
+            && current.node == requested.node
+            && current.session == requested.session
+            && current.key.owner == requested.key.owner
+            && current.key.deployment == requested.key.deployment;
+        create_observation_matches_fields(
+            CreateObservationFields {
+                request_matches: self.request == *original,
+                original_deployment_matches: original.center.deployment
+                    == requested.node.deployment_id,
+                original_target_incarnation,
+                original_startup_deadline_ms,
+                original_timeout_ms,
+                original_max_lifetime_ms,
+                original_accepted_version: original.accepted_version,
+                original_expected: original.request.binding.expected,
+                original_request_valid: original.request.validate(&requested.node).is_ok(),
+                current_matches_original: self.current_request == *original,
+                current_envelope_matches,
+                current_request_valid: self
+                    .current_request
+                    .request
+                    .validate(&requested.node)
+                    .is_ok(),
+                current_accepted_version: self.current_request.accepted_version,
+                current_expected: current.expected,
+                current_key_differs: current.key != requested.key,
+                current_op_kind,
+                current_unload_source_incarnation,
+                current_renew_incarnation,
+                current_renew_end_at_ms,
+                current_renew_extend_only,
+                historical_create_succeeded: self.historical_create_succeeded,
+            },
+            &self.readiness,
+        )
     }
 }
 
@@ -210,33 +376,28 @@ impl CreateObservation {
 #[path = "observation_tests.rs"]
 mod tests;
 
-// Shape only: both authorities must independently retain OriginalContinued.
-pub(super) fn continued_request(
-    origin: &AcceptedLifecycleIntent,
-    current: &AcceptedLifecycleIntent,
+pub(crate) fn continued_request_fields(
+    origin_target_incarnation: Option<IncarnationId>,
+    current_unload_source_incarnation: Option<IncarnationId>,
+    origin_accepted_version: u64,
+    origin_expected: ExpectedSession,
+    current_accepted_version: u64,
+    current_expected: ExpectedSession,
+    key_differs: bool,
 ) -> bool {
-    let (LifecycleOperation::Create {
-        target_incarnation: target,
-        ..
-    }
-    | LifecycleOperation::Resume {
-        target_incarnation: target,
-        ..
-    }) = origin.request.operation
-    else {
+    let Some(target) = origin_target_incarnation else {
         return false;
     };
-    let LifecycleOperation::Unload {
-        source_incarnation, ..
-    } = current.request.operation
-    else {
+    let Some(source_incarnation) = current_unload_source_incarnation else {
         return false;
     };
     target == source_incarnation
-        && current.accepted_version > origin.accepted_version
-        && current.request.binding.key != origin.request.binding.key
-        && current.accepted_version_for_request() == Some(current.accepted_version)
-        && origin.accepted_version_for_request() == Some(origin.accepted_version)
+        && current_accepted_version > origin_accepted_version
+        && key_differs
+        && super::authority::expected_accepted_version(current_expected)
+            == Some(current_accepted_version)
+        && super::authority::expected_accepted_version(origin_expected)
+            == Some(origin_accepted_version)
 }
 
 pub(super) fn continued_facts(facts: &CurrentReadyFacts) -> bool {

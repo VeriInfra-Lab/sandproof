@@ -1,0 +1,1150 @@
+import Qedup
+import Aeneas
+import Proofs.Units.Protocol.Lifecycle.Contract
+
+namespace Proofs.Units.Protocol.Lifecycle
+
+open Aeneas Aeneas.Std Result
+open Extracted.SandproofProtocol
+
+/-! ## Shared Small Lemmas -/
+
+private lemma u64_checked_add_some_val {a b c : Std.U64}
+    (h : U64.checked_add a b = some c) :
+    a.val + b.val ≤ Std.U64.max ∧ c.val = a.val + b.val := by
+  have hSpec := U64.checked_add_bv_spec a b
+  rw [h] at hSpec
+  omega
+
+private lemma u64_checked_add_some_iff (a b c : Std.U64) :
+    U64.checked_add a b = some c ↔ (a.val + b.val ≤ Std.U64.max ∧ c.val = a.val + b.val) := by
+  have hSpec := U64.checked_add_bv_spec a b
+  cases h : U64.checked_add a b with
+  | none =>
+    rw [h] at hSpec
+    simp only [reduceCtorEq, false_iff]
+    intro ⟨hLe, _⟩; omega
+  | some s =>
+    rw [h] at hSpec
+    simp only [Option.some.injEq]
+    constructor
+    · intro hEq; subst hEq; omega
+    · intro ⟨_, hVal⟩; apply UScalar.eq_of_val_eq; omega
+
+private lemma u64_checked_add_none_iff (a b : Std.U64) :
+    U64.checked_add a b = none ↔ a.val + b.val > Std.U64.max := by
+  have hSpec := U64.checked_add_bv_spec a b
+  cases h : U64.checked_add a b with
+  | none =>
+    rw [h] at hSpec
+    simp only [true_iff]; omega
+  | some s =>
+    rw [h] at hSpec
+    simp only [reduceCtorEq, false_iff]; omega
+
+private lemma expected_accepted_version_is_ok (e : lifecycle.identity.ExpectedSession) :
+    ∃ o, lifecycle.authority.expected_accepted_version e = ok o := by
+  cases e with
+  | Absent => exact ⟨some 1#u64, rfl⟩
+  | Version v => exact ⟨U64.checked_add v 1#u64, rfl⟩
+
+private lemma option_u64_eq_spec (a b : Option Std.U64) :
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq core.cmp.PartialEqU64 a b =
+      ok (decide (a = b)) := by
+  cases a <;> cases b <;>
+    simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq, core.cmp.impls.PartialEqU64.eq]
+
+private lemma option_u64_ne_spec (a b : Option Std.U64) :
+    core.cmp.PartialEq.ne.trait_default
+      (core.option.Option.Insts.CoreCmpPartialEqOption core.cmp.PartialEqU64) a b =
+      ok (decide (a ≠ b)) := by
+  simp only [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default]
+  rw [option_u64_eq_spec, bind_tc_ok]
+  by_cases h : a = b <;> simp [h]
+
+private lemma pos_counter_eq_spec (a b : internal.PositiveCounter) :
+    internal.PositiveCounter.Insts.CoreCmpPartialEqPositiveCounter.eq a b =
+      ok (decide (a = b)) := rfl
+
+private lemma inc_eq_spec (a b : lifecycle.identity.IncarnationId) :
+    lifecycle.identity.IncarnationId.Insts.CoreCmpPartialEqIncarnationId.eq a b =
+      ok (decide (a = b)) := rfl
+
+private lemma cap_eq_spec (a b : lifecycle.identity.CaptureId) :
+    lifecycle.identity.CaptureId.Insts.CoreCmpPartialEqCaptureId.eq a b =
+      ok (decide (a = b)) := rfl
+
+private lemma retwin_eq_spec (a b : lifecycle.identity.RetentionWindowId) :
+    lifecycle.identity.RetentionWindowId.Insts.CoreCmpPartialEqRetentionWindowId.eq a b =
+      ok (decide (a = b)) := rfl
+
+private lemma retention_valid_for_iff (r : lifecycle.identity.RetentionBinding) (m : Std.U16) :
+    lifecycle.identity.RetentionBinding.valid_for r m = ok true ↔
+      (0 < r.slot.val ∧ r.slot.val ≤ m.val) := by
+  unfold lifecycle.identity.RetentionBinding.valid_for lifecycle.identity.retention_binding_valid_for
+  by_cases h1 : r.slot > 0#u16
+  · by_cases h2 : r.slot ≤ m
+    · simp only [h1, h2, ↓reduceIte, decide_true, true_iff]
+      exact ⟨by scalar_tac, by scalar_tac⟩
+    · simp only [h1, h2, ↓reduceIte, decide_false, ok.injEq, Bool.false_eq_true, false_iff]
+      intro ⟨_, hle⟩
+      exact h2 (by scalar_tac)
+  · simp only [h1, ↓reduceIte, ok.injEq, Bool.false_eq_true, false_iff]
+    intro ⟨hgt, _⟩
+    exact h1 (by scalar_tac)
+
+private lemma retention_valid_for_bool (r : lifecycle.identity.RetentionBinding) (m : Std.U16) :
+    lifecycle.identity.RetentionBinding.valid_for r m =
+      ok (decide (0 < r.slot.val ∧ r.slot.val ≤ m.val)) := by
+  unfold lifecycle.identity.RetentionBinding.valid_for lifecycle.identity.retention_binding_valid_for
+  by_cases h1 : r.slot > 0#u16
+  · by_cases h2 : r.slot ≤ m
+    · have ha : 0 < r.slot.val := by scalar_tac
+      have hb : r.slot.val ≤ m.val := by scalar_tac
+      simp [h1, h2, ha, hb]
+    · have hb : ¬(r.slot.val ≤ m.val) := by intro hle; exact h2 (by scalar_tac)
+      simp [h1, h2, hb]
+  · have ha : ¬(0 < r.slot.val) := by intro hgt; exact h1 (by scalar_tac)
+    simp [h1, ha]
+
+private lemma retention_valid_for_4096_bool (r : lifecycle.identity.RetentionBinding) :
+    lifecycle.identity.RetentionBinding.valid_for r 4096#u16 =
+      ok (decide (0 < r.slot.val ∧ r.slot.val ≤ 4096)) := by
+  rw [retention_valid_for_bool]; rfl
+
+private lemma current_facts_iff (facts : lifecycle.observation.CurrentReadyFacts) :
+    lifecycle.resume.current_facts facts = ok true ↔
+      (facts.started_at_ms.val ≤ facts.startup_deadline_ms.val ∧
+       facts.started_at_ms.val ≤ facts.observed_at_ms.val ∧
+       facts.observed_at_ms.val < facts.end_at_ms.val ∧
+       facts.end_at_ms.val ≤ facts.max_end_at_ms.val) := by
+  unfold lifecycle.resume.current_facts
+  by_cases h1 : facts.started_at_ms ≤ facts.startup_deadline_ms
+  · by_cases h2 : facts.started_at_ms ≤ facts.observed_at_ms
+    · by_cases h3 : facts.observed_at_ms < facts.end_at_ms
+      · by_cases h4 : facts.end_at_ms ≤ facts.max_end_at_ms
+        · simp only [h1, h2, h3, h4, ↓reduceIte, decide_true, true_iff]
+          exact ⟨by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac⟩
+        · simp only [h1, h2, h3, h4, ↓reduceIte, decide_false, ok.injEq, Bool.false_eq_true, false_iff]
+          intro ⟨_, _, _, hle⟩; exact h4 (by scalar_tac)
+      · simp only [h1, h2, h3, ↓reduceIte, ok.injEq, Bool.false_eq_true, false_iff]
+        intro ⟨_, _, hlt, _⟩; exact h3 (by scalar_tac)
+    · simp only [h1, h2, ↓reduceIte, ok.injEq, Bool.false_eq_true, false_iff]
+      intro ⟨_, hle, _, _⟩; exact h2 (by scalar_tac)
+  · simp only [h1, ↓reduceIte, ok.injEq, Bool.false_eq_true, false_iff]
+    intro ⟨hle, _, _, _⟩; exact h1 (by scalar_tac)
+
+private lemma current_facts_bool (facts : lifecycle.observation.CurrentReadyFacts) :
+    ∃ b : Bool, lifecycle.resume.current_facts facts = ok b := by
+  unfold lifecycle.resume.current_facts
+  by_cases h1 : facts.started_at_ms ≤ facts.startup_deadline_ms
+  · by_cases h2 : facts.started_at_ms ≤ facts.observed_at_ms
+    · by_cases h3 : facts.observed_at_ms < facts.end_at_ms
+      · exact ⟨decide (facts.end_at_ms ≤ facts.max_end_at_ms), by simp [h1, h2, h3]⟩
+      · exact ⟨false, by simp [h1, h2, h3]⟩
+    · exact ⟨false, by simp [h1, h2]⟩
+  · exact ⟨false, by simp [h1]⟩
+
+private lemma hcast_i64_to_u64_val (x : Std.I64) (hx : 0 ≤ x.val) :
+    (IScalar.hcast .U64 x).val = Int.toNat x.val := by
+  have h := IScalar.hcast_inBounds_spec .U64 x ⟨hx, by scalar_tac⟩
+  simp only [lift, WP.spec_ok] at h
+  omega
+
+private lemma continued_request_fields_bool
+    (ot cu : Option lifecycle.identity.IncarnationId)
+    (ov : Std.U64) (oe : lifecycle.identity.ExpectedSession)
+    (cv : Std.U64) (ce : lifecycle.identity.ExpectedSession) (kd : Bool) :
+    ∃ b : Bool, lifecycle.observation.continued_request_fields ot cu ov oe cv ce kd = ok b := by
+  unfold lifecycle.observation.continued_request_fields
+  cases ot with
+  | none => exact ⟨false, rfl⟩
+  | some t =>
+    cases cu with
+    | none => exact ⟨false, rfl⟩
+    | some s =>
+      simp only [inc_eq_spec, bind_tc_ok]
+      by_cases hEq : t = s
+      · simp only [hEq, decide_true, ↓reduceIte]
+        by_cases hGt : cv > ov
+        · simp only [hGt, ↓reduceIte]
+          cases kd
+          · exact ⟨false, rfl⟩
+          · simp only [↓reduceIte]
+            rcases expected_accepted_version_is_ok ce with ⟨oc, hoc⟩
+            rcases expected_accepted_version_is_ok oe with ⟨oo, hoo⟩
+            rw [hoc, bind_tc_ok, option_u64_eq_spec, bind_tc_ok]
+            by_cases hce : oc = some cv
+            · simp only [hce, decide_true, ↓reduceIte]
+              rw [hoo, bind_tc_ok, option_u64_eq_spec]
+              exact ⟨decide (oo = some ov), rfl⟩
+            · simp only [hce, decide_false, Bool.false_eq_true, ↓reduceIte]
+              exact ⟨false, rfl⟩
+        · simp only [hGt, ↓reduceIte]; exact ⟨false, rfl⟩
+      · simp only [hEq, decide_false, Bool.false_eq_true, ↓reduceIte]; exact ⟨false, rfl⟩
+
+private lemma continued_request_fields_true
+    {ot cu : Option lifecycle.identity.IncarnationId}
+    {ov cv : Std.U64} {oe ce : lifecycle.identity.ExpectedSession} {kd : Bool}
+    (h : lifecycle.observation.continued_request_fields ot cu ov oe cv ce kd = ok true) :
+    ∃ t : lifecycle.identity.IncarnationId,
+      ot = some t ∧ cu = some t ∧
+      ov.val < cv.val ∧ kd = true ∧
+      lifecycle.authority.expected_accepted_version ce = ok (some cv) ∧
+      lifecycle.authority.expected_accepted_version oe = ok (some ov) := by
+  unfold lifecycle.observation.continued_request_fields at h
+  cases ot with
+  | none => simp at h
+  | some t =>
+    cases cu with
+    | none => simp at h
+    | some s =>
+      simp only [inc_eq_spec, bind_tc_ok] at h
+      by_cases hEq : t = s
+      · subst hEq
+        simp only [decide_true, ↓reduceIte] at h
+        by_cases hGt : cv > ov
+        · simp only [hGt, ↓reduceIte] at h
+          cases kd
+          · simp at h
+          · simp only [↓reduceIte] at h
+            rcases expected_accepted_version_is_ok ce with ⟨oc, hoc⟩
+            rcases expected_accepted_version_is_ok oe with ⟨oo, hoo⟩
+            rw [hoc, bind_tc_ok, option_u64_eq_spec, bind_tc_ok] at h
+            by_cases hce : oc = some cv
+            · simp only [hce, decide_true, ↓reduceIte] at h
+              rw [hoo, bind_tc_ok, option_u64_eq_spec] at h
+              simp only [ok.injEq, decide_eq_true_eq] at h
+              subst hce h
+              exact ⟨t, rfl, rfl, by scalar_tac, rfl, hoc, hoo⟩
+            · simp [hce] at h
+        · simp [hGt] at h
+      · simp [hEq] at h
+
+/-! ## Theorem 1: `IncarnationId::checked_next` -/
+
+@[qedup.proof of := IncarnationIdCheckedNextSpec]
+theorem incarnation_id_checked_next_spec_ok : IncarnationIdCheckedNextSpec := by
+  constructor
+  · intro id hMax
+    unfold lifecycle.identity.checked_next_incarnation
+      lifecycle.identity.IncarnationId.checked_next
+      lifecycle.identity.checked_next_counter
+      internal.PositiveCounter.get
+    have hNone : U64.checked_add id 1#u64 = none :=
+      (u64_checked_add_none_iff id 1#u64).mpr (by scalar_tac)
+    simp [lift, hNone, bind_tc_ok]
+  · intro id hLt
+    unfold lifecycle.identity.checked_next_incarnation
+      lifecycle.identity.IncarnationId.checked_next
+      lifecycle.identity.checked_next_counter
+      internal.PositiveCounter.get
+      internal.PositiveCounter.Insts.CoreConvertTryFromU64InternalError.try_from
+    cases hAdd : U64.checked_add id 1#u64 with
+    | none =>
+      have hGt := (u64_checked_add_none_iff id 1#u64).mp hAdd
+      scalar_tac
+    | some nxt =>
+      have hVal := (u64_checked_add_some_val hAdd).2
+      have hNz : nxt ≠ 0#u64 := by
+        intro h0
+        have hv : nxt.val = 0 := congrArg UScalar.val h0
+        scalar_tac
+      refine ⟨nxt, ?_, ?_, ?_, ?_⟩
+      · simp [lift, hAdd, hNz, bind_tc_ok]
+      · scalar_tac
+      · scalar_tac
+      · scalar_tac
+
+/-! ## Theorem 2: `RetentionBinding::valid_for` -/
+
+@[qedup.proof of := RetentionBindingValidForIff]
+theorem retention_binding_valid_for_iff_ok : RetentionBindingValidForIff := by
+  intro binding max_slots
+  exact retention_valid_for_iff binding max_slots
+
+/-! ## Theorem 3: `expected_accepted_version` -/
+
+@[qedup.proof of := ExpectedAcceptedVersionSpec]
+theorem expected_accepted_version_spec_ok : ExpectedAcceptedVersionSpec := by
+  refine ⟨rfl, ?_, ?_⟩
+  · intro v hMax
+    unfold lifecycle.authority.expected_accepted_version
+    have hNone : U64.checked_add v 1#u64 = none :=
+      (u64_checked_add_none_iff v 1#u64).mpr (by scalar_tac)
+    simp [hNone]
+  · intro v hLt
+    unfold lifecycle.authority.expected_accepted_version
+    cases hAdd : U64.checked_add v 1#u64 with
+    | none =>
+      have hGt := (u64_checked_add_none_iff v 1#u64).mp hAdd
+      scalar_tac
+    | some nxt =>
+      have hVal := (u64_checked_add_some_val hAdd).2
+      refine ⟨nxt, by simp [hAdd], ?_, ?_⟩
+      · scalar_tac
+      · scalar_tac
+
+/-! ## Theorem 4: `validate_lifecycle_request_fields` -/
+
+@[qedup.proof of := ValidateLifecycleRequestGuards]
+theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro fields hVer
+    unfold lifecycle.request.validate_lifecycle_request_fields
+    have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
+      simp [bne_iff_ne, hVer]
+    simp [hNe]
+  · intro fields hVer hNode
+    unfold lifecycle.request.validate_lifecycle_request_fields
+    simp [hVer, hNode]
+  · intro fields hVer hNode hDep
+    unfold lifecycle.request.validate_lifecycle_request_fields
+    simp [hVer, hNode, hDep]
+  · intro fields
+    unfold lifecycle.request.validate_lifecycle_request_fields
+    by_cases hv : fields.protocol_version = lifecycle.PROTOCOL_VERSION
+    · simp only [hv, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, true_and]
+      cases hn : fields.node_matches
+      · simp
+      · simp only [↓reduceIte, true_and]
+        cases hd : fields.key_deployment_matches_node
+        · simp
+        · simp only [↓reduceIte, true_and]
+          cases ho : fields.op_kind <;> cases he : fields.expected
+          · cases hcv : fields.create_valid <;> simp
+          · simp
+          · simp
+          · simp
+          · simp
+          · by_cases hle : fields.target_incarnation ≤ fields.source_incarnation
+            · simp only [hle, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff]
+              rintro (⟨h, _⟩ | ⟨_, _, hlt⟩)
+              · cases h
+              · have := hlt trivial; scalar_tac
+            · simp only [hle, ↓reduceIte, true_iff]
+              right
+              exact ⟨(fun h => nomatch h), ⟨_, rfl⟩, fun _ => by scalar_tac⟩
+          · simp
+          · simp
+          · simp
+          · simp
+    · have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
+        simp [bne_iff_ne, hv]
+      simp [hNe, hv]
+
+/-! ## Theorem 5: `validate_accepted_intent_fields` -/
+
+@[qedup.proof of := ValidateAcceptedIntentGuards]
+theorem validate_accepted_intent_guards_ok : ValidateAcceptedIntentGuards := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro cm cd req ret ver hcm
+    unfold lifecycle.authority.validate_accepted_intent_fields
+    simp [hcm]
+  · intro cd req ret ver hcd
+    unfold lifecycle.authority.validate_accepted_intent_fields
+    simp [hcd]
+  · intro req ret ver
+    unfold lifecycle.authority.validate_accepted_intent_fields
+    simp only [↓reduceIte]
+    have hReqOk : ∃ r, lifecycle.request.validate_lifecycle_request_fields req = ok r := by
+      unfold lifecycle.request.validate_lifecycle_request_fields
+      by_cases hv : (req.protocol_version != lifecycle.PROTOCOL_VERSION) = true
+      · rw [if_pos hv]; exact ⟨_, rfl⟩
+      · rw [if_neg hv]
+        cases hn : req.node_matches
+        · exact ⟨_, rfl⟩
+        · cases hd : req.key_deployment_matches_node
+          · exact ⟨_, rfl⟩
+          · cases ho : req.op_kind <;> cases he : req.expected <;>
+              try (exact ⟨_, rfl⟩)
+            · cases req.create_valid <;> exact ⟨_, rfl⟩
+            · by_cases hle : req.target_incarnation ≤ req.source_incarnation
+              · rw [if_pos hle]; exact ⟨_, rfl⟩
+              · rw [if_neg hle]; exact ⟨_, rfl⟩
+    rcases hReqOk with ⟨r, hr⟩
+    rw [hr, bind_tc_ok]
+    cases r with
+    | Err e => simp
+    | Ok u =>
+      simp only [retention_valid_for_4096_bool, bind_tc_ok]
+      by_cases hRet : 0 < ret.slot.val ∧ ret.slot.val ≤ 4096
+      · simp only [hRet, decide_true, ↓reduceIte, true_and]
+        rcases expected_accepted_version_is_ok req.expected with ⟨o, ho⟩
+        rw [ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
+        by_cases hEq : o = some ver
+        · simp [hEq]
+        · simp [ne_eq, hEq]
+      · simp only [hRet, decide_false, Bool.false_eq_true, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff]
+        intro ⟨_, h1, h2, _⟩
+        exact hRet ⟨h1, h2⟩
+
+/-! ## Theorem 6: `is_terminal_result_fields` -/
+
+@[qedup.proof of := IsTerminalResultRequiresCleanedDestroy]
+theorem is_terminal_result_requires_cleaned_destroy_ok :
+    IsTerminalResultRequiresCleanedDestroy := by
+  intro status is_destroy accepted_version retention expected
+  unfold lifecycle.confirmation.is_terminal_result_fields
+    lifecycle.terminal.terminal_matches_request_fields
+  cases status with
+  | Pending => simp
+  | Cleaned =>
+    simp only [bind_tc_ok, ↓reduceIte, true_and]
+    cases is_destroy
+    · simp
+    · simp only [↓reduceIte, true_and]
+      by_cases hPos : accepted_version > 0#u64
+      · have hPosVal : 0 < accepted_version.val := by scalar_tac
+        simp only [hPos, hPosVal, ↓reduceIte, true_and, retention_valid_for_4096_bool, bind_tc_ok]
+        by_cases hRet : 0 < retention.slot.val ∧ retention.slot.val ≤ 4096
+        · simp only [hRet, decide_true, ↓reduceIte, true_and]
+          rcases expected_accepted_version_is_ok expected with ⟨o, ho⟩
+          rw [ho, bind_tc_ok, option_u64_eq_spec]
+          simp [ok.injEq]
+        · simp only [hRet, decide_false, Bool.false_eq_true, ↓reduceIte, ok.injEq, false_iff]
+          intro ⟨h1, h2, _⟩; exact hRet ⟨h1, h2⟩
+      · have hNotPos : ¬(0 < accepted_version.val) := by intro h; exact hPos (by scalar_tac)
+        simp [hPos, hNotPos]
+
+/-! ## Theorem 7: `closed_window_matches_fields` -/
+
+@[qedup.proof of := ClosedWindowMatchesIff]
+theorem closed_window_matches_iff_ok : ClosedWindowMatchesIff := by
+  intro terminal_matches status is_destroy accepted_version retention expected retired_through
+  unfold lifecycle.confirmation.closed_window_matches_fields
+  have hTermBool : ∃ b : Bool,
+      lifecycle.confirmation.is_terminal_result_fields
+        status is_destroy accepted_version retention expected = ok b := by
+    unfold lifecycle.confirmation.is_terminal_result_fields
+      lifecycle.terminal.terminal_matches_request_fields
+    cases status
+    · exact ⟨false, by simp⟩
+    · cases is_destroy
+      · exact ⟨false, by simp⟩
+      · by_cases hPos : accepted_version > 0#u64
+        · simp only [hPos, ↓reduceIte, retention_valid_for_4096_bool, bind_tc_ok]
+          by_cases hRet : 0 < retention.slot.val ∧ retention.slot.val ≤ 4096
+          · rcases expected_accepted_version_is_ok expected with ⟨o, ho⟩
+            exact ⟨decide (o = some accepted_version), by simp [hRet, ho, option_u64_eq_spec]⟩
+          · exact ⟨false, by simp [hRet]⟩
+        · exact ⟨false, by simp [hPos]⟩
+  rcases hTermBool with ⟨b, hb⟩
+  have hIff := is_terminal_result_requires_cleaned_destroy_ok
+    status is_destroy accepted_version retention expected
+  rw [hb] at hIff ⊢
+  simp only [bind_tc_ok]
+  cases b
+  · simp only [Bool.false_eq_true, ↓reduceIte, ok.injEq, false_iff] at hIff ⊢
+    intro ⟨_, hs, hd, hv, hr1, hr2, hexp, _⟩
+    exact hIff ⟨hs, hd, hv, hr1, hr2, hexp⟩
+  · rcases hIff.mp rfl with ⟨hs, hd, hv, hr1, hr2, hexp⟩
+    cases terminal_matches
+    · simp
+    · simp only [↓reduceIte, retwin_eq_spec, ok.injEq, decide_eq_true_eq,
+        hs, hd, hv, hr1, hr2, hexp, true_and]
+
+/-! ## Theorem 8: `unload_matches_request_fields` -/
+
+@[qedup.proof of := UnloadMatchesRequestSpec]
+theorem unload_matches_request_spec_ok : UnloadMatchesRequestSpec := by
+  intro exp outcome
+  unfold lifecycle.unload.unload_matches_request_fields
+  cases hr : exp.request_matches
+  · simp
+  · simp only [↓reduceIte, true_and]
+    cases hu : exp.is_unload
+    · simp
+    · simp only [↓reduceIte, true_and]
+      by_cases hPos : exp.accepted_version > 0#u64
+      · have hPosVal : 0 < exp.accepted_version.val := by scalar_tac
+        simp only [hPos, hPosVal, ↓reduceIte, true_and]
+        rcases expected_accepted_version_is_ok exp.expected with ⟨o, ho⟩
+        rw [ho, bind_tc_ok, option_u64_eq_spec, bind_tc_ok]
+        by_cases hVer : o = some exp.accepted_version
+        · simp only [hVer, decide_true, ↓reduceIte, true_and, retention_valid_for_4096_bool, bind_tc_ok]
+          by_cases hRet : 0 < exp.retention.slot.val ∧ exp.retention.slot.val ≤ 4096
+          · simp only [hRet, decide_true, ↓reduceIte, true_and]
+            cases outcome with
+            | Pending => simp
+            | Unloaded facts =>
+              simp only [lifecycle.unload.UnloadOutcome.Unloaded.injEq, reduceCtorEq, false_and,
+                exists_false, false_or, or_false, exists_eq_left']
+              by_cases hMb : facts.material_bytes > 0#u64
+              · have hMbVal : 0 < facts.material_bytes.val := by scalar_tac
+                simp only [hMb, hMbVal, ↓reduceIte, true_and, inc_eq_spec, bind_tc_ok]
+                by_cases hInc : facts.source_incarnation = exp.source_incarnation
+                · simp only [hInc, decide_true, ↓reduceIte, true_and, cap_eq_spec, bind_tc_ok]
+                  by_cases hCap : facts.capture = exp.capture
+                  · simp only [hCap, decide_true, ↓reduceIte, true_and]
+                    by_cases h1 : facts.started_at_ms ≤ facts.startup_deadline_ms
+                    · by_cases h2 : facts.started_at_ms < facts.end_at_ms
+                      · by_cases h3 : facts.end_at_ms ≤ facts.max_end_at_ms
+                        · simp only [h1, h2, h3, ↓reduceIte, decide_true, true_iff]
+                          exact ⟨by scalar_tac, by scalar_tac, by scalar_tac⟩
+                        · simp only [h1, h2, h3, ↓reduceIte, decide_false, ok.injEq, Bool.false_eq_true, false_iff]
+                          intro ⟨_, _, hle⟩; exact h3 (by scalar_tac)
+                      · simp only [h1, h2, ↓reduceIte, ok.injEq, Bool.false_eq_true, false_iff]
+                        intro ⟨_, hlt, _⟩; exact h2 (by scalar_tac)
+                    · simp only [h1, ↓reduceIte, ok.injEq, Bool.false_eq_true, false_iff]
+                      intro ⟨hle, _, _⟩; exact h1 (by scalar_tac)
+                  · simp [hCap]
+                · simp [hInc]
+              · have hNotMb : ¬(0 < facts.material_bytes.val) := by intro h; exact hMb (by scalar_tac)
+                simp [hMb, hNotMb]
+            | OriginalContinued facts =>
+              simp only [lifecycle.unload.UnloadOutcome.OriginalContinued.injEq, reduceCtorEq,
+                false_and, exists_false, false_or, or_false, exists_eq_left']
+              by_cases h1 : facts.started_at_ms ≤ facts.startup_deadline_ms
+              · by_cases h2 : facts.started_at_ms ≤ facts.observed_at_ms
+                · by_cases h3 : facts.observed_at_ms < facts.end_at_ms
+                  · by_cases h4 : facts.end_at_ms ≤ facts.max_end_at_ms
+                    · simp only [h1, h2, h3, h4, ↓reduceIte, decide_true, true_iff]
+                      exact ⟨by scalar_tac, by scalar_tac, by scalar_tac, by scalar_tac⟩
+                    · simp only [h1, h2, h3, h4, ↓reduceIte, decide_false, ok.injEq, Bool.false_eq_true, false_iff]
+                      intro ⟨_, _, _, hle⟩; exact h4 (by scalar_tac)
+                  · simp only [h1, h2, h3, ↓reduceIte, ok.injEq, Bool.false_eq_true, false_iff]
+                    intro ⟨_, _, hlt, _⟩; exact h3 (by scalar_tac)
+                · simp only [h1, h2, ↓reduceIte, ok.injEq, Bool.false_eq_true, false_iff]
+                  intro ⟨_, hle, _, _⟩; exact h2 (by scalar_tac)
+              · simp only [h1, ↓reduceIte, ok.injEq, Bool.false_eq_true, false_iff]
+                intro ⟨hle, _, _, _⟩; exact h1 (by scalar_tac)
+          · simp only [hRet, decide_false, Bool.false_eq_true, ↓reduceIte, ok.injEq, false_iff]
+            intro ⟨h1, h2, _⟩; exact hRet ⟨h1, h2⟩
+        · simp [hVer]
+      · have hNotPos : ¬(0 < exp.accepted_version.val) := by intro h; exact hPos (by scalar_tac)
+        simp [hPos, hNotPos]
+
+/-! ## Theorem 9: `facts_match_resumed` -/
+
+@[qedup.proof of := FactsMatchResumedLineageIff]
+theorem facts_match_resumed_lineage_iff_ok : FactsMatchResumedLineageIff := by
+  intro facts is_resume src_inc cap digest_ok source
+  unfold lifecycle.resume.facts_match_resumed lifecycle.resume.facts_match_resume_source
+  cases is_resume
+  · simp
+  · simp only [↓reduceIte, true_and, inc_eq_spec, bind_tc_ok]
+    by_cases hInc : source.source_incarnation = src_inc
+    · simp only [hInc, decide_true, ↓reduceIte, true_and, cap_eq_spec, bind_tc_ok]
+      by_cases hCap : source.capture = cap
+      · simp only [hCap, decide_true, ↓reduceIte, true_and]
+        cases digest_ok
+        · simp
+        · simp only [↓reduceIte, true_and]
+          by_cases hSt : facts.started_at_ms = source.started_at_ms
+          · simp only [hSt, ↓reduceIte, true_and]
+            by_cases hMax : facts.max_end_at_ms = source.max_end_at_ms
+            · simp only [hMax, ↓reduceIte, true_and]
+              by_cases hDead : facts.startup_deadline_ms = source.startup_deadline_ms
+              · simp only [hDead, decide_true, ↓reduceIte, true_and]
+                by_cases hEnd : facts.end_at_ms = source.end_at_ms
+                · simp only [hEnd, bind_tc_ok, ↓reduceIte, true_and]
+                  have hCf := current_facts_iff facts
+                  rw [hSt, hMax, hDead, hEnd] at hCf
+                  exact hCf
+                · simp [hEnd]
+              · simp [hDead]
+            · simp [hMax]
+          · simp [hSt]
+      · simp [hCap]
+    · simp [hInc]
+
+/-! ## Theorem 10: `facts_match_resumed_renewal` -/
+
+@[qedup.proof of := FactsMatchResumedRenewalGuards]
+theorem facts_match_resumed_renewal_guards_ok : FactsMatchResumedRenewalGuards := by
+  intro facts fields source
+  unfold lifecycle.resume.facts_match_resumed_renewal lifecycle.resume.facts_match_resume_source
+  cases ho : fields.original_kind <;> try (simp; done)
+  simp only [bind_tc_ok, ↓reduceIte, true_and]
+  cases hc : fields.current_kind <;> try (simp; done)
+  simp only [bind_tc_ok, ↓reduceIte, true_and]
+  by_cases hNeg : fields.renew_end_at_ms < 0#i64
+  · have hNotGe : ¬(0 ≤ fields.renew_end_at_ms.val) := by scalar_tac
+    simp [hNeg, hNotGe]
+  · have hGe : 0 ≤ fields.renew_end_at_ms.val := by scalar_tac
+    simp only [hNeg, hGe, ↓reduceIte, true_and, lift, bind_tc_ok, inc_eq_spec]
+    by_cases hInc : source.source_incarnation = fields.expected_source_incarnation
+    · simp only [hInc, decide_true, ↓reduceIte, true_and, cap_eq_spec, bind_tc_ok]
+      by_cases hCap : source.capture = fields.expected_capture
+      · simp only [hCap, decide_true, ↓reduceIte, true_and]
+        cases hDig : fields.digest_matches
+        · simp
+        · simp only [↓reduceIte, true_and]
+          by_cases hSt : facts.started_at_ms = source.started_at_ms
+          · simp only [hSt, ↓reduceIte, true_and]
+            by_cases hMax : facts.max_end_at_ms = source.max_end_at_ms
+            · simp only [hMax, ↓reduceIte, true_and]
+              by_cases hDead : facts.startup_deadline_ms = source.startup_deadline_ms
+              · simp only [hDead, decide_true, ↓reduceIte, true_and, inc_eq_spec, bind_tc_ok]
+                by_cases hRenInc : fields.renew_incarnation = fields.expected_target_incarnation
+                · simp only [hRenInc, decide_true, ↓reduceIte, true_and]
+                  rcases current_facts_bool facts with ⟨cf, hcf⟩
+                  have hCfIff := current_facts_iff facts
+                  rw [hSt, hMax, hDead] at hCfIff
+                  rw [hcf] at hCfIff ⊢
+                  simp only [bind_tc_ok]
+                  cases cf
+                  · simp only [Bool.false_eq_true, ↓reduceIte, ok.injEq, false_iff] at hCfIff ⊢
+                    intro ⟨h1, h2, h3, h4, _⟩; exact hCfIff ⟨h1, h2, h3, h4⟩
+                  · rcases hCfIff.mp rfl with ⟨h1, h2, h3, h4⟩
+                    simp only [↓reduceIte, h1, h2, h3, h4, true_and]
+                    have hCast := hcast_i64_to_u64_val fields.renew_end_at_ms hGe
+                    cases fields.renew_extend_only
+                    · simp only [Bool.false_eq_true, ↓reduceIte, ok.injEq, decide_eq_true_eq]
+                      constructor
+                      · intro hEq
+                        have hv := congrArg UScalar.val hEq
+                        omega
+                      · intro hVal; apply UScalar.eq_of_val_eq; omega
+                    · simp only [↓reduceIte, ok.injEq, decide_eq_true_eq]
+                      constructor
+                      · intro hG
+                        have hv : (IScalar.hcast .U64 fields.renew_end_at_ms).val ≤ facts.end_at_ms.val := by scalar_tac
+                        omega
+                      · intro hLe; rw [← hCast] at hLe; scalar_tac
+                · simp [hRenInc]
+              · simp [hDead]
+            · simp [hMax]
+          · simp [hSt]
+      · simp [hCap]
+    · simp [hInc]
+
+/-! ## Theorem 11: `resume_observation_matches_fields` -/
+
+@[qedup.proof of := ResumeObservationGuards]
+theorem resume_observation_guards_ok : ResumeObservationGuards := by
+  intro fields readiness hOk
+  unfold lifecycle.resume.resume_observation_matches_fields at hOk
+  cases hReq : fields.request_matches
+  · simp [hReq] at hOk
+  · simp only [hReq, ↓reduceIte] at hOk
+    cases hTgt : fields.original_target_incarnation with
+    | none => simp [hTgt] at hOk
+    | some target_inc =>
+      simp only [hTgt] at hOk
+      cases hOrv : fields.original_request_valid; · simp [hOrv] at hOk
+      cases hDep : fields.original_deployment_matches; · simp [hOrv, hDep] at hOk
+      simp only [hOrv, hDep, ↓reduceIte] at hOk
+      by_cases hOav0 : fields.original_accepted_version = 0#u64
+      · simp [hOav0] at hOk
+      · simp only [hOav0, ↓reduceIte] at hOk
+        rcases expected_accepted_version_is_ok fields.original_expected with ⟨oo, hoo⟩
+        rw [hoo, bind_tc_ok, option_u64_ne_spec, bind_tc_ok] at hOk
+        by_cases hOexp : oo = some fields.original_accepted_version
+        · simp only [hOexp, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true,
+            ↓reduceIte, retention_valid_for_4096_bool, bind_tc_ok] at hOk
+          by_cases hRet : 0 < fields.original_retention.slot.val ∧ fields.original_retention.slot.val ≤ 4096
+          · simp only [hRet, decide_true, ↓reduceIte] at hOk
+            cases hCem : fields.current_envelope_matches; · simp [hCem] at hOk
+            cases hCrv : fields.current_request_valid; · simp [hCem, hCrv] at hOk
+            simp only [hCem, hCrv, ↓reduceIte] at hOk
+            rcases expected_accepted_version_is_ok fields.current_expected with ⟨oc, hoc⟩
+            rw [hoc, bind_tc_ok, option_u64_ne_spec, bind_tc_ok] at hOk
+            by_cases hCexp : oc = some fields.current_accepted_version
+            · simp only [hCexp, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte] at hOk
+              subst hOexp hCexp
+              have hOavPos : 0 < fields.original_accepted_version.val := by
+                have hne : fields.original_accepted_version.val ≠ 0 := by
+                  intro hz; exact hOav0 (UScalar.eq_of_val_eq hz)
+                omega
+              refine ⟨rfl, target_inc, rfl, rfl, rfl, hOavPos, hoo, hRet.1, hRet.2, rfl, rfl, hoc, ?_, ?_⟩
+              · intro hMatch
+                simp only [hMatch, ↓reduceIte] at hOk
+                cases readiness with
+                | NotCurrent => simp at hOk
+                | Observed facts =>
+                  refine ⟨(fun h => nomatch h), fun f hf => ?_⟩
+                  cases hf; exact (current_facts_iff facts).mp hOk
+                | NotRunning | Expired | Pending | StateLost =>
+                  exact ⟨(fun h => nomatch h), (fun _ hf => nomatch hf)⟩
+              · intro hDiff
+                simp only [hDiff, Bool.false_eq_true, ↓reduceIte] at hOk
+                cases hOp : fields.current_op_kind <;> simp only [hOp, bind_tc_ok, ↓reduceIte] at hOk
+                · -- Create
+                  by_cases hGt : fields.current_accepted_version > fields.original_accepted_version
+                  · cases hKd : fields.current_key_differs
+                    · simp [hGt, hKd] at hOk
+                    · simp only [hGt, hKd, ↓reduceIte] at hOk
+                      cases readiness <;> simp at hOk
+                      exact ⟨by scalar_tac, rfl, (fun h => nomatch h), (fun h => nomatch h), fun _ _ => rfl⟩
+                  · simp [hGt] at hOk
+                · -- Unload
+                  cases readiness with
+                  | NotCurrent =>
+                    simp only [bind_tc_ok, Bool.false_eq_true, ↓reduceIte] at hOk
+                    by_cases hGt : fields.current_accepted_version > fields.original_accepted_version
+                    · cases hKd : fields.current_key_differs
+                      · simp [hGt, hKd] at hOk
+                      · exact ⟨by scalar_tac, rfl, (fun _ hNc => False.elim (hNc rfl)),
+                          (fun h => nomatch h), (fun hU _ => False.elim (hU rfl))⟩
+                    · simp [hGt] at hOk
+                  | NotRunning | Expired | Pending | StateLost | Observed _ =>
+                    simp only [bind_tc_ok, ↓reduceIte] at hOk
+                    rcases continued_request_fields_bool
+                      (some target_inc) fields.current_unload_source_incarnation
+                      fields.original_accepted_version fields.original_expected
+                      fields.current_accepted_version fields.current_expected
+                      fields.current_key_differs with ⟨b, hCr⟩
+                    rw [hCr, bind_tc_ok] at hOk
+                    cases b
+                    · simp at hOk
+                    · rcases continued_request_fields_true hCr with ⟨t, ht, hSrc, hGt, hKd, _, _⟩
+                      cases ht
+                      exact ⟨hGt, hKd, (fun _ _ => hSrc), (fun h => nomatch h),
+                        (fun hU _ => False.elim (hU rfl))⟩
+                · -- Resume
+                  by_cases hGt : fields.current_accepted_version > fields.original_accepted_version
+                  · cases hKd : fields.current_key_differs
+                    · simp [hGt, hKd] at hOk
+                    · simp only [hGt, hKd, ↓reduceIte] at hOk
+                      cases readiness <;> simp at hOk
+                      exact ⟨by scalar_tac, rfl, (fun h => nomatch h), (fun h => nomatch h), fun _ _ => rfl⟩
+                  · simp [hGt] at hOk
+                · -- Renew
+                  cases hRen : fields.current_renew_incarnation with
+                  | none => simp [hRen] at hOk
+                  | some inc =>
+                    simp only [hRen] at hOk
+                    by_cases hGt : fields.current_accepted_version > fields.original_accepted_version
+                    · cases hKd : fields.current_key_differs
+                      · simp [hGt, hKd] at hOk
+                      · simp only [hGt, hKd, ↓reduceIte, inc_eq_spec, bind_tc_ok] at hOk
+                        by_cases hInc : inc = target_inc
+                        · subst hInc
+                          simp only [decide_true, ↓reduceIte] at hOk
+                          refine ⟨by scalar_tac, rfl, (fun h => nomatch h), ?_, (fun _ hR => False.elim (hR rfl))⟩
+                          intro _
+                          cases readiness with
+                          | NotCurrent => simp at hOk
+                          | NotRunning | Expired | Pending | StateLost =>
+                            exact ⟨(fun h => nomatch h), rfl, (fun _ hf => nomatch hf)⟩
+                          | Observed facts =>
+                            refine ⟨(fun h => nomatch h), rfl, fun f hf => ?_⟩
+                            cases hf
+                            by_cases hNeg : fields.current_renew_end_at_ms < 0#i64
+                            · simp [hNeg] at hOk
+                            · have hGe : 0 ≤ fields.current_renew_end_at_ms.val := by scalar_tac
+                              simp only [hNeg, ↓reduceIte, lift, bind_tc_ok] at hOk
+                              rcases current_facts_bool facts with ⟨cf, hcf⟩
+                              have hCfIff := current_facts_iff facts
+                              rw [hcf] at hCfIff hOk
+                              simp only [bind_tc_ok] at hOk
+                              cases cf
+                              · simp at hOk
+                              · rcases hCfIff.mp rfl with ⟨_, _, hObs, hMax⟩
+                                simp only [↓reduceIte] at hOk
+                                have hCast := hcast_i64_to_u64_val fields.current_renew_end_at_ms hGe
+                                refine ⟨hGe, hObs, hMax, ?_⟩
+                                cases hExt : fields.current_renew_extend_only
+                                · simp [hExt, bind_tc_ok] at hOk ⊢
+                                  have hv := congrArg UScalar.val hOk
+                                  omega
+                                · simp [hExt, bind_tc_ok] at hOk ⊢
+                                  have : (IScalar.hcast .U64 fields.current_renew_end_at_ms).val ≤ facts.end_at_ms.val := by scalar_tac
+                                  omega
+                        · simp [hInc] at hOk
+                    · simp [hGt] at hOk
+                · -- Destroy
+                  by_cases hGt : fields.current_accepted_version > fields.original_accepted_version
+                  · cases hKd : fields.current_key_differs
+                    · simp [hGt, hKd] at hOk
+                    · simp only [hGt, hKd, ↓reduceIte] at hOk
+                      cases readiness <;> simp at hOk
+                      exact ⟨by scalar_tac, rfl, (fun h => nomatch h), (fun h => nomatch h), fun _ _ => rfl⟩
+                  · simp [hGt] at hOk
+            · simp [ne_eq, hCexp] at hOk
+          · simp [hRet] at hOk
+        · simp [ne_eq, hOexp] at hOk
+
+/-! ## Theorem 12: `is_sdk_renewal_fields` -/
+
+@[qedup.proof of := IsSdkRenewalGuards]
+theorem is_sdk_renewal_guards_ok : IsSdkRenewalGuards := by
+  intro key_window accepted_version expected center_dep_ok retention request_valid
+    op_kind end_at_ms extend_only effective_end_at_ms
+  unfold lifecycle.renewal.is_sdk_renewal_fields
+    lifecycle.identity.RequestWindowId.get
+    internal.PositiveCounter.get
+  simp only [bind_tc_ok]
+  by_cases hWin : key_window = 2#u64
+  · have h2Val : (2#u64 : Std.U64).val = 2 := rfl
+    simp only [hWin, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, h2Val, true_and]
+    by_cases hLt2 : accepted_version < 2#u64
+    · have hNotGe2 : ¬(2 ≤ accepted_version.val) := by scalar_tac
+      simp [hLt2, hNotGe2]
+    · have hGe2 : 2 ≤ accepted_version.val := by scalar_tac
+      simp only [hLt2, hGe2, ↓reduceIte, true_and]
+      rcases expected_accepted_version_is_ok expected with ⟨o, ho⟩
+      rw [ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
+      by_cases hExp : o = some accepted_version
+      · simp only [hExp, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte, true_and]
+        cases center_dep_ok
+        · simp
+        · simp only [↓reduceIte, true_and, retention_valid_for_4096_bool, bind_tc_ok]
+          by_cases hRet : 0 < retention.slot.val ∧ retention.slot.val ≤ 4096
+          · simp only [hRet, decide_true, ↓reduceIte, true_and]
+            cases request_valid
+            · simp
+            · simp only [↓reduceIte, true_and]
+              cases op_kind <;> try (simp; done)
+              simp only [bind_tc_ok, ↓reduceIte, true_and]
+              by_cases hE1 : end_at_ms ≥ 0#i64
+              · have hE1Val : 0 ≤ end_at_ms.val := by scalar_tac
+                simp only [hE1, hE1Val, ↓reduceIte, true_and]
+                by_cases hE2 : effective_end_at_ms ≥ 0#i64
+                · have hE2Val : 0 ≤ effective_end_at_ms.val := by scalar_tac
+                  simp only [hE2, hE2Val, ↓reduceIte, true_and]
+                  cases extend_only
+                  · simp [ok.injEq, decide_eq_true_eq]
+                  · simp only [↓reduceIte, ok.injEq, decide_eq_true_eq]
+                    constructor
+                    · intro hG; scalar_tac
+                    · intro hL; scalar_tac
+                · have hNotE2 : ¬(0 ≤ effective_end_at_ms.val) := by intro h; exact hE2 (by scalar_tac)
+                  simp [hE2, hNotE2]
+              · have hNotE1 : ¬(0 ≤ end_at_ms.val) := by intro h; exact hE1 (by scalar_tac)
+                simp [hE1, hNotE1]
+          · simp only [hRet, decide_false, Bool.false_eq_true, ↓reduceIte, ok.injEq, false_iff]
+            intro ⟨h1, h2, _⟩; exact hRet ⟨h1, h2⟩
+      · simp [ne_eq, hExp]
+  · have hNe : (key_window != 2#u64) = true := by simp [bne_iff_ne, hWin]
+    have hValNe : key_window.val ≠ 2 := by
+      intro hv; exact hWin (UScalar.eq_of_val_eq hv)
+    simp [hNe, hValNe]
+
+/-! ## Theorem 13: `create_observation_matches_fields` -/
+
+@[qedup.proof of := CreateObservationGuards]
+theorem create_observation_guards_ok : CreateObservationGuards := by
+  intro fields readiness
+  refine ⟨?_, ?_, ?_⟩
+  · -- Refused with historical_create_succeeded = true -> ok false
+    intro reason hRead hHist
+    subst hRead
+    unfold lifecycle.observation.create_observation_matches_fields
+      lifecycle.observation.create_refusal_matches_fields
+    cases fields.original_target_incarnation with
+    | none => simp
+    | some _ =>
+      cases fields.request_matches <;> try (simp; done)
+      cases fields.original_deployment_matches <;> try (simp; done)
+      cases fields.current_envelope_matches <;> try (simp; done)
+      cases fields.current_request_valid <;> try (simp; done)
+      by_cases h1 : fields.current_accepted_version < fields.original_accepted_version
+      · simp [h1]
+      · by_cases h2 : fields.original_accepted_version = 0#u64
+        · simp [h1, h2]
+        · simp [h1, h2, hHist]
+  · -- Observed with historical_create_succeeded = false -> ok false
+    intro facts hRead hHist
+    subst hRead
+    unfold lifecycle.observation.create_observation_matches_fields
+    cases hTgt : fields.original_target_incarnation with
+    | none => simp
+    | some target_inc =>
+      cases hReq : fields.request_matches <;> try (simp; done)
+      cases hDep : fields.original_deployment_matches <;> try (simp; done)
+      cases hCem : fields.current_envelope_matches <;> try (simp; done)
+      cases hCrv : fields.current_request_valid <;> try (simp; done)
+      by_cases h1 : fields.current_accepted_version < fields.original_accepted_version
+      · simp [h1]
+      · by_cases h2 : fields.original_accepted_version = 0#u64
+        · simp [h1, h2]
+        · simp only [h1, h2, ↓reduceIte, bind_tc_ok]
+          cases hMatch : fields.current_matches_original
+          · cases hOp : fields.current_op_kind <;> simp only [bind_tc_ok, ↓reduceIte]
+            · by_cases hGt : fields.current_accepted_version > fields.original_accepted_version <;>
+                simp [hGt]
+            · rcases continued_request_fields_bool
+                (some target_inc) fields.current_unload_source_incarnation
+                fields.original_accepted_version fields.original_expected
+                fields.current_accepted_version fields.current_expected
+                fields.current_key_differs with ⟨b, hCr⟩
+              rw [hCr, bind_tc_ok]
+              cases b <;> simp [hHist]
+            · by_cases hGt : fields.current_accepted_version > fields.original_accepted_version <;>
+                simp [hGt]
+            · by_cases hLe : fields.current_accepted_version ≤ fields.original_accepted_version
+              · simp [hLe]
+              · simp only [hLe, ↓reduceIte]
+                rcases expected_accepted_version_is_ok fields.current_expected with ⟨oc, hoc⟩
+                rw [hoc, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
+                by_cases hNe : oc ≠ some fields.current_accepted_version
+                · simp [hNe]
+                · simp only [hNe, decide_false, Bool.false_eq_true, ↓reduceIte]
+                  cases fields.current_renew_incarnation <;> simp [hHist]
+            · by_cases hGt : fields.current_accepted_version > fields.original_accepted_version <;>
+                simp [hGt]
+          · simp [hHist]
+  · -- Soundness when create_observation_matches_fields = ok true
+    intro hOk
+    unfold lifecycle.observation.create_observation_matches_fields at hOk
+    cases hTgt : fields.original_target_incarnation with
+    | none => simp [hTgt] at hOk
+    | some target_inc =>
+      simp only [hTgt] at hOk
+      cases hReq : fields.request_matches; · simp [hReq] at hOk
+      cases hDep : fields.original_deployment_matches; · simp [hReq, hDep] at hOk
+      cases hCem : fields.current_envelope_matches; · simp [hReq, hDep, hCem] at hOk
+      cases hCrv : fields.current_request_valid; · simp [hReq, hDep, hCem, hCrv] at hOk
+      simp only [hReq, hDep, hCem, hCrv, ↓reduceIte] at hOk
+      by_cases hLt : fields.current_accepted_version < fields.original_accepted_version
+      · simp [hLt] at hOk
+      · by_cases hOav0 : fields.original_accepted_version = 0#u64
+        · simp [hLt, hOav0] at hOk
+        · simp only [hLt, hOav0, ↓reduceIte] at hOk
+          have hVerLe : fields.original_accepted_version.val ≤ fields.current_accepted_version.val := by scalar_tac
+          have hOavPos : 0 < fields.original_accepted_version.val := by
+            have hne : fields.original_accepted_version.val ≠ 0 := fun hz => hOav0 (UScalar.eq_of_val_eq hz)
+            omega
+          refine ⟨rfl, rfl, rfl, rfl, hVerLe, hOavPos, target_inc, rfl, ?_, ?_⟩
+          · -- Refused branch
+            intro reason hRead
+            subst hRead
+            simp only [bind_tc_ok, ↓reduceIte] at hOk
+            unfold lifecycle.observation.create_refusal_matches_fields at hOk
+            cases hHist : fields.historical_create_succeeded
+            · simp only [hHist, Bool.false_eq_true, ↓reduceIte] at hOk
+              by_cases hV1 : fields.original_accepted_version = 1#u64
+              · have hV1Val : fields.original_accepted_version.val = 1 := by rw [hV1]; rfl
+                simp only [hV1, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hOk
+                rcases expected_accepted_version_is_ok fields.original_expected with ⟨oo, hoo⟩
+                rw [hoo, bind_tc_ok, option_u64_ne_spec, bind_tc_ok] at hOk
+                by_cases hOo1 : oo = some 1#u64
+                · simp only [hOo1, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte] at hOk
+                  cases hOe : fields.original_expected with
+                  | Version _ => simp [hOe] at hOk
+                  | Absent =>
+                    simp only [hOe, bind_tc_ok, ↓reduceIte] at hOk
+                    cases hOrv : fields.original_request_valid
+                    · simp [hOrv] at hOk
+                    · simp only [hOrv, ↓reduceIte] at hOk
+                      refine ⟨rfl, hV1Val, rfl, rfl, ?_⟩
+                      cases hMatch : fields.current_matches_original
+                      · right
+                        simp only [hMatch, Bool.false_eq_true, ↓reduceIte] at hOk
+                        cases hOp : fields.current_op_kind <;> try (simp [hOp] at hOk; done)
+                        simp only [hOp, bind_tc_ok, ↓reduceIte] at hOk
+                        by_cases hGt : fields.current_accepted_version > 1#u64
+                        · simp only [hGt, ↓reduceIte] at hOk
+                          rcases expected_accepted_version_is_ok fields.current_expected with ⟨oc, hoc⟩
+                          rw [hoc, bind_tc_ok, option_u64_eq_spec, bind_tc_ok] at hOk
+                          by_cases hOc : oc = some fields.current_accepted_version
+                          · simp only [hOc, decide_true, ↓reduceIte, ok.injEq] at hOk
+                            subst hOc
+                            exact ⟨rfl, by rw [hV1Val]; scalar_tac, hoc, hOk⟩
+                          · simp [hOc] at hOk
+                        · simp [hGt] at hOk
+                      · exact Or.inl rfl
+                · simp [ne_eq, hOo1] at hOk
+              · have hNe : (fields.original_accepted_version != 1#u64) = true := by simp [bne_iff_ne, hV1]
+                simp [hNe] at hOk
+            · simp [hHist] at hOk
+          · -- Non-matching, non-Refused branch
+            intro hDiff hNotRef
+            cases readiness with
+            | Refused r => exact False.elim (hNotRef r rfl)
+            | NotCurrent =>
+              simp only [bind_tc_ok, Bool.false_eq_true, ↓reduceIte, hDiff] at hOk
+              cases hOp : fields.current_op_kind <;> simp only [hOp, bind_tc_ok, ↓reduceIte] at hOk
+              · exact ⟨(fun h => nomatch h), (fun h => nomatch h), fun _ _ => rfl⟩
+              · exact ⟨(fun _ hNc => False.elim (hNc rfl)), (fun h => nomatch h), (fun hU _ => False.elim (hU rfl))⟩
+              · exact ⟨(fun h => nomatch h), (fun h => nomatch h), fun _ _ => rfl⟩
+              · by_cases hLe : fields.current_accepted_version ≤ fields.original_accepted_version
+                · simp [hLe] at hOk
+                · simp only [hLe, ↓reduceIte] at hOk
+                  rcases expected_accepted_version_is_ok fields.current_expected with ⟨oc, hoc⟩
+                  rw [hoc, bind_tc_ok, option_u64_ne_spec, bind_tc_ok] at hOk
+                  by_cases hOc : oc = some fields.current_accepted_version
+                  · simp only [hOc, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte] at hOk
+                    cases hRen : fields.current_renew_incarnation <;> simp [hRen] at hOk
+                  · simp [ne_eq, hOc] at hOk
+              · exact ⟨(fun h => nomatch h), (fun h => nomatch h), fun _ _ => rfl⟩
+            | NotRunning | Expired | Pending =>
+              simp only [bind_tc_ok, Bool.false_eq_true, ↓reduceIte, hDiff] at hOk
+              cases hOp : fields.current_op_kind <;> simp only [hOp, bind_tc_ok, ↓reduceIte] at hOk
+              · by_cases hGt : fields.current_accepted_version > fields.original_accepted_version <;> simp [hGt] at hOk
+              · refine ⟨?_, (fun h => nomatch h), (fun hU _ => False.elim (hU rfl))⟩
+                intro _ _
+                rcases continued_request_fields_bool
+                  (some target_inc) fields.current_unload_source_incarnation
+                  fields.original_accepted_version fields.original_expected
+                  fields.current_accepted_version fields.current_expected
+                  fields.current_key_differs with ⟨b, hCr⟩
+                rw [hCr, bind_tc_ok] at hOk
+                cases b
+                · simp at hOk
+                · rcases continued_request_fields_true hCr with ⟨t, ht, hSrc, hGt, hKd, _, _⟩
+                  cases ht
+                  exact ⟨hSrc, hGt, hKd⟩
+              · by_cases hGt : fields.current_accepted_version > fields.original_accepted_version <;> simp [hGt] at hOk
+              · refine ⟨(fun h => nomatch h), ?_, (fun _ hR => False.elim (hR rfl))⟩
+                intro _
+                by_cases hLe : fields.current_accepted_version ≤ fields.original_accepted_version
+                · simp [hLe] at hOk
+                · simp only [hLe, ↓reduceIte] at hOk
+                  rcases expected_accepted_version_is_ok fields.current_expected with ⟨oc, hoc⟩
+                  rw [hoc, bind_tc_ok, option_u64_ne_spec, bind_tc_ok] at hOk
+                  by_cases hOc : oc = some fields.current_accepted_version
+                  · simp only [hOc, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte] at hOk
+                    cases hRen : fields.current_renew_incarnation with
+                    | none => simp [hRen] at hOk
+                    | some ren_inc =>
+                      exact ⟨by scalar_tac, rfl, (fun h => nomatch h), (fun _ hf => nomatch hf)⟩
+                  · simp [ne_eq, hOc] at hOk
+              · by_cases hGt : fields.current_accepted_version > fields.original_accepted_version <;> simp [hGt] at hOk
+            | Observed facts =>
+              simp only [bind_tc_ok, Bool.false_eq_true, ↓reduceIte, hDiff] at hOk
+              cases hOp : fields.current_op_kind <;> simp only [hOp, bind_tc_ok, ↓reduceIte] at hOk
+              · by_cases hGt : fields.current_accepted_version > fields.original_accepted_version <;> simp [hGt] at hOk
+              · refine ⟨?_, (fun h => nomatch h), (fun hU _ => False.elim (hU rfl))⟩
+                intro _ _
+                rcases continued_request_fields_bool
+                  (some target_inc) fields.current_unload_source_incarnation
+                  fields.original_accepted_version fields.original_expected
+                  fields.current_accepted_version fields.current_expected
+                  fields.current_key_differs with ⟨b, hCr⟩
+                rw [hCr, bind_tc_ok] at hOk
+                cases b
+                · simp at hOk
+                · rcases continued_request_fields_true hCr with ⟨t, ht, hSrc, hGt, hKd, _, _⟩
+                  cases ht
+                  exact ⟨hSrc, hGt, hKd⟩
+              · by_cases hGt : fields.current_accepted_version > fields.original_accepted_version <;> simp [hGt] at hOk
+              · refine ⟨(fun h => nomatch h), ?_, (fun _ hR => False.elim (hR rfl))⟩
+                intro _
+                by_cases hLe : fields.current_accepted_version ≤ fields.original_accepted_version
+                · simp [hLe] at hOk
+                · simp only [hLe, ↓reduceIte] at hOk
+                  rcases expected_accepted_version_is_ok fields.current_expected with ⟨oc, hoc⟩
+                  rw [hoc, bind_tc_ok, option_u64_ne_spec, bind_tc_ok] at hOk
+                  by_cases hOc : oc = some fields.current_accepted_version
+                  · simp only [hOc, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte] at hOk
+                    cases hRen : fields.current_renew_incarnation with
+                    | none => simp [hRen] at hOk
+                    | some ren_inc =>
+                      simp only [hRen] at hOk
+                      refine ⟨by scalar_tac, rfl, (fun h => nomatch h), fun f hf => ?_⟩
+                      cases hf
+                      cases hHist : fields.historical_create_succeeded
+                      · simp [hHist] at hOk
+                      · simp only [hHist, ↓reduceIte] at hOk
+                        unfold lifecycle.observation.facts_match_renewed at hOk
+                        by_cases hNeg : fields.current_renew_end_at_ms < 0#i64
+                        · simp [hNeg] at hOk
+                        · have hGe : 0 ≤ fields.current_renew_end_at_ms.val := by scalar_tac
+                          simp only [hNeg, ↓reduceIte, lift, bind_tc_ok, inc_eq_spec] at hOk
+                          by_cases hEq : ren_inc = target_inc
+                          · subst hEq
+                            simp only [decide_true, ↓reduceIte] at hOk
+                            by_cases hD : facts.startup_deadline_ms = fields.original_startup_deadline_ms
+                            · simp only [hD, ↓reduceIte] at hOk
+                              by_cases hS1 : facts.started_at_ms ≤ fields.original_startup_deadline_ms
+                              · simp only [hS1, ↓reduceIte, option_u64_eq_spec, bind_tc_ok] at hOk
+                                by_cases hAdd : U64.checked_add facts.started_at_ms fields.original_max_lifetime_ms = some facts.max_end_at_ms
+                                · simp only [hAdd, decide_true, ↓reduceIte] at hOk
+                                  by_cases hS2 : facts.started_at_ms ≤ facts.observed_at_ms
+                                  · by_cases hObs : facts.observed_at_ms < facts.end_at_ms
+                                    · by_cases hMax : facts.end_at_ms ≤ facts.max_end_at_ms
+                                      · exact ⟨rfl, rfl, hGe, by scalar_tac, by scalar_tac⟩
+                                      · simp [hS2, hObs, hMax] at hOk
+                                    · simp [hS2, hObs] at hOk
+                                  · simp [hS2] at hOk
+                                · simp [hAdd] at hOk
+                              · simp [hS1] at hOk
+                            · simp [hD] at hOk
+                          · simp [hEq] at hOk
+                  · simp [ne_eq, hOc] at hOk
+              · by_cases hGt : fields.current_accepted_version > fields.original_accepted_version <;> simp [hGt] at hOk
+
+/-! ## Theorem 14: `check_snapshot_file_entry` -/
+
+private lemma check_tail_iff (path_matches : Bool) (length running_total next_total : Std.U64) :
+    (if path_matches then
+       if length = 0#u64 then
+         ok (core.result.Result.Err lifecycle.manifest.ManifestError.InvalidLength)
+       else do
+         let o ← lift (U64.checked_add running_total length)
+         core.option.Option.ok_or o lifecycle.manifest.ManifestError.LengthOverflow
+     else
+       ok (core.result.Result.Err lifecycle.manifest.ManifestError.InvalidPath)) =
+      ok (core.result.Result.Ok next_total) ↔
+    (path_matches = true ∧
+     0 < length.val ∧
+     running_total.val + length.val ≤ Std.U64.max ∧
+     next_total.val = running_total.val + length.val) := by
+  cases path_matches
+  · simp
+  · simp only [↓reduceIte, true_and]
+    by_cases h0 : length = 0#u64
+    · have hz : ¬(0 < length.val) := by rw [h0]; simp
+      simp [h0, hz]
+    · have hPos : 0 < length.val := by
+        have hne : length.val ≠ 0 := fun hz => h0 (UScalar.eq_of_val_eq hz)
+        omega
+      simp only [h0, hPos, ↓reduceIte, true_and, lift, bind_tc_ok, core.option.Option.ok_or]
+      cases hAdd : U64.checked_add running_total length with
+      | none =>
+        have hGt := (u64_checked_add_none_iff running_total length).mp hAdd
+        simp only [ok.injEq, reduceCtorEq, false_iff]
+        intro ⟨hLe, _⟩; omega
+      | some s =>
+        rcases (u64_checked_add_some_iff running_total length s).mp hAdd with ⟨hLe, hVal⟩
+        simp only [ok.injEq, core.result.Result.Ok.injEq]
+        constructor
+        · intro hEq; subst hEq; exact ⟨hLe, hVal⟩
+        · intro ⟨_, hNt⟩; apply UScalar.eq_of_val_eq; omega
+
+@[qedup.proof of := ManifestFileAndDriveBoundsSpec]
+theorem manifest_file_and_drive_bounds_spec_ok : ManifestFileAndDriveBoundsSpec := by
+  intro shape index expected_drive_matches path_matches length running_total next_total
+  unfold lifecycle.manifest.check_snapshot_file_entry
+  cases shape with
+  | State =>
+    by_cases h0 : index = 0#usize
+    · have h0v : (0#usize : Std.Usize).val = 0 := rfl
+      simp only [h0, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, h0v, true_or, true_and]
+      exact check_tail_iff path_matches length running_total next_total
+    · have hNe : (index != 0#usize) = true := by simp [bne_iff_ne, h0]
+      have h0v : index.val ≠ 0 := fun hv => h0 (UScalar.eq_of_val_eq hv)
+      simp [hNe, h0v]
+  | Memory =>
+    by_cases h1 : index = 1#usize
+    · have h1v : (1#usize : Std.Usize).val = 1 := rfl
+      simp only [h1, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, h1v, reduceCtorEq, false_and, false_or, true_or, true_and]
+      exact check_tail_iff path_matches length running_total next_total
+    · have hNe : (index != 1#usize) = true := by simp [bne_iff_ne, h1]
+      have h1v : index.val ≠ 1 := fun hv => h1 (UScalar.eq_of_val_eq hv)
+      simp [hNe, h1v]
+  | Disk =>
+    by_cases hLt2 : index < 2#usize
+    · have hNotGe2 : ¬(2 ≤ index.val) := by scalar_tac
+      simp [hLt2, hNotGe2]
+    · simp only [hLt2, ↓reduceIte]
+      have hGe2 : 2 ≤ index.val := by scalar_tac
+      have hGe2' : (2#usize : Std.Usize).val ≤ index.val := by scalar_tac
+      have hSubSpec := UScalar.sub_bv_spec (x := index) (y := (2#usize : Std.Usize)) hGe2'
+      cases hSub : (index - 2#usize : Result Std.Usize) using Result.cases with
+      | vis i k => rw [hSub] at hSubSpec; simp at hSubSpec
+      | div => rw [hSub] at hSubSpec; simp at hSubSpec
+      | ret d =>
+        rw [hSub] at hSubSpec
+        simp at hSubSpec
+        have hdVal : d.val = index.val - 2 := by scalar_tac
+        rw [bind_tc_ok]
+        by_cases hGe16 : d ≥ lifecycle.manifest.MAX_WRITABLE_DRIVES
+        · have hNotLt18 : ¬(index.val < 18) := by
+            have : d.val ≥ 16 := by simp [lifecycle.manifest.MAX_WRITABLE_DRIVES] at hGe16; scalar_tac
+            omega
+          simp [hGe16, hNotLt18]
+        · have hLt18 : index.val < 18 := by
+            have : d.val < 16 := by simp [lifecycle.manifest.MAX_WRITABLE_DRIVES] at hGe16; scalar_tac
+            omega
+          simp only [hGe16, ↓reduceIte]
+          cases expected_drive_matches
+          · simp
+          · simp only [↓reduceIte, reduceCtorEq, false_and, false_or, hGe2, hLt18, true_and, and_true]
+            exact check_tail_iff path_matches length running_total next_total
+
+end Proofs.Units.Protocol.Lifecycle

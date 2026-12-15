@@ -8,23 +8,32 @@ import Proofs.Properties.Mode2BranchdIsolationSafety
 import Proofs.Properties.SystemRefinement.Contract
 import Proofs.Units.CenterCore.Proof.NextLifecycleVersion
 import Proofs.Units.CenterCore.ValidityProof.Proof.ValidityProof
+import Proofs.Units.CenterService.LifecycleDispatch.Proof.LifecycleDispatch
+import Proofs.Units.ControllerCore.StateMachine.Proof.StateMachine
 import Proofs.Units.ControllerCore.TerminalCleanup.Proof.TerminalCleanup
 import Proofs.Units.ControllerService.DeltaBoxGuard.Proof.DeltaBoxGuard
+import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
+import Proofs.Units.SandboxRuntime.RetirementPlan.Proof.RetirementPlan
 
 /-!
 # V9 Top-Level System Composition (`SystemCompositionV9`)
 
-Assembles the pure control-plane, host-runtime decision, concurrent write-drain, DeltaBox
-kernel-mode guard, V4 terminal cleanup, Mode 2 `sandproof-branchd` isolation, and state-machine
-stuttering refinement verification kernel (`L3:KernelProved`, 0 unresolved internal boundaries):
+Assembles the pure control-plane, lifecycle protocol, center dispatch/reconcile routing, main
+host-controller state machine, host-runtime decision & retirement verification, concurrent
+write-drain, DeltaBox kernel-mode guard, V4 terminal cleanup, Mode 2 `sandproof-branchd`
+isolation, and state-machine stuttering refinement verification kernel (`L3:KernelProved`,
+0 unresolved internal boundaries) across 9 verified Rust crates:
 - **Mode 1 crash-resilient pause/unload/restore**: `LC_G1_StateContinuity ∧ LC_G2_UniqueExecution ∧
   LC_G3_SafeMaterialRetention`, genuine stuttering refinement & multi-step trace safety
   (`SystemRefinement`), `LC-G4` historical unload non-interference, formal rejection of
   Counterexamples M1/M2/M3, V1 lifecycle version monotonicity & full validity/quota guards
-  (`V9CenterValiditySafety`), V4 terminal cleanup & V5 DeltaBox kernel-mode no-op / active-guard
-  non-bypass (`V9DeltaBoxAndCleanupSafety`, eliminating all 4 `.manual` `DeltaBoxNoOp`
-  placeholders), V6 `sandbox-runtime` bundle/lineage/anti-PID-reuse guards, and V8 concurrent
-  write-drain & `Unload` pre-freeze gate;
+  (`V9CenterValiditySafety`), V3 `sandproof-protocol` wire/intent/observation/manifest invariants
+  (`V9ProtocolLifecycleSafety`), center orchestration/reconcile/wait dispatch routing
+  (`V9CenterServiceDispatchSafety`), V4 main state-machine transitions/publication/scheduler guards
+  (`V9ControllerStateMachineSafety`), V4 terminal cleanup & V5 DeltaBox kernel-mode no-op /
+  active-guard non-bypass (`V9DeltaBoxAndCleanupSafety`), V6 `sandbox-runtime` bundle/lineage/
+  anti-PID-reuse & physical retirement manifest/birth-identity guards (`HostRuntimeSafety`,
+  `V9RuntimeRetirementSafety`), and V8 concurrent write-drain & `Unload` pre-freeze gate;
 - **Mode 2 `sandproof-branchd` multi-branch isolation**: released-branch `401 Unauthorized` gate,
   constant-time token/header/registration/PID-signal guards, and `root_fd` path/symlink containment.
 
@@ -44,8 +53,12 @@ open Proofs.Properties.Mode2BranchdIsolationSafety
 open Proofs.Properties.SystemRefinement
 open Proofs.Units.CenterCore
 open Proofs.Units.CenterCore.ValidityProof
+open Proofs.Units.CenterService.LifecycleDispatch
+open Proofs.Units.ControllerCore.StateMachine
 open Proofs.Units.ControllerCore.TerminalCleanup
 open Proofs.Units.ControllerService.DeltaBoxGuard
+open Proofs.Units.Protocol.Lifecycle
+open Proofs.Units.SandboxRuntime.RetirementPlan
 
 /-- V1 Center lifecycle version monotonicity & full state/node/tenant/quota/selection validity
 guards (`L3:KernelProved`, retiring the obsolete `.unmodeled` `CenterCore/Validity.lean`). -/
@@ -174,10 +187,217 @@ theorem v9_deltabox_and_cleanup_safety_ok : V9DeltaBoxAndCleanupSafety :=
    decide_bounded_save_exit_kernel_mode_noop_ok,
    decide_bounded_save_exit_active_backing_no_bypass_ok⟩
 
+/-- V3 `sandproof-protocol` lifecycle wire/authority/observation/manifest invariants
+(`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_protocol_lifecycle_safety",
+  uses := [
+    "unit:protocol::lifecycle#incarnation_id_checked_next_spec",
+    "unit:protocol::lifecycle#retention_binding_valid_for_iff",
+    "unit:protocol::lifecycle#expected_accepted_version_spec",
+    "unit:protocol::lifecycle#validate_lifecycle_request_guards",
+    "unit:protocol::lifecycle#validate_accepted_intent_guards",
+    "unit:protocol::lifecycle#is_terminal_result_requires_cleaned_destroy",
+    "unit:protocol::lifecycle#closed_window_matches_iff",
+    "unit:protocol::lifecycle#unload_matches_request_spec",
+    "unit:protocol::lifecycle#facts_match_resumed_lineage_iff",
+    "unit:protocol::lifecycle#facts_match_resumed_renewal_guards",
+    "unit:protocol::lifecycle#resume_observation_guards",
+    "unit:protocol::lifecycle#is_sdk_renewal_guards",
+    "unit:protocol::lifecycle#create_observation_guards",
+    "unit:protocol::lifecycle#manifest_file_and_drive_bounds_spec"
+  ],
+  stack := "pure_lean"]
+def V9ProtocolLifecycleSafety : Prop :=
+  IncarnationIdCheckedNextSpec ∧
+  RetentionBindingValidForIff ∧
+  ExpectedAcceptedVersionSpec ∧
+  ValidateLifecycleRequestGuards ∧
+  ValidateAcceptedIntentGuards ∧
+  IsTerminalResultRequiresCleanedDestroy ∧
+  ClosedWindowMatchesIff ∧
+  UnloadMatchesRequestSpec ∧
+  FactsMatchResumedLineageIff ∧
+  FactsMatchResumedRenewalGuards ∧
+  ResumeObservationGuards ∧
+  IsSdkRenewalGuards ∧
+  CreateObservationGuards ∧
+  ManifestFileAndDriveBoundsSpec
+
+@[qedup.proof of := V9ProtocolLifecycleSafety]
+theorem v9_protocol_lifecycle_safety_ok : V9ProtocolLifecycleSafety :=
+  ⟨incarnation_id_checked_next_spec_ok,
+   retention_binding_valid_for_iff_ok,
+   expected_accepted_version_spec_ok,
+   validate_lifecycle_request_guards_ok,
+   validate_accepted_intent_guards_ok,
+   is_terminal_result_requires_cleaned_destroy_ok,
+   closed_window_matches_iff_ok,
+   unload_matches_request_spec_ok,
+   facts_match_resumed_lineage_iff_ok,
+   facts_match_resumed_renewal_guards_ok,
+   resume_observation_guards_ok,
+   is_sdk_renewal_guards_ok,
+   create_observation_guards_ok,
+   manifest_file_and_drive_bounds_spec_ok⟩
+
+/-- Center orchestration (`sandproof-center-service`) lifecycle dispatch, retry, reconcile,
+and wait-loop routing invariants (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_center_service_dispatch_safety",
+  uses := [
+    "unit:center_service::lifecycle_dispatch#decide_renewal_checkpoint_route_exact",
+    "unit:center_service::lifecycle_dispatch#decide_create_observation_readiness_fail_closed",
+    "unit:center_service::lifecycle_dispatch#decide_create_observation_finalize_iff",
+    "unit:center_service::lifecycle_dispatch#decide_unload_admission_guards",
+    "unit:center_service::lifecycle_dispatch#decide_unload_retry_replay_and_bounds",
+    "unit:center_service::lifecycle_dispatch#decide_query_projection_running_iff",
+    "unit:center_service::lifecycle_dispatch#decide_lifecycle_background_pending_iff",
+    "unit:center_service::lifecycle_dispatch#decide_reconcile_target_routing",
+    "unit:center_service::lifecycle_dispatch#decide_reconcile_unload_observation_iff",
+    "unit:center_service::lifecycle_dispatch#decide_reconcile_terminal_observation_iff",
+    "unit:center_service::lifecycle_dispatch#decide_reconcile_terminal_confirm_iff",
+    "unit:center_service::lifecycle_dispatch#decide_wait_running_step_iff",
+    "unit:center_service::lifecycle_dispatch#decide_wait_terminal_absent_iff",
+    "unit:center_service::lifecycle_dispatch#decide_wait_terminal_present_iff"
+  ],
+  stack := "pure_lean"]
+def V9CenterServiceDispatchSafety : Prop :=
+  DecideRenewalCheckpointRouteExact ∧
+  DecideCreateObservationReadinessFailClosed ∧
+  DecideCreateObservationFinalizeIff ∧
+  DecideUnloadAdmissionGuards ∧
+  DecideUnloadRetryReplayAndBounds ∧
+  DecideQueryProjectionRunningIff ∧
+  DecideLifecycleBackgroundPendingIff ∧
+  DecideReconcileTargetRouting ∧
+  DecideReconcileUnloadObservationIff ∧
+  DecideReconcileTerminalObservationIff ∧
+  DecideReconcileTerminalConfirmIff ∧
+  DecideWaitRunningStepIff ∧
+  DecideWaitTerminalAbsentIff ∧
+  DecideWaitTerminalPresentIff
+
+@[qedup.proof of := V9CenterServiceDispatchSafety]
+theorem v9_center_service_dispatch_safety_ok : V9CenterServiceDispatchSafety :=
+  ⟨decide_renewal_checkpoint_route_exact_ok,
+   decide_create_observation_readiness_fail_closed_ok,
+   decide_create_observation_finalize_iff_ok,
+   decide_unload_admission_guards_ok,
+   decide_unload_retry_replay_and_bounds_ok,
+   decide_query_projection_running_iff_ok,
+   decide_lifecycle_background_pending_iff_ok,
+   decide_reconcile_target_routing_ok,
+   decide_reconcile_unload_observation_iff_ok,
+   decide_reconcile_terminal_observation_iff_ok,
+   decide_reconcile_terminal_confirm_iff_ok,
+   decide_wait_running_step_iff_ok,
+   decide_wait_terminal_absent_iff_ok,
+   decide_wait_terminal_present_iff_ok⟩
+
+/-- V4 `sandbox-controller-core` main state-machine transitions, publication gates, and
+scheduler abort-dispatch guards (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_controller_state_machine_safety",
+  uses := [
+    "unit:controller_core::state_machine#authorized_iff",
+    "unit:controller_core::state_machine#inferred_effect_origin_spec",
+    "unit:controller_core::state_machine#supersede_ready_check_iff",
+    "unit:controller_core::state_machine#begin_pause_transitions_to_pausing",
+    "unit:controller_core::state_machine#begin_kill_sets_revoking_and_closes_authority",
+    "unit:controller_core::state_machine#handle_kill_rejects_destroyed_or_terminal",
+    "unit:controller_core::state_machine#handle_publish_running_contract",
+    "unit:controller_core::state_machine#handle_publish_paused_contract",
+    "unit:controller_core::state_machine#publish_destroyed_closure_guard_rejects_unclosed",
+    "unit:controller_core::state_machine#publish_destroyed_marks_destroyed_terminal_and_closed",
+    "unit:controller_core::state_machine#handle_publish_failure_contract",
+    "unit:controller_core::state_machine#not_current_vm_check_iff",
+    "unit:controller_core::state_machine#not_current_slot_check_iff",
+    "unit:controller_core::state_machine#abort_dispatch_command_allowed_only_permits_abort_commands"
+  ],
+  stack := "pure_lean"]
+def V9ControllerStateMachineSafety : Prop :=
+  AuthorizedIff ∧
+  InferredEffectOriginSpec ∧
+  SupersedeReadyCheckIff ∧
+  BeginPauseTransitionsToPausing ∧
+  BeginKillSetsRevokingAndClosesAuthority ∧
+  HandleKillRejectsDestroyedOrTerminal ∧
+  HandlePublishRunningContract ∧
+  HandlePublishPausedContract ∧
+  PublishDestroyedClosureGuardRejectsUnclosed ∧
+  PublishDestroyedMarksDestroyedTerminalAndClosed ∧
+  HandlePublishFailureContract ∧
+  NotCurrentVmCheckIff ∧
+  NotCurrentSlotCheckIff ∧
+  AbortDispatchCommandAllowedOnlyPermitsAbortCommands
+
+@[qedup.proof of := V9ControllerStateMachineSafety]
+theorem v9_controller_state_machine_safety_ok : V9ControllerStateMachineSafety :=
+  ⟨authorized_iff_ok,
+   inferred_effect_origin_spec_ok,
+   supersede_ready_check_iff_ok,
+   begin_pause_transitions_to_pausing_ok,
+   begin_kill_sets_revoking_and_closes_authority_ok,
+   handle_kill_rejects_destroyed_or_terminal_ok,
+   handle_publish_running_contract_ok,
+   handle_publish_paused_contract_ok,
+   publish_destroyed_closure_guard_rejects_unclosed_ok,
+   publish_destroyed_marks_destroyed_terminal_and_closed_ok,
+   handle_publish_failure_contract_ok,
+   not_current_vm_check_iff_ok,
+   not_current_slot_check_iff_ok,
+   abort_dispatch_command_allowed_only_permits_abort_commands_ok⟩
+
+/-- V6 `sandbox-runtime` physical retirement manifest, birth-identity anti-reuse, claim-dir,
+and observation completeness invariants (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_runtime_retirement_safety",
+  uses := [
+    "unit:sandbox_runtime::retirement_plan#claim_dir_identity_matches_iff",
+    "unit:sandbox_runtime::retirement_plan#retired_file_birth_matches_iff",
+    "unit:sandbox_runtime::retirement_plan#retired_file_entry_valid_iff",
+    "unit:sandbox_runtime::retirement_plan#permits_unlaunched_namespace_absence_iff",
+    "unit:sandbox_runtime::retirement_plan#validate_retirement_manifest_iff",
+    "unit:sandbox_runtime::retirement_plan#retirement_paths_absent_iff",
+    "unit:sandbox_runtime::retirement_plan#namespace_holder_matches_iff",
+    "unit:sandbox_runtime::retirement_plan#retirement_physical_clear_iff",
+    "unit:sandbox_runtime::retirement_plan#retirement_observation_ok_iff",
+    "unit:sandbox_runtime::retirement_plan#permits_released_save_backing_iff",
+    "unit:sandbox_runtime::retirement_plan#checked_record_read_limit_bounds",
+    "unit:sandbox_runtime::retirement_plan#checked_u64_from_usize_bounds"
+  ],
+  stack := "pure_lean"]
+def V9RuntimeRetirementSafety : Prop :=
+  ClaimDirIdentityMatchesIff ∧
+  RetiredFileBirthMatchesIff ∧
+  RetiredFileEntryValidIff ∧
+  PermitsUnlaunchedNamespaceAbsenceIff ∧
+  ValidateRetirementManifestIff ∧
+  RetirementPathsAbsentIff ∧
+  NamespaceHolderMatchesIff ∧
+  RetirementPhysicalClearIff ∧
+  RetirementObservationOkIff ∧
+  PermitsReleasedSaveBackingIff ∧
+  CheckedRecordReadLimitBounds ∧
+  CheckedU64FromUsizeBounds
+
+@[qedup.proof of := V9RuntimeRetirementSafety]
+theorem v9_runtime_retirement_safety_ok : V9RuntimeRetirementSafety :=
+  ⟨claim_dir_identity_matches_iff_ok,
+   retired_file_birth_matches_iff_ok,
+   retired_file_entry_valid_iff_ok,
+   permits_unlaunched_namespace_absence_iff_ok,
+   validate_retirement_manifest_iff_ok,
+   retirement_paths_absent_iff_ok,
+   namespace_holder_matches_iff_ok,
+   retirement_physical_clear_iff_ok,
+   retirement_observation_ok_iff_ok,
+   permits_released_save_backing_iff_ok,
+   checked_record_read_limit_bounds_ok,
+   checked_u64_from_usize_bounds_ok⟩
+
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
-pause/unload/restore (`LC-G1..G4`, M1–M3, V1/V2/V3/V4/V5/V6/V8, DeltaBox kernel-mode guards,
-V4 terminal cleanup, and stuttering refinement trace safety) and Mode 2 `sandproof-branchd`
-multi-branch token/path/process isolation. -/
+pause/unload/restore (`LC-G1..G4`, M1–M3, V1/V2/V3/V4/V5/V6/V8, center dispatch routing,
+protocol invariants, main controller state machine, DeltaBox kernel-mode guards, V4/V6
+terminal cleanup & physical retirement, and stuttering refinement trace safety) and
+Mode 2 `sandproof-branchd` multi-branch token/path/process isolation across 9 verified crates. -/
 @[qedup.property id := "v9_system_composition_master",
   uses := [
     "prop:pause_continue_safety#v9_pause_continue_safety",
@@ -193,7 +413,11 @@ multi-branch token/path/process isolation. -/
     "prop:system_refinement#v9_refinement_core_step_simulates_kernel",
     "prop:system_refinement#v9_refinement_core_trace_safety",
     "prop:system_composition_v9#v9_center_validity_safety",
-    "prop:system_composition_v9#v9_deltabox_and_cleanup_safety"
+    "prop:system_composition_v9#v9_deltabox_and_cleanup_safety",
+    "prop:system_composition_v9#v9_protocol_lifecycle_safety",
+    "prop:system_composition_v9#v9_center_service_dispatch_safety",
+    "prop:system_composition_v9#v9_controller_state_machine_safety",
+    "prop:system_composition_v9#v9_runtime_retirement_safety"
   ],
   stack := "pure_lean"]
 def V9SystemCompositionMaster : Prop :=
@@ -211,7 +435,11 @@ def V9SystemCompositionMaster : Prop :=
   V9RefinementCoreStepSimulatesKernel ∧
   V9RefinementCoreTraceSafety ∧
   V9CenterValiditySafety ∧
-  V9DeltaBoxAndCleanupSafety
+  V9DeltaBoxAndCleanupSafety ∧
+  V9ProtocolLifecycleSafety ∧
+  V9CenterServiceDispatchSafety ∧
+  V9ControllerStateMachineSafety ∧
+  V9RuntimeRetirementSafety
 
 @[qedup.proof of := V9SystemCompositionMaster]
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
@@ -229,6 +457,10 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_refinement_core_step_simulates_kernel_ok,
    v9_refinement_core_trace_safety_ok,
    v9_center_validity_safety_ok,
-   v9_deltabox_and_cleanup_safety_ok⟩
+   v9_deltabox_and_cleanup_safety_ok,
+   v9_protocol_lifecycle_safety_ok,
+   v9_center_service_dispatch_safety_ok,
+   v9_controller_state_machine_safety_ok,
+   v9_runtime_retirement_safety_ok⟩
 
 end Proofs.Properties.SystemCompositionV9

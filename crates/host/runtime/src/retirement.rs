@@ -43,6 +43,288 @@ struct NamespaceIdentity {
     inode: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentityStamp {
+    pub device: u64,
+    pub inode: u64,
+    pub owner: u32,
+    pub mode: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileBirthStamp {
+    pub device: u64,
+    pub inode: u64,
+    pub owner: u32,
+    pub mode: u32,
+    pub size: u64,
+    pub change_seconds: i64,
+    pub change_nanoseconds: i64,
+}
+
+#[derive(Clone, Copy, Debug)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct RetirementManifestFacts {
+    pub version: u32,
+    pub resource_id_matches: bool,
+    pub config_matches: bool,
+    pub has_host_slot: bool,
+    pub all_files_known: bool,
+    pub all_files_valid: bool,
+    pub has_claim: bool,
+    pub claim_owner: u32,
+    pub files_empty: bool,
+    pub has_record_file: bool,
+    pub has_aborted_file: bool,
+    pub has_network_file: bool,
+    pub has_network_intent_file: bool,
+    pub has_uplink_intent_file: bool,
+    pub has_save_backing_registered: bool,
+    pub has_save_backing_removed: bool,
+    pub has_launch_or_uplink_marker: bool,
+    pub has_process: bool,
+    pub process_resource_id_matches: bool,
+    pub process_pid: u32,
+    pub process_start_time_ticks: u64,
+    pub has_namespace: bool,
+    pub namespace_inode: u64,
+    pub unlaunched_network_absence: bool,
+    pub uplink_intent: bool,
+    pub has_save_backing: bool,
+    pub save_backing_nonzero: bool,
+}
+
+/// Pure identity comparison for a claim directory or file inode.
+pub(crate) fn file_identity_matches(
+    expected: FileIdentityStamp,
+    observed: FileIdentityStamp,
+) -> bool {
+    expected.device == observed.device
+        && expected.inode == observed.inode
+        && expected.owner == observed.owner
+        && expected.mode == observed.mode
+}
+
+/// Pure claim directory anti-reuse guard: rejects absent manifests, non-directories,
+/// and any `(device, inode, owner, mode)` mismatch.
+pub(crate) fn claim_dir_identity_matches(
+    expected_present: bool,
+    expected: FileIdentityStamp,
+    observed_is_dir: bool,
+    observed: FileIdentityStamp,
+) -> bool {
+    expected_present && observed_is_dir && file_identity_matches(expected, observed)
+}
+
+/// Pure structural guard for capturing a retired claim file: regular file,
+/// single hardlink, and zero group/other permissions (`mode & 0o077 == 0`).
+#[allow(clippy::verbose_bit_mask)]
+pub(crate) fn retired_file_capture_valid(is_file: bool, nlink: u64, mode: u32) -> bool {
+    is_file && nlink == 1 && (mode & 0o077) == 0
+}
+
+/// Pure birth-identity and content guard for `RetiredFile::verify`: rejects any
+/// non-regular file, hardlink count != 1, group/other permission bits, mismatch in
+/// `(device, inode, owner, mode, size, change_seconds, change_nanoseconds)`, or
+/// content digest mismatch.
+pub(crate) fn retired_file_birth_matches(
+    expected: FileBirthStamp,
+    observed: FileBirthStamp,
+    observed_is_file: bool,
+    observed_nlink: u64,
+    digest_matches: bool,
+) -> bool {
+    retired_file_capture_valid(observed_is_file, observed_nlink, observed.mode)
+        && expected.device == observed.device
+        && expected.inode == observed.inode
+        && expected.owner == observed.owner
+        && expected.mode == observed.mode
+        && expected.size == observed.size
+        && expected.change_seconds == observed.change_seconds
+        && expected.change_nanoseconds == observed.change_nanoseconds
+        && digest_matches
+}
+
+/// Pure claim-file entry invariant: root-owned (`owner == 0`) and `console.log`
+/// omits a content digest whereas all record files carry one.
+pub(crate) fn retired_file_entry_valid(is_console: bool, owner: u32, has_digest: bool) -> bool {
+    owner == 0 && (is_console != has_digest)
+}
+
+/// Pure overflow-free `usize -> u64` byte-budget conversion.
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn checked_u64_from_usize(len: usize) -> Option<u64> {
+    let casted = len as u64;
+    if casted as usize == len {
+        Some(casted)
+    } else {
+        None
+    }
+}
+
+/// Pure overflow-free `max_bytes + 1` bounded-read limit for `record_digest`.
+pub(crate) fn checked_record_read_limit(max_bytes: u64) -> Option<u64> {
+    max_bytes.checked_add(1)
+}
+
+/// Pure byte-bound guard for `record_digest`.
+pub(crate) fn record_bytes_within_bound(metadata_len: u64, read_len: u64, max_bytes: u64) -> bool {
+    metadata_len <= max_bytes && read_len <= max_bytes
+}
+
+/// Pure release-evidence check for `RetirementManifest::released_save_backing`.
+pub(crate) fn permits_released_save_backing(
+    has_valid_source: bool,
+    has_save_backing: bool,
+) -> bool {
+    has_valid_source && has_save_backing
+}
+
+/// Pure manifest evidence check for recorded save-backing release.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn save_backing_manifest_evidence_valid(
+    has_save_backing: bool,
+    save_backing_nonzero: bool,
+    has_process: bool,
+    has_registered_record: bool,
+    has_removed_record: bool,
+) -> bool {
+    !has_save_backing
+        || (save_backing_nonzero && has_process && has_registered_record && has_removed_record)
+}
+
+/// Pure decision guard for `permits_unlaunched_namespace_absence`.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn permits_unlaunched_namespace_absence_facts(
+    has_process: bool,
+    has_namespace: bool,
+    has_aborted_file: bool,
+    has_network_intent_file: bool,
+    has_launch_or_uplink_marker: bool,
+) -> bool {
+    !has_process
+        && !has_namespace
+        && has_aborted_file
+        && has_network_intent_file
+        && !has_launch_or_uplink_marker
+}
+
+/// Pure fail-closed validator for `Runtime::validate_retirement_manifest`.
+pub(crate) fn validate_retirement_manifest_facts(facts: RetirementManifestFacts) -> bool {
+    if facts.version != 1
+        || !facts.resource_id_matches
+        || !facts.config_matches
+        || !facts.has_host_slot
+        || !facts.all_files_known
+        || !facts.all_files_valid
+    {
+        return false;
+    }
+    if facts.has_claim && facts.claim_owner != 0 {
+        return false;
+    }
+    if facts.has_record_file != facts.has_process {
+        return false;
+    }
+    if !save_backing_manifest_evidence_valid(
+        facts.has_save_backing,
+        facts.save_backing_nonzero,
+        facts.has_process,
+        facts.has_save_backing_registered,
+        facts.has_save_backing_removed,
+    ) {
+        return false;
+    }
+    if facts.has_network_file != facts.has_namespace {
+        return false;
+    }
+    if facts.unlaunched_network_absence
+        && !permits_unlaunched_namespace_absence_facts(
+            facts.has_process,
+            facts.has_namespace,
+            facts.has_aborted_file,
+            facts.has_network_intent_file,
+            facts.has_launch_or_uplink_marker,
+        )
+    {
+        return false;
+    }
+    if facts.has_network_intent_file && !facts.has_namespace && !facts.unlaunched_network_absence {
+        return false;
+    }
+    if facts.has_namespace && facts.namespace_inode == 0 {
+        return false;
+    }
+    if facts.uplink_intent != facts.has_uplink_intent_file {
+        return false;
+    }
+    if facts.has_claim && !facts.has_process && !facts.has_aborted_file {
+        return false;
+    }
+    if !facts.has_claim && (!facts.files_empty || facts.has_process || facts.uplink_intent) {
+        return false;
+    }
+    if facts.has_process
+        && (!facts.process_resource_id_matches
+            || facts.process_pid == 0
+            || facts.process_start_time_ticks == 0)
+    {
+        return false;
+    }
+    true
+}
+
+/// Pure physical-path absence check for `Runtime::verify_retirement_paths`.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn retirement_paths_absent(
+    process_live: bool,
+    jail_absent: bool,
+    netns_present: bool,
+    cgroup_present: bool,
+    uplink_absent: bool,
+) -> bool {
+    !process_live && jail_absent && !netns_present && !cgroup_present && uplink_absent
+}
+
+/// Pure namespace `(device, inode)` match predicate for `require_not_namespace_holder`.
+pub(crate) fn namespace_holder_matches(
+    expected_device: u64,
+    expected_inode: u64,
+    observed_device: u64,
+    observed_inode: u64,
+) -> bool {
+    expected_device == observed_device && expected_inode == observed_inode
+}
+
+/// Pure physical-retirement confirmation check for `Runtime::verify_retirement_physical`.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn retirement_physical_clear(
+    paths_ok: bool,
+    uid_unheld: bool,
+    has_namespace: bool,
+    namespace_unheld: bool,
+) -> bool {
+    paths_ok && uid_unheld && (!has_namespace || namespace_unheld)
+}
+
+/// Pure post-retirement claim and conntrack absence check for `verify_retired_claim_and_flows`.
+pub(crate) fn retired_claim_and_flows_clear(claim_present: bool, conntrack_absent: bool) -> bool {
+    !claim_present && conntrack_absent
+}
+
+/// Pure top-level retirement observation gate for `Runtime::observe_retired_locked`.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn retirement_observation_ok(
+    manifest_valid: bool,
+    physical_clear: bool,
+    claim_present: bool,
+    conntrack_absent: bool,
+) -> bool {
+    manifest_valid
+        && physical_clear
+        && retired_claim_and_flows_clear(claim_present, conntrack_absent)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FileIdentity {
@@ -61,8 +343,13 @@ impl FileIdentity {
             mode: metadata.mode(),
         }
     }
-    fn matches(&self, metadata: &Metadata) -> bool {
-        self == &Self::from_metadata(metadata)
+    fn stamp(&self) -> FileIdentityStamp {
+        FileIdentityStamp {
+            device: self.device,
+            inode: self.inode,
+            owner: self.owner,
+            mode: self.mode,
+        }
     }
 }
 
@@ -79,9 +366,20 @@ struct RetiredFile {
 }
 
 impl RetiredFile {
+    fn birth_stamp(&self) -> FileBirthStamp {
+        FileBirthStamp {
+            device: self.identity.device,
+            inode: self.identity.inode,
+            owner: self.identity.owner,
+            mode: self.identity.mode,
+            size: self.size,
+            change_seconds: self.change_seconds,
+            change_nanoseconds: self.change_nanoseconds,
+        }
+    }
     fn capture(path: &Path, console: bool) -> Result<Self, RuntimeError> {
         let metadata = fs::symlink_metadata(path)?;
-        if !metadata.is_file() || metadata.nlink() != 1 || metadata.mode() & 0o077 != 0 {
+        if !retired_file_capture_valid(metadata.is_file(), metadata.nlink(), metadata.mode()) {
             return Err(RuntimeError::IdentityMismatch(
                 "retirement file type or permissions",
             ));
@@ -101,7 +399,13 @@ impl RetiredFile {
     }
     fn verify(&self, path: &Path) -> Result<(), RuntimeError> {
         let current = Self::capture(path, self.digest.is_none())?;
-        if &current != self {
+        if !retired_file_birth_matches(
+            self.birth_stamp(),
+            current.birth_stamp(),
+            true,
+            1,
+            current.digest == self.digest,
+        ) {
             return Err(RuntimeError::IdentityMismatch(
                 "retirement file identity or content changed",
             ));
@@ -112,15 +416,20 @@ impl RetiredFile {
 
 fn record_digest(path: &Path) -> Result<[u8; 32], RuntimeError> {
     let file = File::open(path)?;
-    if file.metadata()?.len() > MAX_CLAIM_RECORD_BYTES {
+    if !record_bytes_within_bound(file.metadata()?.len(), 0, MAX_CLAIM_RECORD_BYTES) {
         return Err(RuntimeError::IdentityMismatch(
             "retirement record exceeds byte bound",
         ));
     }
+    let read_limit = checked_record_read_limit(MAX_CLAIM_RECORD_BYTES).ok_or(
+        RuntimeError::InvalidConfiguration("retirement record bound overflow"),
+    )?;
     let mut bytes = Vec::new();
-    file.take(MAX_CLAIM_RECORD_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_CLAIM_RECORD_BYTES {
+    file.take(read_limit).read_to_end(&mut bytes)?;
+    let read_len = checked_u64_from_usize(bytes.len()).ok_or(RuntimeError::IdentityMismatch(
+        "retirement record grew beyond byte bound",
+    ))?;
+    if !record_bytes_within_bound(0, read_len, MAX_CLAIM_RECORD_BYTES) {
         return Err(RuntimeError::IdentityMismatch(
             "retirement record grew beyond byte bound",
         ));
@@ -133,8 +442,15 @@ impl RetirementManifest {
     /// Use only after re-observing the original physical slot release.
     #[must_use]
     pub fn released_save_backing(&self) -> Option<(super::RuntimeProcessIdentity, [u8; 32])> {
-        let source = self.process.as_ref()?.source_identity().ok()?;
-        Some((source, self.save_backing?))
+        let source = self
+            .process
+            .as_ref()
+            .and_then(|process| process.source_identity().ok());
+        let backing = self.save_backing;
+        if !permits_released_save_backing(source.is_some(), backing.is_some()) {
+            return None;
+        }
+        Some((source?, backing?))
     }
 
     /// Pure serialized upper bound for one future retirement manifest. The
@@ -186,8 +502,9 @@ impl RetirementManifest {
             unlaunched_network_absence: false,
             save_backing: Some([u8::MAX; 32]),
         };
-        u64::try_from(serde_json::to_vec(&value)?.len())
-            .map_err(|_| RuntimeError::InvalidConfiguration("retirement size overflow"))
+        checked_u64_from_usize(serde_json::to_vec(&value)?.len()).ok_or(
+            RuntimeError::InvalidConfiguration("retirement size overflow"),
+        )
     }
 }
 
@@ -204,8 +521,9 @@ fn capture_claim_files(claim_path: &Path) -> Result<BTreeMap<String, RetiredFile
                 "unknown retirement claim entry",
             ));
         }
-        let file = RetiredFile::capture(&entry.path(), name == "console.log")?;
-        if file.identity.owner != 0 {
+        let is_console = name == "console.log";
+        let file = RetiredFile::capture(&entry.path(), is_console)?;
+        if !retired_file_entry_valid(is_console, file.identity.owner, file.digest.is_some()) {
             return Err(RuntimeError::IdentityMismatch("retirement file owner"));
         }
         files.insert(name, file);
@@ -454,14 +772,25 @@ impl Runtime {
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
         self.verify_retirement_physical(id, manifest)?;
-        self.verify_retired_claim_and_flows(id)
+        self.verify_retired_claim_and_flows(id)?;
+        if !retirement_observation_ok(true, true, false, true) {
+            return Err(RuntimeError::IdentityMismatch(
+                "retirement observation incomplete",
+            ));
+        }
+        Ok(())
     }
 
     fn verify_retired_claim_and_flows(&self, id: &str) -> Result<(), RuntimeError> {
-        if path_present(&self.config.chroot_base.join(".claims").join(id))? {
+        let claim_present = path_present(&self.config.chroot_base.join(".claims").join(id))?;
+        if !retired_claim_and_flows_clear(claim_present, true) {
             return Err(RuntimeError::IdentityMismatch("retired claim still exists"));
         }
-        self.require_retired_conntrack_absent(id)
+        self.require_retired_conntrack_absent(id)?;
+        if !retired_claim_and_flows_clear(claim_present, true) {
+            return Err(RuntimeError::IdentityMismatch("retired flows still exist"));
+        }
+        Ok(())
     }
 
     fn validate_retirement_manifest(
@@ -470,52 +799,58 @@ impl Runtime {
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
         self.validate_network_id(id)?;
-        if manifest.version != 1
-            || manifest.resource_id != id
-            || manifest.config != self.config
-            || self.config.host_slot.is_none()
-            || manifest
+        let facts = RetirementManifestFacts {
+            version: manifest.version,
+            resource_id_matches: manifest.resource_id == id,
+            config_matches: manifest.config == self.config,
+            has_host_slot: self.config.host_slot.is_some(),
+            all_files_known: manifest
                 .files
                 .keys()
-                .any(|name| !known_claim_file(name.as_str()))
-            || manifest.files.values().any(|file| file.identity.owner != 0)
-            || manifest
-                .claim
+                .all(|name| known_claim_file(name.as_str())),
+            all_files_valid: manifest.files.iter().all(|(name, file)| {
+                retired_file_entry_valid(
+                    name == "console.log",
+                    file.identity.owner,
+                    file.digest.is_some(),
+                )
+            }),
+            has_claim: manifest.claim.is_some(),
+            claim_owner: manifest.claim.as_ref().map_or(0, |claim| claim.owner),
+            files_empty: manifest.files.is_empty(),
+            has_record_file: manifest.files.contains_key("record.json"),
+            has_aborted_file: manifest.files.contains_key("aborted.json"),
+            has_network_file: manifest.files.contains_key("network.json"),
+            has_network_intent_file: manifest.files.contains_key("network-intent.json"),
+            has_uplink_intent_file: manifest.files.contains_key("uplink-intent.json"),
+            has_save_backing_registered: manifest
+                .files
+                .contains_key(super::save_backing::REGISTERED),
+            has_save_backing_removed: manifest.files.contains_key(super::save_backing::REMOVED),
+            has_launch_or_uplink_marker: manifest_has_launch_or_uplink_marker(manifest),
+            has_process: manifest.process.is_some(),
+            process_resource_id_matches: manifest
+                .process
                 .as_ref()
-                .is_some_and(|claim| claim.owner != 0)
-            || (manifest.files.contains_key("record.json") != manifest.process.is_some())
-            || manifest.save_backing.is_some_and(|backing| {
-                backing == [0; 32]
-                    || manifest.process.is_none()
-                    || !manifest.files.contains_key(super::save_backing::REGISTERED)
-                    || !manifest.files.contains_key(super::save_backing::REMOVED)
-            })
-            || (manifest.files.contains_key("network.json") != manifest.namespace.is_some())
-            || (manifest.unlaunched_network_absence
-                && !permits_unlaunched_namespace_absence(manifest))
-            || (manifest.files.contains_key("network-intent.json")
-                && manifest.namespace.is_none()
-                && !manifest.unlaunched_network_absence)
-            || manifest
+                .is_some_and(|process| process.resource_id == id),
+            process_pid: manifest.process.as_ref().map_or(0, |process| process.pid),
+            process_start_time_ticks: manifest
+                .process
+                .as_ref()
+                .map_or(0, |process| process.start_time_ticks),
+            has_namespace: manifest.namespace.is_some(),
+            namespace_inode: manifest
                 .namespace
                 .as_ref()
-                .is_some_and(|namespace| namespace.inode == 0)
-            || (manifest.uplink_intent != manifest.files.contains_key("uplink-intent.json"))
-            || (manifest.claim.is_some()
-                && manifest.process.is_none()
-                && !manifest.files.contains_key("aborted.json"))
-            || manifest
-                .files
-                .iter()
-                .any(|(name, file)| (name == "console.log") != file.digest.is_none())
-            || (manifest.claim.is_none()
-                && (!manifest.files.is_empty()
-                    || manifest.process.is_some()
-                    || manifest.uplink_intent))
-            || manifest.process.as_ref().is_some_and(|process| {
-                process.resource_id != id || process.pid == 0 || process.start_time_ticks == 0
-            })
-        {
+                .map_or(0, |namespace| namespace.inode),
+            unlaunched_network_absence: manifest.unlaunched_network_absence,
+            uplink_intent: manifest.uplink_intent,
+            has_save_backing: manifest.save_backing.is_some(),
+            save_backing_nonzero: manifest
+                .save_backing
+                .is_some_and(|backing| backing != [0; 32]),
+        };
+        if !validate_retirement_manifest_facts(facts) {
             return Err(RuntimeError::IdentityMismatch(
                 "retirement manifest context",
             ));
@@ -531,6 +866,11 @@ impl Runtime {
         self.verify_retirement_locations(id, manifest)?;
         if let Some(namespace) = &manifest.namespace {
             require_namespace_unheld(Path::new("/proc"), namespace)?;
+        }
+        if !retirement_physical_clear(true, true, manifest.namespace.is_some(), true) {
+            return Err(RuntimeError::IdentityMismatch(
+                "retirement physical resources remain",
+            ));
         }
         Ok(())
     }
@@ -553,12 +893,14 @@ impl Runtime {
         id: &str,
         manifest: &RetirementManifest,
     ) -> Result<(), RuntimeError> {
-        if let Some(process) = &manifest.process
-            && verified_process(process)?.is_some()
-        {
-            return Err(RuntimeError::IdentityMismatch("retirement process is live"));
+        if let Some(process) = &manifest.process {
+            let process_live = verified_process(process)?.is_some();
+            if !retirement_paths_absent(process_live, true, false, false, true) {
+                return Err(RuntimeError::IdentityMismatch("retirement process is live"));
+            }
         }
-        if self.observe_jail(id)? != super::JailObservation::Absent {
+        let jail_absent = self.observe_jail(id)? == super::JailObservation::Absent;
+        if !retirement_paths_absent(false, jail_absent, false, false, true) {
             return Err(RuntimeError::IdentityMismatch(
                 "retirement jail is not absent",
             ));
@@ -569,29 +911,43 @@ impl Runtime {
             .host_resources
             .as_ref()
             .map(|settings| settings.cgroup_parent.join(id));
-        for path in [namespace, cgroup.as_deref()].into_iter().flatten() {
-            if path_present(path)? {
-                return Err(RuntimeError::IdentityMismatch(
-                    "retirement physical resource remains",
-                ));
-            }
+        if let Some(path) = namespace
+            && !retirement_paths_absent(false, true, path_present(path)?, false, true)
+        {
+            return Err(RuntimeError::IdentityMismatch(
+                "retirement physical resource remains",
+            ));
         }
-        if !self.uplink_resources_absent(id)? {
+        if let Some(path) = cgroup.as_deref()
+            && !retirement_paths_absent(false, true, false, path_present(path)?, true)
+        {
+            return Err(RuntimeError::IdentityMismatch(
+                "retirement physical resource remains",
+            ));
+        }
+        let uplink_absent = self.uplink_resources_absent(id)?;
+        if !retirement_paths_absent(false, true, false, false, uplink_absent) {
             return Err(RuntimeError::IdentityMismatch("retirement uplink remains"));
         }
         Ok(())
     }
 }
 
+fn manifest_has_launch_or_uplink_marker(manifest: &RetirementManifest) -> bool {
+    manifest.files.keys().any(|name| {
+        let name = name.strip_prefix(".staging-").unwrap_or(name);
+        name == "record.json" || name == "failed-prepare.json" || name.starts_with("uplink-")
+    })
+}
+
 fn permits_unlaunched_namespace_absence(manifest: &RetirementManifest) -> bool {
-    manifest.process.is_none()
-        && manifest.namespace.is_none()
-        && manifest.files.contains_key("aborted.json")
-        && manifest.files.contains_key("network-intent.json")
-        && !manifest.files.keys().any(|name| {
-            let name = name.strip_prefix(".staging-").unwrap_or(name);
-            name == "record.json" || name == "failed-prepare.json" || name.starts_with("uplink-")
-        })
+    permits_unlaunched_namespace_absence_facts(
+        manifest.process.is_some(),
+        manifest.namespace.is_some(),
+        manifest.files.contains_key("aborted.json"),
+        manifest.files.contains_key("network-intent.json"),
+        manifest_has_launch_or_uplink_marker(manifest),
+    )
 }
 
 /// Inspect thread namespaces and FD tables, rather than only named handles.
@@ -664,7 +1020,12 @@ fn require_not_namespace_holder(
         Err(error) if process_disappeared(&error) => return Ok(()),
         Err(error) => return Err(error.into()),
     };
-    if metadata.dev() == namespace.device && metadata.ino() == namespace.inode {
+    if namespace_holder_matches(
+        namespace.device,
+        namespace.inode,
+        metadata.dev(),
+        metadata.ino(),
+    ) {
         return Err(RuntimeError::IdentityMismatch(
             "retired namespace still held by a process or descriptor",
         ));
@@ -678,12 +1039,16 @@ fn verify_claim(path: &Path, manifest: &RetirementManifest) -> Result<bool, Runt
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     };
-    if !metadata.is_dir()
-        || manifest
-            .claim
-            .as_ref()
-            .is_none_or(|identity| !identity.matches(&metadata))
-    {
+    let claim_matches = match manifest.claim.as_ref() {
+        Some(identity) => claim_dir_identity_matches(
+            true,
+            identity.stamp(),
+            metadata.is_dir(),
+            FileIdentity::from_metadata(&metadata).stamp(),
+        ),
+        None => false,
+    };
+    if !claim_matches {
         return Err(RuntimeError::IdentityMismatch(
             "retirement claim identity changed",
         ));

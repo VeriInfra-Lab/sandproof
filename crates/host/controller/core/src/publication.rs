@@ -152,29 +152,35 @@ pub(crate) fn indexed_stops_succeeded(world: &World, sandbox: SandboxId) -> bool
 }
 
 fn planned_vms_stopped(world: &World, sandbox: SandboxId, plan: &crate::OperationPlan) -> bool {
-    for vm_id in &plan.stop_vms {
-        let Some(vm) = world.vms.get(vm_id) else {
+    let mut cursor = 0;
+    while cursor < plan.stop_vms.len() {
+        let vm_id = plan.stop_vms[cursor];
+        let Some(vm) = world.vms.get(&vm_id) else {
             return false;
         };
         if vm.sandbox != sandbox
             || vm.generation != plan.generation
             || !matches!(vm.status, VmStatus::Stopped | VmStatus::Reclaimed)
-            || !vm_has_stop_receipt(world, sandbox, plan.generation, *vm_id)
+            || !vm_has_stop_receipt(world, sandbox, plan.generation, vm_id)
         {
             return false;
         }
+        cursor += 1;
     }
     true
 }
 
 fn planned_slots_inactive(world: &World, sandbox: SandboxId, plan: &crate::OperationPlan) -> bool {
-    for slot_id in &plan.close_slots {
-        let Some(slot) = world.net_slots.get(slot_id) else {
+    let mut cursor = 0;
+    while cursor < plan.close_slots.len() {
+        let slot_id = plan.close_slots[cursor];
+        let Some(slot) = world.net_slots.get(&slot_id) else {
             return false;
         };
         if slot.sandbox != sandbox || slot.generation != plan.generation || slot.active {
             return false;
         }
+        cursor += 1;
     }
     true
 }
@@ -206,7 +212,7 @@ fn update_operation_result(
     }
 }
 
-fn publish_running(
+pub(crate) fn publish_running(
     world: &World,
     sandbox: SandboxId,
     record: &SandboxRecord,
@@ -248,7 +254,7 @@ fn publish_running(
     next
 }
 
-fn publish_paused(
+pub(crate) fn publish_paused(
     world: &World,
     sandbox: SandboxId,
     record: &SandboxRecord,
@@ -280,7 +286,11 @@ fn publish_paused(
     next
 }
 
-fn publish_destroyed(world: &World, sandbox: SandboxId, record: &SandboxRecord) -> World {
+pub(crate) fn publish_destroyed(
+    world: &World,
+    sandbox: SandboxId,
+    record: &SandboxRecord,
+) -> World {
     let mut next = world.clone();
     let mut destroyed = record.clone();
     destroyed.phase = Phase::Destroyed;
@@ -300,7 +310,7 @@ fn publish_destroyed(world: &World, sandbox: SandboxId, record: &SandboxRecord) 
     next
 }
 
-fn publish_failure(
+pub(crate) fn publish_failure(
     world: &World,
     sandbox: SandboxId,
     record: &SandboxRecord,
@@ -605,6 +615,39 @@ const fn recoverable_operation_kind(kind: OperationKind) -> bool {
     }
 }
 
+pub(crate) fn publish_destroyed_closure_guard(
+    world: &World,
+    sandbox: SandboxId,
+    record: &SandboxRecord,
+) -> Result<(), PublicationReject> {
+    if !indexed_vms_closed(world, sandbox) {
+        return Err(PublicationReject::ResourcesNotClosed);
+    }
+    if !indexed_stops_succeeded(world, sandbox) {
+        return Err(PublicationReject::StopReceiptsMissing);
+    }
+    if !indexed_slots_closed(world, sandbox) {
+        return Err(PublicationReject::ResourcesNotClosed);
+    }
+    let Some(operation) = record.current_operation else {
+        return Err(PublicationReject::OperationUnavailable);
+    };
+    if operation.kind != OperationKind::Kill {
+        return Err(PublicationReject::WrongOperationKind);
+    }
+    if !operation_pending_or_unknown(operation.status) {
+        return Err(PublicationReject::WrongOperationStatus);
+    }
+    let key = operation_key(sandbox, operation.id);
+    let Some(ledger) = world.operations.get(&key) else {
+        return Err(PublicationReject::OperationUnavailable);
+    };
+    if ledger.sandbox != sandbox || ledger.operation != operation || ledger.result.is_some() {
+        return Err(PublicationReject::LedgerMismatch);
+    }
+    Ok(())
+}
+
 /// Publish terminal success only after the terminal fence, every planned stop,
 /// and every indexed resource closure are durably visible.
 ///
@@ -645,31 +688,7 @@ pub fn handle_publish_destroyed(
             return Err(PublicationReject::PrerequisiteNotSucceeded);
         }
     }
-    if !indexed_vms_closed(world, sandbox) {
-        return Err(PublicationReject::ResourcesNotClosed);
-    }
-    if !indexed_stops_succeeded(world, sandbox) {
-        return Err(PublicationReject::StopReceiptsMissing);
-    }
-    if !indexed_slots_closed(world, sandbox) {
-        return Err(PublicationReject::ResourcesNotClosed);
-    }
-    let Some(operation) = record.current_operation else {
-        return Err(PublicationReject::OperationUnavailable);
-    };
-    if operation.kind != OperationKind::Kill {
-        return Err(PublicationReject::WrongOperationKind);
-    }
-    if !operation_pending_or_unknown(operation.status) {
-        return Err(PublicationReject::WrongOperationStatus);
-    }
-    let key = operation_key(sandbox, operation.id);
-    let Some(ledger) = world.operations.get(&key) else {
-        return Err(PublicationReject::OperationUnavailable);
-    };
-    if ledger.sandbox != sandbox || ledger.operation != operation || ledger.result.is_some() {
-        return Err(PublicationReject::LedgerMismatch);
-    }
+    publish_destroyed_closure_guard(world, sandbox, record)?;
     Ok(PublicationDecision {
         event: PublicationEvent::PublishDestroyed(sandbox),
         next: publish_destroyed(world, sandbox, record),

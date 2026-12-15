@@ -1,7 +1,42 @@
 //! Exact confirmation of one SDK renewal result. This value is not a fresh
 //! observation, an extension, a terminal result or permission to release work.
-use super::{AcceptedLifecycleIntent, LifecycleOperation};
+use super::request::LifecycleOperationKind;
+use super::{
+    AcceptedLifecycleIntent, ExpectedSession, LifecycleOperation, RequestWindowId, RetentionBinding,
+};
 use serde::{Deserialize, Serialize};
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn is_sdk_renewal_fields(
+    key_window: RequestWindowId,
+    accepted_version: u64,
+    expected: ExpectedSession,
+    center_deployment_matches_node: bool,
+    retention: RetentionBinding,
+    request_valid: bool,
+    op_kind: LifecycleOperationKind,
+    end_at_ms: i64,
+    extend_only: bool,
+    effective_end_at_ms: i64,
+) -> bool {
+    if key_window.get() != 2
+        || accepted_version < 2
+        || super::authority::expected_accepted_version(expected) != Some(accepted_version)
+        || !center_deployment_matches_node
+        || !retention.valid_for(4096)
+        || !request_valid
+        || !matches!(op_kind, LifecycleOperationKind::Renew)
+    {
+        return false;
+    }
+    end_at_ms >= 0
+        && effective_end_at_ms >= 0
+        && if extend_only {
+            effective_end_at_ms >= end_at_ms
+        } else {
+            effective_end_at_ms == end_at_ms
+        }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,34 +50,30 @@ impl RenewalConfirmation {
     #[must_use]
     pub fn is_sdk_renewal(&self) -> bool {
         let intent = &self.request;
-        if intent.request.binding.key.window.get() != 2
-            || intent.accepted_version < 2
-            || intent.accepted_version_for_request() != Some(intent.accepted_version)
-            || intent.center.deployment != intent.request.binding.node.deployment_id
-            || !intent.retention.valid_for(4096)
-            || intent
-                .request
-                .validate(&intent.request.binding.node)
-                .is_err()
-        {
-            return false;
-        }
-        match intent.request.operation {
+        let (op_kind, _, _, _) = intent.request.validation_inputs();
+        let (end_at_ms, extend_only) = match intent.request.operation {
             LifecycleOperation::Renew {
                 end_at_ms,
                 extend_only,
                 ..
-            } => {
-                end_at_ms >= 0
-                    && self.effective_end_at_ms >= 0
-                    && if extend_only {
-                        self.effective_end_at_ms >= end_at_ms
-                    } else {
-                        self.effective_end_at_ms == end_at_ms
-                    }
-            }
-            _ => false,
-        }
+            } => (end_at_ms, extend_only),
+            _ => (0, false),
+        };
+        is_sdk_renewal_fields(
+            intent.request.binding.key.window,
+            intent.accepted_version,
+            intent.request.binding.expected,
+            intent.center.deployment == intent.request.binding.node.deployment_id,
+            intent.retention,
+            intent
+                .request
+                .validate(&intent.request.binding.node)
+                .is_ok(),
+            op_kind,
+            end_at_ms,
+            extend_only,
+            self.effective_end_at_ms,
+        )
     }
 
     #[must_use]

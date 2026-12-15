@@ -4,6 +4,17 @@ use crate::application::authority_error;
 use crate::application::diagnostics::{
     self, Failure as DiagnosticFailure, Stage as DiagnosticStage,
 };
+use crate::lifecycle_policy::{
+    AuthoritySaveOutcome, CreateObservationFinalizeDecision, CreateObservationReadinessDecision,
+    CreateReadinessKind, LifecyclePhaseKind, ReconcileOperationKind, ReconcileTarget,
+    RenewalCheckpointRouteDecision, TerminalConfirmDecision, TerminalObserveDecision,
+    UnloadObserveDecision, WaitRunningDecision, WaitTerminalDecision,
+    decide_create_observation_finalize, decide_create_observation_readiness,
+    decide_reconcile_target, decide_reconcile_terminal_confirm,
+    decide_reconcile_terminal_observation, decide_reconcile_unload_observation,
+    decide_renewal_checkpoint_route, decide_wait_running_step, decide_wait_terminal_absent,
+    decide_wait_terminal_present,
+};
 use crate::public_snapshot::{checkpoint_fenced, restored_fenced};
 use crate::{
     AuthorityPort, CenterApplication, HostPort, NodeObservationPolicy, RenewalCheckpointView,
@@ -60,7 +71,11 @@ fn renewal_checkpoint_route(
     current: &AcceptedLifecycleIntent,
 ) -> Result<Option<RestoreRouteIdentity>, CurrentObservationError> {
     let LifecycleOperation::Renew { incarnation, .. } = current.request.operation else {
-        return Ok(None);
+        return match decide_renewal_checkpoint_route(false, 0, false) {
+            RenewalCheckpointRouteDecision::UseOrdinaryListener => Ok(None),
+            RenewalCheckpointRouteDecision::UseSelectedRoute
+            | RenewalCheckpointRouteDecision::Pending => Err(CurrentObservationError::Pending),
+        };
     };
     let binding = &current.request.binding;
     let identity = LifecycleAccessIdentity {
@@ -78,12 +93,21 @@ fn renewal_checkpoint_route(
             && !restored_fenced(&view.fences, route)
     });
     let route = candidates.next().cloned();
-    if candidates.next().is_some()
-        || (route.is_none() && checkpoint_fenced(&view.fences, &identity, None))
-    {
-        return Err(CurrentObservationError::Pending);
+    let matching_unfenced_routes = match (&route, candidates.next().is_some()) {
+        (None, _) => 0,
+        (Some(_), false) => 1,
+        (Some(_), true) => 2,
+    };
+    let checkpoint_is_fenced = if matching_unfenced_routes == 0 {
+        checkpoint_fenced(&view.fences, &identity, None)
+    } else {
+        false
+    };
+    match decide_renewal_checkpoint_route(true, matching_unfenced_routes, checkpoint_is_fenced) {
+        RenewalCheckpointRouteDecision::UseOrdinaryListener => Ok(None),
+        RenewalCheckpointRouteDecision::UseSelectedRoute => Ok(route),
+        RenewalCheckpointRouteDecision::Pending => Err(CurrentObservationError::Pending),
     }
-    Ok(route)
 }
 
 impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
@@ -143,56 +167,133 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         }
         .map_err(CurrentObservationError::Host)?;
         let after = self.now().map_err(CurrentObservationError::Shared)?;
-        if after < before {
-            return Err(CurrentObservationError::Shared(PortError::OutcomeUnknown));
+        let deadline_ok = if after < before {
+            true
+        } else {
+            time_left(deadline).is_ok()
+        };
+        let readiness_kind = match &view.readiness {
+            CurrentCreateReadiness::Observed { .. } => CreateReadinessKind::Observed,
+            CurrentCreateReadiness::Refused { .. } => CreateReadinessKind::Refused,
+            CurrentCreateReadiness::Pending => CreateReadinessKind::Pending,
+            CurrentCreateReadiness::NotCurrent => CreateReadinessKind::NotCurrent,
+            CurrentCreateReadiness::NotRunning => CreateReadinessKind::NotRunning,
+            CurrentCreateReadiness::Expired => CreateReadinessKind::Expired,
+        };
+        match decide_create_observation_readiness(
+            before,
+            after,
+            deadline_ok,
+            view.matches_request(original),
+            view.current_request == *intent,
+            readiness_kind,
+        ) {
+            CreateObservationReadinessDecision::FailClockRegression => {
+                return Err(CurrentObservationError::Shared(PortError::OutcomeUnknown));
+            }
+            CreateObservationReadinessDecision::TimedOut => {
+                return Err(CurrentObservationError::Deadline);
+            }
+            CreateObservationReadinessDecision::Superseded => {
+                return Err(CurrentObservationError::Superseded);
+            }
+            CreateObservationReadinessDecision::AcceptRefused => return Ok(view),
+            CreateObservationReadinessDecision::Pending => {
+                diagnostics::emit(
+                    DiagnosticStage::CreateObservationPending,
+                    DiagnosticFailure::Port(PortError::Busy),
+                );
+                return Err(CurrentObservationError::Pending);
+            }
+            CreateObservationReadinessDecision::HostBusy => {
+                let rejection = match &view.readiness {
+                    CurrentCreateReadiness::NotCurrent => {
+                        DiagnosticStage::CreateObservationNotCurrent
+                    }
+                    CurrentCreateReadiness::NotRunning => {
+                        DiagnosticStage::CreateObservationNotRunning
+                    }
+                    CurrentCreateReadiness::Expired => DiagnosticStage::CreateObservationExpired,
+                    _ => DiagnosticStage::CreateObservationPending,
+                };
+                diagnostics::emit(rejection, DiagnosticFailure::Port(PortError::Busy));
+                return Err(CurrentObservationError::Host(PortError::Busy));
+            }
+            CreateObservationReadinessDecision::ProceedToFinalize => {}
         }
-        time_left(deadline).map_err(|_| CurrentObservationError::Deadline)?;
-        if !view.matches_request(original) || view.current_request != *intent {
-            return Err(CurrentObservationError::Superseded);
-        }
-        if matches!(view.readiness, CurrentCreateReadiness::Refused { .. }) {
-            return Ok(view);
-        }
+        self.finalize_create_observation(
+            intent,
+            deadline,
+            policy,
+            before,
+            after,
+            checkpoint.is_some(),
+            checkpoint_route.as_ref(),
+            view,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_create_observation(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        deadline: Instant,
+        policy: NodeObservationPolicy,
+        before: u64,
+        after: u64,
+        checkpoint_required: bool,
+        checkpoint_route: Option<&RestoreRouteIdentity>,
+        view: CreateObservation,
+    ) -> Result<CreateObservation, CurrentObservationError> {
         let CurrentCreateReadiness::Observed { facts } = &view.readiness else {
-            let rejection = match &view.readiness {
-                CurrentCreateReadiness::NotCurrent => DiagnosticStage::CreateObservationNotCurrent,
-                CurrentCreateReadiness::NotRunning => DiagnosticStage::CreateObservationNotRunning,
-                CurrentCreateReadiness::Expired => DiagnosticStage::CreateObservationExpired,
-                _ => DiagnosticStage::CreateObservationPending,
-            };
-            diagnostics::emit(rejection, DiagnosticFailure::Port(PortError::Busy));
-            return Err(
-                if matches!(view.readiness, CurrentCreateReadiness::Pending) {
-                    CurrentObservationError::Pending
-                } else {
-                    CurrentObservationError::Host(PortError::Busy)
-                },
-            );
+            return Err(CurrentObservationError::Host(PortError::Busy));
         };
         // A checkpoint-enabled original can gain a fence or a selected
         // route during the detached probe. Check its actual current identity even
         // when the probe started on the ordinary listener.
-        if checkpoint.is_some() {
-            let (state, current) = self.renewal_observation_snapshot()?;
-            original_create(&state, intent)?;
-            let current = current.ok_or(CurrentObservationError::Superseded)?;
-            if renewal_checkpoint_route(&current, intent)? != checkpoint_route {
-                return Err(CurrentObservationError::Superseded);
-            }
-            time_left(deadline).map_err(|_| CurrentObservationError::Deadline)?;
-        }
-        if policy
+        let (checkpoint_snapshot_present, checkpoint_route_matches, checkpoint_deadline_ok) =
+            if checkpoint_required {
+                let (state, current) = self.renewal_observation_snapshot()?;
+                original_create(&state, intent)?;
+                let Some(current) = current else {
+                    return Err(CurrentObservationError::Superseded);
+                };
+                let route_matches =
+                    renewal_checkpoint_route(&current, intent)?.as_ref() == checkpoint_route;
+                let deadline_ok = if route_matches {
+                    time_left(deadline).is_ok()
+                } else {
+                    true
+                };
+                (true, route_matches, deadline_ok)
+            } else {
+                (true, true, true)
+            };
+        let policy_healthy = policy
             .healthy_until(before, after, facts.observed_at_ms)
-            .is_none()
-            || after >= facts.end_at_ms
-        {
-            diagnostics::emit(
-                DiagnosticStage::CreateObservationTimeRejected,
-                DiagnosticFailure::Port(PortError::Busy),
-            );
-            return Err(CurrentObservationError::Host(PortError::Busy));
+            .is_some();
+        match decide_create_observation_finalize(
+            checkpoint_required,
+            checkpoint_snapshot_present,
+            checkpoint_route_matches,
+            checkpoint_deadline_ok,
+            policy_healthy,
+            after,
+            facts.end_at_ms,
+        ) {
+            CreateObservationFinalizeDecision::AcceptObserved => Ok(view),
+            CreateObservationFinalizeDecision::Superseded => {
+                Err(CurrentObservationError::Superseded)
+            }
+            CreateObservationFinalizeDecision::TimedOut => Err(CurrentObservationError::Deadline),
+            CreateObservationFinalizeDecision::HostBusy => {
+                diagnostics::emit(
+                    DiagnosticStage::CreateObservationTimeRejected,
+                    DiagnosticFailure::Port(PortError::Busy),
+                );
+                Err(CurrentObservationError::Host(PortError::Busy))
+            }
         }
-        Ok(view)
     }
 
     fn renewal_observation_snapshot(
@@ -293,17 +394,45 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .operations()
                 .last()
                 .ok_or(PortError::OutcomeUnknown)?;
-            if current.intent() != intent || record.terminating() {
-                return Err(PortError::OutcomeUnknown);
-            }
-            if observed && record.phase() == SessionPhase::Running {
-                let facts = current.running().ok_or(PortError::OutcomeUnknown)?;
-                if self.now()? < facts.end_at_ms {
-                    time_left(deadline)?;
-                    return Ok(());
+            let intent_matches = current.intent() == intent;
+            let is_terminating = record.terminating();
+            let phase = lifecycle_phase_kind(record.phase());
+            let (has_running_facts, now_ms, end_at_ms, post_deadline_ok) = if intent_matches
+                && !is_terminating
+                && observed
+                && record.phase() == SessionPhase::Running
+            {
+                match current.running() {
+                    Some(facts) => {
+                        let now_ms = self.now()?;
+                        let post_deadline_ok = if now_ms < facts.end_at_ms {
+                            time_left(deadline).is_ok()
+                        } else {
+                            true
+                        };
+                        (true, now_ms, facts.end_at_ms, post_deadline_ok)
+                    }
+                    None => (false, 0, 0, true),
+                }
+            } else {
+                (false, 0, 0, true)
+            };
+            match decide_wait_running_step(
+                intent_matches,
+                is_terminating,
+                observed,
+                phase,
+                has_running_facts,
+                now_ms,
+                end_at_ms,
+                post_deadline_ok,
+            ) {
+                WaitRunningDecision::RunningReady => return Ok(()),
+                WaitRunningDecision::RetryPoll => self.poll_pause(deadline),
+                WaitRunningDecision::TimedOut | WaitRunningDecision::FailClosedUnknown => {
+                    return Err(PortError::OutcomeUnknown);
                 }
             }
-            self.poll_pause(deadline);
         }
     }
 
@@ -336,35 +465,58 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 // Only THIS already-accepted in-flight call may use the exact
                 // recent retirement stamp. Generic queries do not use this as
                 // an indefinitely retained result service.
-                let exact = state
+                let retired = state
                     .lane(&intent.request.binding.node, intent.retention.slot)
-                    .and_then(sandproof_center_core::RetentionLane::last_retired)
-                    .is_some_and(|result| {
-                        result.status == sandproof_protocol::lifecycle::TerminalStatus::Cleaned
-                            && result.matches_request(intent)
-                    });
-                time_left(deadline)?;
-                return if exact {
-                    Ok(())
-                } else {
-                    Err(PortError::OutcomeUnknown)
+                    .and_then(sandproof_center_core::RetentionLane::last_retired);
+                let (present, cleaned, matches) = match retired {
+                    Some(result) => (
+                        true,
+                        result.status == sandproof_protocol::lifecycle::TerminalStatus::Cleaned,
+                        result.matches_request(intent),
+                    ),
+                    None => (false, false, false),
+                };
+                let deadline_ok = time_left(deadline).is_ok();
+                return match decide_wait_terminal_absent(present, cleaned, matches, deadline_ok) {
+                    WaitTerminalDecision::CleanedReady => Ok(()),
+                    WaitTerminalDecision::RetryPoll
+                    | WaitTerminalDecision::TimedOut
+                    | WaitTerminalDecision::FailClosedUnknown => Err(PortError::OutcomeUnknown),
                 };
             };
             let current = record
                 .operations()
                 .last()
                 .ok_or(PortError::OutcomeUnknown)?;
-            if current.intent() != intent {
-                return Err(PortError::OutcomeUnknown);
+            let intent_matches = current.intent() == intent;
+            let (has_terminal, terminal_cleaned, terminal_matches) = match current.terminal() {
+                Some(result) => (
+                    true,
+                    result.status == sandproof_protocol::lifecycle::TerminalStatus::Cleaned,
+                    result.matches_request(intent),
+                ),
+                None => (false, false, false),
+            };
+            let deadline_ok =
+                if intent_matches && has_terminal && terminal_cleaned && terminal_matches {
+                    time_left(deadline).is_ok()
+                } else {
+                    true
+                };
+            match decide_wait_terminal_present(
+                true,
+                intent_matches,
+                has_terminal,
+                terminal_cleaned,
+                terminal_matches,
+                deadline_ok,
+            ) {
+                WaitTerminalDecision::CleanedReady => return Ok(()),
+                WaitTerminalDecision::RetryPoll => self.poll_pause(deadline),
+                WaitTerminalDecision::TimedOut | WaitTerminalDecision::FailClosedUnknown => {
+                    return Err(PortError::OutcomeUnknown);
+                }
             }
-            if current.terminal().is_some_and(|result| {
-                result.status == sandproof_protocol::lifecycle::TerminalStatus::Cleaned
-                    && result.matches_request(intent)
-            }) {
-                time_left(deadline)?;
-                return Ok(());
-            }
-            self.poll_pause(deadline);
         }
     }
 
@@ -470,29 +622,35 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             return Ok(completed);
         }
         let budget = time_left(deadline)?;
-        let Ok(received) = self.hosts.record_lifecycle(intent, budget) else {
-            return Ok(false);
+        let (record_ok, record_matches, record_current) =
+            match self.hosts.record_lifecycle(intent, budget) {
+                Ok(received) => (true, received.matches(intent), received.current),
+                Err(_) => (false, false, false),
+            };
+        let op_kind = reconcile_op_kind(&intent.request.operation);
+        let is_resumed_exec = if record_ok
+            && record_matches
+            && record_current
+            && !matches!(
+                op_kind,
+                ReconcileOperationKind::Unload | ReconcileOperationKind::Destroy
+            ) {
+            self.is_resumed_execution(intent)?
+        } else {
+            false
         };
-        if !received.matches(intent) || !received.current {
-            return Ok(false);
-        }
-        if matches!(intent.request.operation, LifecycleOperation::Unload { .. }) {
-            return self.reconcile_unload(intent, deadline);
-        }
-        if matches!(intent.request.operation, LifecycleOperation::Destroy {}) {
-            return self.reconcile_terminal(intent, deadline);
-        }
-        if self.is_resumed_execution(intent)? {
-            return self.reconcile_resume(intent, deadline);
-        }
-        // All current intents use the same durable receiver. Recording Unload
-        // or Destroy cannot publish physical completion or retire the outbox;
-        // their actual final receipts are a separate obligation.
-        if !matches!(
-            intent.request.operation,
-            LifecycleOperation::Create { .. } | LifecycleOperation::Renew { .. }
+        match decide_reconcile_target(
+            record_ok,
+            record_matches,
+            record_current,
+            op_kind,
+            is_resumed_exec,
         ) {
-            return Ok(false);
+            ReconcileTarget::SkipNotCurrent => return Ok(false),
+            ReconcileTarget::Unload => return self.reconcile_unload(intent, deadline),
+            ReconcileTarget::Terminal => return self.reconcile_terminal(intent, deadline),
+            ReconcileTarget::Resume => return self.reconcile_resume(intent, deadline),
+            ReconcileTarget::CreateOrRenew => {}
         }
         let observation = match self.current_create_observation_before(intent, deadline) {
             Ok(observation) => observation,
@@ -504,6 +662,15 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 | CurrentObservationError::Deadline,
             ) => return Ok(false),
         };
+        self.apply_create_observation(intent, &observation, deadline)
+    }
+
+    fn apply_create_observation(
+        &self,
+        intent: &AcceptedLifecycleIntent,
+        observation: &CreateObservation,
+        deadline: Instant,
+    ) -> Result<bool, PortError> {
         if matches!(
             observation.readiness,
             CurrentCreateReadiness::Refused { .. }
@@ -512,7 +679,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .authority
                 .lock()
                 .map_err(|_| PortError::OutcomeUnknown)?
-                .accept_lifecycle_create_refusal(&observation)
+                .accept_lifecycle_create_refusal(observation)
             {
                 Ok(_) => Ok(true),
                 Err(AuthorityError::Decision(
@@ -525,7 +692,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .authority
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_lifecycle_create_observation(&observation);
+            .accept_lifecycle_create_observation(observation);
         // The temporary decision guard above is dropped before the Host ACK.
         // A saved applied result remains queryable if its confirmation is lost.
         match saved {
@@ -637,19 +804,39 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         intent: &AcceptedLifecycleIntent,
         deadline: Instant,
     ) -> Result<bool, PortError> {
-        let Ok(observation) = self
+        let observation = self
             .hosts
             .observe_lifecycle_unload(intent, time_left(deadline)?)
-        else {
+            .ok();
+        let (host_ok, matches_request, has_unloaded, has_continued) = match &observation {
+            Some(obs) => (
+                true,
+                obs.matches_request(intent),
+                obs.outcome.unloaded().is_some(),
+                obs.outcome.continued().is_some(),
+            ),
+            None => (false, false, false, false),
+        };
+        let deadline_ok = if host_ok && matches_request && (has_unloaded || has_continued) {
+            time_left(deadline).is_ok()
+        } else {
+            true
+        };
+        let accept_continued = match decide_reconcile_unload_observation(
+            host_ok,
+            matches_request,
+            has_unloaded,
+            has_continued,
+            deadline_ok,
+        ) {
+            UnloadObserveDecision::NotReady => return Ok(false),
+            UnloadObserveDecision::TimedOut => return Err(PortError::OutcomeUnknown),
+            UnloadObserveDecision::AcceptUnloaded => false,
+            UnloadObserveDecision::AcceptContinued => true,
+        };
+        let Some(observation) = observation else {
             return Ok(false);
         };
-        if !observation.matches_request(intent)
-            || (observation.outcome.unloaded().is_none()
-                && observation.outcome.continued().is_none())
-        {
-            return Ok(false);
-        }
-        time_left(deadline)?;
         let saved = self
             .authority
             .lock()
@@ -657,7 +844,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .accept_lifecycle_unload_observation(&observation, self.now()?);
         match saved {
             Ok(()) => {
-                if observation.outcome.continued().is_some() {
+                if accept_continued {
                     self.reconcile_continued_loss(intent, deadline)?;
                 }
                 Ok(true)
@@ -674,17 +861,27 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         intent: &AcceptedLifecycleIntent,
         deadline: Instant,
     ) -> Result<bool, PortError> {
-        let Ok(result) = self
+        let result = self
             .hosts
             .observe_lifecycle_terminal(intent, time_left(deadline)?)
-        else {
-            return Ok(false);
+            .ok();
+        let (host_ok, matches_request, is_cleaned) = match &result {
+            Some(obs) => (
+                true,
+                obs.matches_request(intent),
+                obs.status == sandproof_protocol::lifecycle::TerminalStatus::Cleaned,
+            ),
+            None => (false, false, false),
         };
-        if !result.matches_request(intent)
-            || result.status != sandproof_protocol::lifecycle::TerminalStatus::Cleaned
-        {
+        if matches!(
+            decide_reconcile_terminal_observation(host_ok, matches_request, is_cleaned),
+            TerminalObserveDecision::NotReady
+        ) {
             return Ok(false);
         }
+        let Some(result) = result else {
+            return Ok(false);
+        };
         // Persist the actual completed fact BEFORE sending any result
         // confirmation. Unknown CAS prevents the acknowledgement call.
         let saved = self
@@ -692,33 +889,63 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .lock()
             .map_err(|_| PortError::OutcomeUnknown)?
             .accept_lifecycle_terminal_observation(&result, self.now()?);
-        match saved {
-            Ok(()) => {}
+        let (observe_saved, observe_err) = match saved {
+            Ok(()) => (AuthoritySaveOutcome::Ok, None),
             Err(AuthorityError::Decision(
                 DecisionError::Stale | DecisionError::Conflict | DecisionError::NotFound,
-            )) => return Ok(false),
-            Err(error) => return Err(authority_error(error)),
+            )) => (AuthoritySaveOutcome::RecoverableConflict, None),
+            Err(error) => (AuthoritySaveOutcome::FatalError, Some(error)),
+        };
+        if observe_saved != AuthoritySaveOutcome::Ok {
+            return match decide_reconcile_terminal_confirm(
+                observe_saved,
+                false,
+                false,
+                AuthoritySaveOutcome::RecoverableConflict,
+            ) {
+                TerminalConfirmDecision::NotReady => Ok(false),
+                TerminalConfirmDecision::PropagateAuthorityError => {
+                    Err(observe_err.map_or(PortError::OutcomeUnknown, authority_error))
+                }
+                TerminalConfirmDecision::ConfirmedDone => Ok(true),
+            };
         }
-        let Ok(confirmed) = self
+        let confirmed = self
             .hosts
             .confirm_lifecycle_terminal(&result, time_left(deadline)?)
-        else {
-            return Ok(false);
+            .ok();
+        let (host_confirm_ok, host_confirm_matches) = match &confirmed {
+            Some(ack) => (true, ack.matches(&result)),
+            None => (false, false),
         };
-        if !confirmed.matches(&result) {
-            return Ok(false);
-        }
-        match self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .confirm_terminal(&confirmed)
-        {
-            Ok(()) => Ok(true),
-            Err(AuthorityError::Decision(
-                DecisionError::Stale | DecisionError::Conflict | DecisionError::NotFound,
-            )) => Ok(false),
-            Err(error) => Err(authority_error(error)),
+        let (confirm_saved, confirm_err) =
+            if let Some(ack) = confirmed.as_ref().filter(|a| a.matches(&result)) {
+                match self
+                    .authority
+                    .lock()
+                    .map_err(|_| PortError::OutcomeUnknown)?
+                    .confirm_terminal(ack)
+                {
+                    Ok(()) => (AuthoritySaveOutcome::Ok, None),
+                    Err(AuthorityError::Decision(
+                        DecisionError::Stale | DecisionError::Conflict | DecisionError::NotFound,
+                    )) => (AuthoritySaveOutcome::RecoverableConflict, None),
+                    Err(error) => (AuthoritySaveOutcome::FatalError, Some(error)),
+                }
+            } else {
+                (AuthoritySaveOutcome::RecoverableConflict, None)
+            };
+        match decide_reconcile_terminal_confirm(
+            observe_saved,
+            host_confirm_ok,
+            host_confirm_matches,
+            confirm_saved,
+        ) {
+            TerminalConfirmDecision::ConfirmedDone => Ok(true),
+            TerminalConfirmDecision::NotReady => Ok(false),
+            TerminalConfirmDecision::PropagateAuthorityError => {
+                Err(confirm_err.map_or(PortError::OutcomeUnknown, authority_error))
+            }
         }
     }
 }
@@ -771,6 +998,30 @@ fn refused_create_destroy(
         return Err(PortError::OutcomeUnknown);
     }
     Ok(Some(current.clone()))
+}
+
+pub(crate) const fn lifecycle_phase_kind(phase: SessionPhase) -> LifecyclePhaseKind {
+    match phase {
+        SessionPhase::Creating => LifecyclePhaseKind::Creating,
+        SessionPhase::Running => LifecyclePhaseKind::Running,
+        SessionPhase::Terminating => LifecyclePhaseKind::Terminating,
+        SessionPhase::Renewing
+        | SessionPhase::Unloading
+        | SessionPhase::Unloaded
+        | SessionPhase::Resuming
+        | SessionPhase::StateLost
+        | SessionPhase::Cleaned => LifecyclePhaseKind::Other,
+    }
+}
+
+const fn reconcile_op_kind(op: &LifecycleOperation) -> ReconcileOperationKind {
+    match op {
+        LifecycleOperation::Create { .. } => ReconcileOperationKind::Create,
+        LifecycleOperation::Renew { .. } => ReconcileOperationKind::Renew,
+        LifecycleOperation::Unload { .. } => ReconcileOperationKind::Unload,
+        LifecycleOperation::Resume { .. } => ReconcileOperationKind::Resume,
+        LifecycleOperation::Destroy {} => ReconcileOperationKind::Destroy,
+    }
 }
 
 pub(crate) fn time_left(deadline: Instant) -> Result<std::time::Duration, PortError> {
