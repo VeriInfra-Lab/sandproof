@@ -33,21 +33,115 @@ pub struct LifecycleInboxConfig {
     pub max_profile_bytes: u32,
     pub max_manifest_bytes: u32,
 }
+/// Pure overflow-free required inbox byte calculation extracted from
+/// `LifecycleInboxConfig::required_bytes`.
+#[must_use]
+pub(crate) fn config_required_bytes(
+    max_sessions: u16,
+    max_operations_per_session: u16,
+    max_options_bytes: u32,
+    max_profile_bytes: u32,
+    max_manifest_bytes: u32,
+) -> u64 {
+    // Each finite position keeps its bounded operation history, an explicit
+    // native mapping, one capture work and immutable bundle receipt.
+    // The final operation position is reserved for terminal responsibility.
+    u64::from(max_sessions)
+        * (4 * u64::from(max_options_bytes)
+            + u64::from(max_operations_per_session) * 8192
+            + 2 * u64::from(max_manifest_bytes)
+            + u64::from(max_profile_bytes)
+            // The full latest SDK renewal confirmation has its own fixed
+            // reservation, alongside terminal confirmation/retirement.
+            + 4 * 8192)
+        + 8192
+}
+
+/// Pure inbox config bounds and byte-budget validity check extracted from
+/// `LifecycleInboxConfig::valid_using`.
+#[must_use]
+#[expect(
+    clippy::manual_range_contains,
+    reason = "explicit bounds avoid RangeInclusive::contains in Aeneas extraction"
+)]
+pub(crate) fn config_bounds_valid(
+    deployment_matches: bool,
+    host_epoch_valid: bool,
+    max_sessions: u16,
+    max_operations_per_session: u16,
+    max_options_bytes: u32,
+    max_profile_bytes: u32,
+    max_manifest_bytes: u32,
+) -> bool {
+    deployment_matches
+        && host_epoch_valid
+        && (1 <= max_sessions && max_sessions <= 4096)
+        && (8 <= max_operations_per_session && max_operations_per_session <= 128)
+        && (1 <= max_options_bytes && max_options_bytes <= 65_536)
+        && (1 <= max_profile_bytes && max_profile_bytes <= 65_536)
+        && (1 <= max_manifest_bytes && max_manifest_bytes <= 262_144)
+        && config_required_bytes(
+            max_sessions,
+            max_operations_per_session,
+            max_options_bytes,
+            max_profile_bytes,
+            max_manifest_bytes,
+        ) <= 16 * 1024 * 1024
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RetentionSlotDecision {
+    Admit,
+    RejectConflict,
+    RejectCapacity,
+}
+
+/// Pure retention slot bounds, window match, and capacity admission check
+/// extracted from `Inbox::record_fresh`.
+#[must_use]
+pub(crate) fn retention_slot_decision(
+    recently_retired: bool,
+    slot: u16,
+    max_sessions: u16,
+    lane_window_matches: bool,
+    active_sessions: usize,
+    slot_used: bool,
+) -> RetentionSlotDecision {
+    if recently_retired || slot == 0 || slot > max_sessions || !lane_window_matches {
+        return RetentionSlotDecision::RejectConflict;
+    }
+    if active_sessions >= usize::from(max_sessions) || slot_used {
+        return RetentionSlotDecision::RejectCapacity;
+    }
+    RetentionSlotDecision::Admit
+}
+
+/// Pure session, retention-slot, and local-sandbox non-conflict check
+/// extracted from `prior_session_conflict`.
+#[must_use]
+pub(crate) fn sessions_conflict(
+    same_session_id: bool,
+    old_slot: u16,
+    new_slot: u16,
+    old_local: Option<InternalLocalBinding>,
+    new_local: Option<InternalLocalBinding>,
+) -> bool {
+    same_session_id
+        || old_slot == new_slot
+        || new_local
+            .is_some_and(|local| old_local.is_some_and(|prior| prior.sandbox == local.sandbox))
+}
+
 impl LifecycleInboxConfig {
     #[must_use]
     pub fn required_bytes(&self) -> u64 {
-        // Each finite position keeps its bounded operation history, an explicit
-        // native mapping, one capture work and immutable bundle receipt.
-        // The final operation position is reserved for terminal responsibility.
-        u64::from(self.max_sessions)
-            * (4 * u64::from(self.max_options_bytes)
-                + u64::from(self.max_operations_per_session) * 8192
-                + 2 * u64::from(self.max_manifest_bytes)
-                + u64::from(self.max_profile_bytes)
-                // The full latest SDK renewal confirmation has its own fixed
-                // reservation, alongside terminal confirmation/retirement.
-                + 4 * 8192)
-            + 8192
+        config_required_bytes(
+            self.max_sessions,
+            self.max_operations_per_session,
+            self.max_options_bytes,
+            self.max_profile_bytes,
+            self.max_manifest_bytes,
+        )
     }
     #[must_use]
     pub fn valid(&self) -> bool {
@@ -55,17 +149,19 @@ impl LifecycleInboxConfig {
     }
     #[must_use]
     fn valid_using<B: crate::capture::GraphicBytes>(&self) -> bool {
-        self.center.deployment == self.node.deployment_id
-            && match self.host_epoch.as_ref() {
-                None => true,
-                Some(registration) => registration.valid_using::<B>(),
-            }
-            && (1..=4096).contains(&self.max_sessions)
-            && (8..=128).contains(&self.max_operations_per_session)
-            && (1..=65_536).contains(&self.max_options_bytes)
-            && (1..=65_536).contains(&self.max_profile_bytes)
-            && (1..=262_144).contains(&self.max_manifest_bytes)
-            && self.required_bytes() <= 16 * 1024 * 1024
+        let host_epoch_valid = match self.host_epoch.as_ref() {
+            None => true,
+            Some(registration) => registration.valid_using::<B>(),
+        };
+        config_bounds_valid(
+            self.center.deployment == self.node.deployment_id,
+            host_epoch_valid,
+            self.max_sessions,
+            self.max_operations_per_session,
+            self.max_options_bytes,
+            self.max_profile_bytes,
+            self.max_manifest_bytes,
+        )
     }
     pub(super) fn context(&self) -> AuthenticatedCenterContext {
         AuthenticatedCenterContext::from_verified_peer_registration(
@@ -648,23 +744,24 @@ impl Inbox {
         intent: &AcceptedLifecycleIntent,
     ) -> Result<(usize, usize), JournalError> {
         let request = &intent.request;
-        if self.recently_retired_identity(intent) {
-            return Err(JournalError::Conflict);
-        }
-        if intent.retention.slot == 0 || intent.retention.slot > self.config.max_sessions {
-            return Err(JournalError::Conflict);
-        }
-        let lane_index = self
+        let lane_window_matches = self
             .retention_lane_index(intent.retention.slot)
-            .ok_or(JournalError::Conflict)?;
-        let lane = &self.lanes[lane_index];
-        if lane.current_window != Some(intent.retention.window) {
-            return Err(JournalError::Conflict);
-        }
-        if self.sessions.len() >= usize::from(self.config.max_sessions)
-            || self.retention_slot_used(intent.retention.slot)
-        {
-            return Err(JournalError::MaintenanceCapacity);
+            .is_some_and(|lane_index| {
+                self.lanes[lane_index].current_window == Some(intent.retention.window)
+            });
+        match retention_slot_decision(
+            self.recently_retired_identity(intent),
+            intent.retention.slot,
+            self.config.max_sessions,
+            lane_window_matches,
+            self.sessions.len(),
+            self.retention_slot_used(intent.retention.slot),
+        ) {
+            RetentionSlotDecision::Admit => {}
+            RetentionSlotDecision::RejectConflict => return Err(JournalError::Conflict),
+            RetentionSlotDecision::RejectCapacity => {
+                return Err(JournalError::MaintenanceCapacity);
+            }
         }
         let (terminal, incarnation) = match &request.operation {
             LifecycleOperation::Create {
@@ -861,13 +958,13 @@ fn prior_session_conflict(inbox: &Inbox, index: usize, session: &Session) -> boo
     let mut position = 0;
     while position < previous.len() {
         let old = &previous[position];
-        if old.id == session.id
-            || old.retention.slot == session.retention.slot
-            || session.local.is_some_and(|local| {
-                old.local
-                    .is_some_and(|prior| prior.sandbox == local.sandbox)
-            })
-        {
+        if sessions_conflict(
+            old.id == session.id,
+            old.retention.slot,
+            session.retention.slot,
+            old.local,
+            session.local,
+        ) {
             return true;
         }
         position += 1;

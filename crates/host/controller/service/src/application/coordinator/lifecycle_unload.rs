@@ -178,6 +178,34 @@ impl<H: ControllerHost> ControllerApplication<H> {
         Ok((context, saved_roster))
     }
 
+    fn branch_freeze_drain_inputs(
+        inner: &mut super::Inner<H>,
+        sandbox: core::SandboxId,
+    ) -> Result<(core::Phase, bool, bool, bool), ApplicationError> {
+        inner.revoke_data(sandbox);
+        let world = inner.journal.world().map_err(map_journal)?;
+        let phase = world
+            .sandbox_record(sandbox)
+            .ok_or(ApplicationError::OutcomeUnknown)?
+            .phase;
+        let routes_and_pins_drained = super::execution::local_routes_dropped(inner, sandbox)
+            && inner
+                .branch_data_pins
+                .get(&sandbox.0)
+                .is_none_or(|branches| {
+                    branches.values().all(super::branching::BranchPins::drained)
+                });
+        let lease_unknown = inner
+            .data_drains
+            .get(&sandbox.0)
+            .is_some_and(crate::application::DataLease::is_unknown);
+        let known_drained = inner
+            .data_drains
+            .get(&sandbox.0)
+            .is_none_or(crate::application::DataLease::drained);
+        Ok((phase, routes_and_pins_drained, lease_unknown, known_drained))
+    }
+
     fn observe_or_dispatch_branch_freeze(
         &self,
         record: &SourceWorkRecord,
@@ -189,13 +217,12 @@ impl<H: ControllerHost> ControllerApplication<H> {
         let sandbox = record.source_sandbox();
         let (slot, known_drained) = {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            inner.revoke_data(sandbox);
-            if !super::execution::local_routes_dropped(&inner, sandbox)
-                || inner
-                    .branch_data_pins
-                    .get(&sandbox.0)
-                    .is_some_and(|branches| branches.values().any(|pins| !pins.drained()))
-            {
+            let (phase, routes_and_pins_drained, _, known_drained) =
+                Self::branch_freeze_drain_inputs(&mut inner, sandbox)?;
+            if !matches!(phase, core::Phase::Running | core::Phase::Pausing) {
+                return Err(ApplicationError::OutcomeUnknown);
+            }
+            if !routes_and_pins_drained {
                 return Err(ApplicationError::Busy);
             }
             let slot = inner
@@ -203,25 +230,30 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .host_slot_context(sandbox)
                 .map_err(map_journal)?
                 .ok_or(ApplicationError::OutcomeUnknown)?;
-            let known_drained = inner
-                .data_drains
-                .get(&sandbox.0)
-                .is_none_or(crate::application::DataLease::drained);
             (slot, known_drained)
         };
-        if !known_drained && !host.data_gate_drained(&slot)? {
+        let host_drained = if known_drained {
+            false
+        } else {
+            host.data_gate_drained(&slot)?
+        };
+        if !known_drained && !host_drained {
             return Err(ApplicationError::Busy);
         }
-        let (request, dispatch) = {
+        let (request, observe_only) = {
             let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            inner.revoke_data(sandbox);
-            if !super::execution::local_routes_dropped(&inner, sandbox)
-                || inner
-                    .branch_data_pins
-                    .get(&sandbox.0)
-                    .is_some_and(|branches| branches.values().any(|pins| !pins.drained()))
-            {
-                return Err(ApplicationError::Busy);
+            let (phase, routes_and_pins_drained, lease_unknown, _) =
+                Self::branch_freeze_drain_inputs(&mut inner, sandbox)?;
+            match decide_branch_freeze_action(
+                phase,
+                routes_and_pins_drained,
+                lease_unknown,
+                host_drained,
+                record.branch_freeze().is_some(),
+            ) {
+                BranchFreezeAction::Reject => return Err(ApplicationError::OutcomeUnknown),
+                BranchFreezeAction::WaitDrain => return Err(ApplicationError::Busy),
+                BranchFreezeAction::Dispatch | BranchFreezeAction::ObserveReceipt => {}
             }
             if inner
                 .journal
@@ -231,7 +263,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             {
                 return Err(ApplicationError::OutcomeUnknown);
             }
-            inner
+            let (request, dispatch) = inner
                 .journal
                 .prepare_lifecycle_branch_freeze::<H::Evidence>(
                     &record.work,
@@ -240,9 +272,27 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     self.clock.now_ms()?,
                     &mut NeverCrash,
                 )
-                .map_err(map_journal)?
+                .map_err(map_journal)?;
+            let observe_only = match decide_branch_freeze_action(
+                phase,
+                routes_and_pins_drained,
+                lease_unknown,
+                host_drained,
+                !dispatch,
+            ) {
+                BranchFreezeAction::Reject => return Err(ApplicationError::OutcomeUnknown),
+                BranchFreezeAction::WaitDrain => return Err(ApplicationError::Busy),
+                BranchFreezeAction::ObserveReceipt => true,
+                BranchFreezeAction::Dispatch => false,
+            };
+            (request, observe_only)
         };
-        host.exchange_lifecycle_branch_freeze(&slot, &request, record.work.requirement(), !dispatch)
+        host.exchange_lifecycle_branch_freeze(
+            &slot,
+            &request,
+            record.work.requirement(),
+            observe_only,
+        )
     }
 
     pub(super) fn execute_capture_action(
@@ -382,15 +432,24 @@ impl<H: ControllerHost> ControllerApplication<H> {
         &self,
         action: &WorkAction<core::EffectId>,
     ) -> Result<Option<crate::application::AbortUnlaunchedPermit>, ApplicationError> {
-        if !matches!(action.command.command(), core::Command::AbortPrepare { .. }) {
+        let command = action.command.command();
+        if !matches!(command, core::Command::AbortPrepare { .. }) {
             return Ok(None);
         }
-        self.inner
-            .lock()
-            .map_err(|_| ApplicationError::Busy)?
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let world = inner.journal.world().map_err(map_journal)?;
+        let permit = inner
             .journal
             .unlaunched_abort_permit(action)
-            .map_err(map_journal)
+            .map_err(map_journal)?;
+        let effect_status = world.effect_status(&action.command);
+        let sandbox_terminal = world
+            .sandbox_record(command.sandbox())
+            .is_some_and(|record| record.terminal);
+        if !permits_unlaunched_abort(command, effect_status, sandbox_terminal, permit.is_some()) {
+            return Ok(None);
+        }
+        Ok(permit)
     }
 
     // Read routing data under the original short lock, then perform host I/O
@@ -514,6 +573,58 @@ impl<H: ControllerHost> ControllerApplication<H> {
             observation,
         }))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BranchFreezeAction {
+    Reject,
+    WaitDrain,
+    ObserveReceipt,
+    Dispatch,
+}
+
+/// Pure decision gate for `observe_or_dispatch_branch_freeze`:
+/// requires `Phase::Running` or `Phase::Pausing`, waits for local/branch drain
+/// (and host drain whenever `lease_unknown` is true), and distinguishes observing an
+/// already-recorded freeze from dispatching a new freeze.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn decide_branch_freeze_action(
+    phase: core::Phase,
+    routes_and_pins_drained: bool,
+    lease_unknown: bool,
+    host_drained: bool,
+    has_receipt: bool,
+) -> BranchFreezeAction {
+    if !matches!(phase, core::Phase::Running | core::Phase::Pausing) {
+        return BranchFreezeAction::Reject;
+    }
+    if !routes_and_pins_drained || (lease_unknown && !host_drained) {
+        return BranchFreezeAction::WaitDrain;
+    }
+    if has_receipt {
+        BranchFreezeAction::ObserveReceipt
+    } else {
+        BranchFreezeAction::Dispatch
+    }
+}
+
+/// Pure unlaunched-abort eligibility gate for `unlaunched_abort_permit`:
+/// permits observing an unlaunched abort iff the command is `AbortPrepare`,
+/// the effect is in `Dispatched` or `OutcomeUnknown`, the sandbox is `terminal`,
+/// and the journal issued an `AbortUnlaunchedPermit`.
+pub(crate) fn permits_unlaunched_abort(
+    command: &core::Command,
+    effect_status: Option<core::EffectStatus>,
+    sandbox_terminal: bool,
+    journal_permit_present: bool,
+) -> bool {
+    matches!(command, core::Command::AbortPrepare { .. })
+        && matches!(
+            effect_status,
+            Some(core::EffectStatus::Dispatched | core::EffectStatus::OutcomeUnknown)
+        )
+        && sandbox_terminal
+        && journal_permit_present
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -659,39 +770,88 @@ fn capture_action_matches(
     record: &SourceWorkRecord,
     action: &WorkAction<core::EffectId>,
 ) -> bool {
-    let Some(operation) = record.capture_operation() else {
-        return false;
-    };
-    if record.full_capture().is_none() {
-        return false;
-    }
-    let command = action.command.command();
-    let sandbox = command.sandbox();
-    let key = core::OperationKey { sandbox, operation };
     let Some(logical) = world.logical_effect(&action.command.logical) else {
         return false;
     };
-    if logical.current_attempt != action.command.attempt {
+    let command = action.command.command();
+    let sandbox = command.sandbox();
+    let cleanup_target_ok = record.capture_operation().and_then(|operation| {
+        let key = core::OperationKey { sandbox, operation };
+        let plan = world.operation_plan(key)?;
+        match *command {
+            core::Command::CleanupVm { generation, vm, .. } => Some(
+                cleanup_matches(world, key, logical.origin, generation)
+                    && plan.vm == Some(vm)
+                    && plan.stop_vms.contains(&vm),
+            ),
+            core::Command::CleanupSlot {
+                generation, slot, ..
+            } => Some(
+                cleanup_matches(world, key, logical.origin, generation)
+                    && plan.close_slots.contains(&slot),
+            ),
+            _ => None,
+        }
+    });
+    matches_capture_action_identity(
+        record.full_capture().is_some(),
+        record.capture_operation(),
+        command,
+        action.command.attempt,
+        &logical,
+        cleanup_target_ok,
+    )
+}
+
+fn command_sandbox(command: &core::Command) -> core::SandboxId {
+    match *command {
+        core::Command::InstallFence { sandbox, .. }
+        | core::Command::PrepareVm { sandbox, .. }
+        | core::Command::ConfigureNetwork { sandbox, .. }
+        | core::Command::ActivateVm { sandbox, .. }
+        | core::Command::FreezeVm { sandbox, .. }
+        | core::Command::ApplyFilePolicy { sandbox, .. }
+        | core::Command::SealSnapshot { sandbox, .. }
+        | core::Command::CommitSnapshot { sandbox, .. }
+        | core::Command::StopVm { sandbox, .. }
+        | core::Command::AbortPrepare { sandbox, .. }
+        | core::Command::CleanupVm { sandbox, .. }
+        | core::Command::CleanupSlot { sandbox, .. } => sandbox,
+    }
+}
+
+/// Pure capture-action routing identity guard:
+/// requires a full capture record, exact `capture_operation`, matching
+/// `current_attempt`, `EffectOrigin::Operation(key)` for `FreezeVm`/`SealSnapshot`/
+/// `CommitSnapshot`/`StopVm`, and validated cleanup identity + plan target for
+/// `CleanupVm`/`CleanupSlot`.
+pub(crate) fn matches_capture_action_identity(
+    has_full_capture: bool,
+    capture_op: Option<core::OperationId>,
+    command: &core::Command,
+    action_attempt: core::AttemptNo,
+    logical: &core::LogicalEffectRecord,
+    cleanup_target_ok: Option<bool>,
+) -> bool {
+    let Some(operation) = capture_op else {
+        return false;
+    };
+    if !has_full_capture || logical.current_attempt != action_attempt {
         return false;
     }
+    let sandbox = command_sandbox(command);
     match *command {
         core::Command::FreezeVm { .. }
         | core::Command::SealSnapshot { .. }
         | core::Command::CommitSnapshot { .. }
-        | core::Command::StopVm { .. } => logical.origin == core::EffectOrigin::Operation(key),
-        core::Command::CleanupVm { generation, vm, .. } => {
-            cleanup_matches(world, key, logical.origin, generation)
-                && world
-                    .operation_plan(key)
-                    .is_some_and(|plan| plan.vm == Some(vm) && plan.stop_vms.contains(&vm))
-        }
-        core::Command::CleanupSlot {
-            generation, slot, ..
-        } => {
-            cleanup_matches(world, key, logical.origin, generation)
-                && world
-                    .operation_plan(key)
-                    .is_some_and(|plan| plan.close_slots.contains(&slot))
+        | core::Command::StopVm { .. } => match logical.origin {
+            core::EffectOrigin::Operation(origin_key) => {
+                origin_key.sandbox.0 == sandbox.0 && origin_key.operation.0 == operation.0
+            }
+            core::EffectOrigin::Maintenance(_) => false,
+        },
+        core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. } => {
+            matches!(cleanup_target_ok, Some(true))
         }
         _ => false,
     }
@@ -703,16 +863,39 @@ fn cleanup_matches(
     origin: core::EffectOrigin,
     generation: core::Generation,
 ) -> bool {
-    origin == core::EffectOrigin::Maintenance(key.sandbox)
-        && world.sandbox_record(key.sandbox).is_some_and(|row| {
-            !row.terminal
-                && row.phase == core::Phase::Paused
-                && row
-                    .current_operation
-                    .is_some_and(|op| op.id == key.operation)
-                && row.generation == generation
-        })
-        && world
-            .operation_plan(key)
-            .is_some_and(|plan| plan.key == key && plan.generation == generation)
+    let Some(row) = world.sandbox_record(key.sandbox) else {
+        return false;
+    };
+    let Some(plan) = world.operation_plan(key) else {
+        return false;
+    };
+    matches_cleanup_identity(key, origin, generation, row, plan)
+}
+
+/// Pure cleanup identity check for `CleanupVm` / `CleanupSlot`:
+/// binds maintenance origin, nonterminal `Paused` sandbox row, exact current
+/// operation, and exact generation on both `SandboxRecord` and `OperationPlan`.
+pub(crate) fn matches_cleanup_identity(
+    key: core::OperationKey,
+    origin: core::EffectOrigin,
+    generation: core::Generation,
+    row: &core::SandboxRecord,
+    plan: &core::OperationPlan,
+) -> bool {
+    let origin_matches = match origin {
+        core::EffectOrigin::Maintenance(s) => s.0 == key.sandbox.0,
+        core::EffectOrigin::Operation(_) => false,
+    };
+    let op_matches = match row.current_operation {
+        Some(op) => op.id.0 == key.operation.0,
+        None => false,
+    };
+    origin_matches
+        && !row.terminal
+        && matches!(row.phase, core::Phase::Paused)
+        && op_matches
+        && row.generation == generation
+        && plan.key.sandbox.0 == key.sandbox.0
+        && plan.key.operation.0 == key.operation.0
+        && plan.generation == generation
 }

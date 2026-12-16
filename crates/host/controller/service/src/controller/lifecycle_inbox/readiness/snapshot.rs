@@ -488,6 +488,56 @@ pub(in crate::controller) fn base_snapshot(
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativePostReadiness {
+    Ready,
+    NotRunning,
+    StartupIncomplete,
+    CorruptMissingLifetime,
+    Expired,
+    OriginalEvidenceMissing,
+}
+
+/// Pure native running, continuation, and lifetime readiness classification
+/// extracted from `readiness::snapshot::fill_candidate`.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure decision takes the exact native phase, continuation, result, and lifetime fields"
+)]
+pub(crate) fn native_post_continuation_readiness(
+    native_terminal: bool,
+    native_phase: core::Phase,
+    completed_original: bool,
+    continued_present: bool,
+    historical_result: Option<core::OperationResult>,
+    native_generation: core::Generation,
+    lifetime: Option<crate::Lifetime>,
+    now_ms: i64,
+) -> NativePostReadiness {
+    if native_terminal || native_phase != core::Phase::Running {
+        return NativePostReadiness::NotRunning;
+    }
+    if (!completed_original && !continued_present)
+        || historical_result != Some(core::OperationResult::Running(native_generation))
+    {
+        return NativePostReadiness::StartupIncomplete;
+    }
+    let Some(lifetime) = lifetime else {
+        return NativePostReadiness::CorruptMissingLifetime;
+    };
+    if lifetime.deadline_ms <= now_ms {
+        return NativePostReadiness::Expired;
+    }
+    match lifetime.started_at_ms {
+        None => NativePostReadiness::OriginalEvidenceMissing,
+        Some(started) if started > now_ms || started > lifetime.startup_deadline_ms => {
+            NativePostReadiness::OriginalEvidenceMissing
+        }
+        Some(_) => NativePostReadiness::Ready,
+    }
+}
+
 fn fill_candidate<E: HostEvidence + DeserializeOwned>(
     candidate: &mut ReadyCandidate,
     tx: &Transaction<'_>,
@@ -521,34 +571,45 @@ fn fill_candidate<E: HostEvidence + DeserializeOwned>(
         candidate.view.readiness = CreateReadiness::Pending(CreateReadinessPending::WorkUnknown);
         return Ok(());
     }
-    let continued = if native.has_completed_original_execution(local) {
+    let completed_original = native.has_completed_original_execution(local);
+    let continued = if completed_original {
         None
     } else {
         super::super::source_work::full::continued_ready_records::<E>(
             tx, world, namespace, local, native,
         )?
     };
-    if (!native.has_completed_original_execution(local) && continued.is_none())
-        || candidate.view.historical_result
-            != Some(core::OperationResult::Running(native.generation))
-    {
-        candidate.view.readiness =
-            CreateReadiness::Pending(CreateReadinessPending::StartupIncomplete);
-        return Ok(());
+    let readiness = native_post_continuation_readiness(
+        native.terminal,
+        native.phase,
+        completed_original,
+        continued.is_some(),
+        candidate.view.historical_result,
+        native.generation,
+        native.lifetime,
+        now_ms,
+    );
+    match readiness {
+        NativePostReadiness::Ready => {}
+        NativePostReadiness::CorruptMissingLifetime => return Err(JournalError::CorruptStore),
+        other => {
+            candidate.view.readiness = match other {
+                NativePostReadiness::NotRunning => CreateReadiness::NotRunning,
+                NativePostReadiness::StartupIncomplete => {
+                    CreateReadiness::Pending(CreateReadinessPending::StartupIncomplete)
+                }
+                NativePostReadiness::Expired => CreateReadiness::Expired,
+                NativePostReadiness::OriginalEvidenceMissing => {
+                    CreateReadiness::Pending(CreateReadinessPending::OriginalEvidenceMissing)
+                }
+                NativePostReadiness::Ready | NativePostReadiness::CorruptMissingLifetime => {
+                    unreachable!()
+                }
+            };
+            return Ok(());
+        }
     }
     let lifetime = native.lifetime.ok_or(JournalError::CorruptStore)?;
-    if lifetime.deadline_ms <= now_ms {
-        candidate.view.readiness = CreateReadiness::Expired;
-        return Ok(());
-    }
-    if lifetime
-        .started_at_ms
-        .is_none_or(|started| started > now_ms || started > lifetime.startup_deadline_ms)
-    {
-        candidate.view.readiness =
-            CreateReadiness::Pending(CreateReadinessPending::OriginalEvidenceMissing);
-        return Ok(());
-    }
     candidate.ready_fact = if continued.is_some() {
         let facts = super::super::unload_resolution::ready_facts(lifetime, now_ms)?;
         Some(

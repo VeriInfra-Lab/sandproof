@@ -15,6 +15,133 @@ fn saved_result(operation: &LifecycleOperationRecord) -> Option<RenewalConfirmat
     result.is_sdk_renewal().then_some(result)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenewalConfirmationDecision {
+    Idempotent,
+    RecordInitial,
+    CompactAndAdvance,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub(crate) struct PreviousRenewalCheck {
+    pub(crate) matches_result: bool,
+    pub(crate) accepted_version: u64,
+    pub(crate) old_record_found: bool,
+    pub(crate) old_saved_matches_and_not_last: bool,
+    pub(crate) old_has_sampled_time: bool,
+}
+
+pub(crate) fn valid_version_link_fields(
+    prior_version: u64,
+    expected: ExpectedSession,
+    compacted_sdk_through: Option<u64>,
+    confirmed_version: Option<u64>,
+) -> bool {
+    let ExpectedSession::Version(expected) = expected else {
+        return false;
+    };
+    if expected == prior_version {
+        return true;
+    }
+    match (compacted_sdk_through, confirmed_version) {
+        (Some(through), Some(confirmed)) => {
+            prior_version < expected && expected <= through && expected < confirmed
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn sdk_confirmation_order_step(
+    is_sdk_renew: bool,
+    accepted_version: u64,
+    confirmed_version: Option<u64>,
+    unconfirmed_seen: bool,
+) -> Option<bool> {
+    if !is_sdk_renew {
+        return Some(unconfirmed_seen);
+    }
+    if let Some(version) = confirmed_version {
+        if accepted_version < version {
+            return None;
+        }
+        if accepted_version > version {
+            if unconfirmed_seen {
+                return None;
+            }
+            return Some(true);
+        }
+        return Some(unconfirmed_seen);
+    }
+    if unconfirmed_seen {
+        return None;
+    }
+    Some(true)
+}
+
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn valid_renewal_checkpoint_core(
+    order_valid: bool,
+    confirmed_version: Option<u64>,
+    saved_matches: bool,
+    compacted_sdk_through: Option<u64>,
+    has_compacted_sampled_max: bool,
+    through_present_in_operations: bool,
+) -> bool {
+    if !order_valid {
+        return false;
+    }
+    let Some(confirmed) = confirmed_version else {
+        return compacted_sdk_through.is_none() && !has_compacted_sampled_max;
+    };
+    if !saved_matches {
+        return false;
+    }
+    match compacted_sdk_through {
+        None => !has_compacted_sampled_max,
+        Some(through) => {
+            through >= 2
+                && through < confirmed
+                && has_compacted_sampled_max
+                && !through_present_in_operations
+        }
+    }
+}
+
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn decide_confirm_renewal(
+    confirmed_matches: bool,
+    confirmation_matches: bool,
+    result_version: u64,
+    previous: Option<PreviousRenewalCheck>,
+) -> Result<RenewalConfirmationDecision, DecisionError> {
+    if !confirmed_matches {
+        return Err(DecisionError::Invalid);
+    }
+    if !confirmation_matches {
+        return Err(DecisionError::Conflict);
+    }
+    let Some(prev) = previous else {
+        return Ok(RenewalConfirmationDecision::RecordInitial);
+    };
+    if prev.matches_result {
+        return Ok(RenewalConfirmationDecision::Idempotent);
+    }
+    if prev.accepted_version >= result_version {
+        return Err(DecisionError::Stale);
+    }
+    if !prev.old_record_found {
+        return Err(DecisionError::Invalid);
+    }
+    if !prev.old_saved_matches_and_not_last {
+        return Err(DecisionError::Conflict);
+    }
+    if !prev.old_has_sampled_time {
+        return Err(DecisionError::Invalid);
+    }
+    Ok(RenewalConfirmationDecision::CompactAndAdvance)
+}
+
 impl Sandbox {
     /// Public operations may intervene after an applied SDK result. Inspect
     /// the original whole bounded history, not just the current operation.
@@ -39,31 +166,28 @@ impl Sandbox {
     }
 
     pub(crate) fn valid_renewal_checkpoint(&self) -> bool {
-        if !self.valid_sdk_confirmation_order() {
-            return false;
-        }
-        let Some(checkpoint) = self.confirmed_renewal.as_ref() else {
-            return self.compacted_sdk_through.is_none()
-                && self.compacted_sampled_acceptance_max_ms.is_none();
-        };
-        let Some(record) = self.find_operation(&checkpoint.request.request.binding.key) else {
-            return false;
-        };
-        if saved_result(record).as_ref() != Some(checkpoint) {
-            return false;
-        }
-        match self.compacted_sdk_through {
-            None => self.compacted_sampled_acceptance_max_ms.is_none(),
-            Some(through) => {
-                through >= 2
-                    && through < checkpoint.request.accepted_version
-                    && self.compacted_sampled_acceptance_max_ms.is_some()
-                    && !self
-                        .operations
-                        .iter()
-                        .any(|record| record.intent.accepted_version == through)
-            }
-        }
+        let order_valid = self.valid_sdk_confirmation_order();
+        let confirmed_version = self
+            .confirmed_renewal
+            .as_ref()
+            .map(|checkpoint| checkpoint.request.accepted_version);
+        let saved_matches = self.confirmed_renewal.as_ref().is_some_and(|checkpoint| {
+            self.find_operation(&checkpoint.request.request.binding.key)
+                .is_some_and(|record| saved_result(record).as_ref() == Some(checkpoint))
+        });
+        let through_present_in_operations = self.compacted_sdk_through.is_some_and(|through| {
+            self.operations
+                .iter()
+                .any(|record| record.intent.accepted_version == through)
+        });
+        valid_renewal_checkpoint_core(
+            order_valid,
+            confirmed_version,
+            saved_matches,
+            self.compacted_sdk_through,
+            self.compacted_sampled_acceptance_max_ms.is_some(),
+            through_present_in_operations,
+        )
     }
 
     fn valid_sdk_confirmation_order(&self) -> bool {
@@ -75,19 +199,17 @@ impl Sandbox {
         let mut index = 0;
         while index < self.operations.len() {
             let intent = &self.operations[index].intent;
-            if intent.request.binding.key.window.get() == 2
-                && matches!(intent.request.operation, LifecycleOperation::Renew { .. })
-            {
-                if confirmed.is_some_and(|version| intent.accepted_version < version) {
-                    return false;
-                }
-                if confirmed.is_none_or(|version| intent.accepted_version > version) {
-                    if unconfirmed {
-                        return false;
-                    }
-                    unconfirmed = true;
-                }
-            }
+            let is_sdk_renew = intent.request.binding.key.window.get() == 2
+                && matches!(intent.request.operation, LifecycleOperation::Renew { .. });
+            let Some(next_unconfirmed) = sdk_confirmation_order_step(
+                is_sdk_renew,
+                intent.accepted_version,
+                confirmed,
+                unconfirmed,
+            ) else {
+                return false;
+            };
+            unconfirmed = next_unconfirmed;
             index += 1;
         }
         true
@@ -102,21 +224,14 @@ impl Sandbox {
         previous: &LifecycleOperationRecord,
         operation: &LifecycleOperationRecord,
     ) -> bool {
-        let ExpectedSession::Version(expected) = operation.intent.request.binding.expected else {
-            return false;
-        };
-        let prior = previous.intent.accepted_version;
-        if expected == prior {
-            return true;
-        }
-        match (self.compacted_sdk_through, self.confirmed_renewal.as_ref()) {
-            (Some(through), Some(checkpoint)) => {
-                prior < expected
-                    && expected <= through
-                    && expected < checkpoint.request.accepted_version
-            }
-            _ => false,
-        }
+        valid_version_link_fields(
+            previous.intent.accepted_version,
+            operation.intent.request.binding.expected,
+            self.compacted_sdk_through,
+            self.confirmed_renewal
+                .as_ref()
+                .map(|checkpoint| checkpoint.request.accepted_version),
+        )
     }
 }
 
@@ -153,34 +268,56 @@ impl CenterState {
         confirmed: &ConfirmedRenewal,
     ) -> Result<Self, DecisionError> {
         let result = &confirmed.result;
-        if !confirmed.matches(result) {
-            return Err(DecisionError::Invalid);
-        }
-        if self.lifecycle_renewal_confirmation(&result.request)? != *result {
-            return Err(DecisionError::Conflict);
-        }
+        let confirmed_matches = confirmed.matches(result);
+        let confirmation_matches = if confirmed_matches {
+            self.lifecycle_renewal_confirmation(&result.request)? == *result
+        } else {
+            false
+        };
         let binding = &result.request.request.binding;
-        let index = self.index(&binding.key.owner, binding.session.as_protocol_id())?;
-        let original = &self.sandboxes[index];
-        if let Some(previous) = &original.confirmed_renewal {
-            if previous == result {
-                return Ok(self.clone());
-            }
-            if previous.request.accepted_version >= result.request.accepted_version {
-                return Err(DecisionError::Stale);
-            }
+        let index = if confirmed_matches && confirmation_matches {
+            self.index(&binding.key.owner, binding.session.as_protocol_id())?
+        } else {
+            0
+        };
+        let previous_check = if confirmed_matches && confirmation_matches {
+            let original = &self.sandboxes[index];
+            original.confirmed_renewal.as_ref().map(|previous| {
+                let old = original.find_operation(&previous.request.request.binding.key);
+                let old_saved_matches_and_not_last = old.is_some_and(|record| {
+                    saved_result(record).as_ref() == Some(previous)
+                        && original.operations.last() != Some(record)
+                });
+                let old_has_sampled_time =
+                    old.is_some_and(|record| record.acceptance_time.sampled_at_ms().is_some());
+                PreviousRenewalCheck {
+                    matches_result: previous == result,
+                    accepted_version: previous.request.accepted_version,
+                    old_record_found: old.is_some(),
+                    old_saved_matches_and_not_last,
+                    old_has_sampled_time,
+                }
+            })
+        } else {
+            None
+        };
+        match decide_confirm_renewal(
+            confirmed_matches,
+            confirmation_matches,
+            result.request.accepted_version,
+            previous_check,
+        )? {
+            RenewalConfirmationDecision::Idempotent => return Ok(self.clone()),
+            RenewalConfirmationDecision::RecordInitial
+            | RenewalConfirmationDecision::CompactAndAdvance => {}
         }
+        let original = &self.sandboxes[index];
         // Finish the immutable projection before borrowing the destination.
         // No reference into next crosses the ordered copy loop.
         let replacement = if let Some(previous) = &original.confirmed_renewal {
             let old = original
                 .find_operation(&previous.request.request.binding.key)
                 .ok_or(DecisionError::Invalid)?;
-            if saved_result(old).as_ref() != Some(previous)
-                || original.operations.last() == Some(old)
-            {
-                return Err(DecisionError::Conflict);
-            }
             let sampled = old
                 .acceptance_time
                 .sampled_at_ms()
@@ -213,5 +350,120 @@ impl CenterState {
             return Err(DecisionError::Invalid);
         }
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn version_link_enforces_strict_monotone_compaction_holes() {
+        assert!(!valid_version_link_fields(
+            1,
+            ExpectedSession::Absent,
+            None,
+            None
+        ));
+        assert!(valid_version_link_fields(
+            1,
+            ExpectedSession::Version(1),
+            None,
+            None
+        ));
+        assert!(!valid_version_link_fields(
+            1,
+            ExpectedSession::Version(2),
+            None,
+            None
+        ));
+        assert!(valid_version_link_fields(
+            1,
+            ExpectedSession::Version(2),
+            Some(2),
+            Some(3)
+        ));
+        assert!(!valid_version_link_fields(
+            1,
+            ExpectedSession::Version(3),
+            Some(2),
+            Some(3)
+        ));
+        assert!(!valid_version_link_fields(
+            3,
+            ExpectedSession::Version(2),
+            Some(2),
+            Some(4)
+        ));
+    }
+
+    #[test]
+    fn renewal_checkpoint_and_decide_confirm_enforce_order_and_progress() {
+        assert_eq!(sdk_confirmation_order_step(true, 1, Some(2), false), None);
+        assert_eq!(
+            sdk_confirmation_order_step(true, 3, Some(2), false),
+            Some(true)
+        );
+        assert_eq!(sdk_confirmation_order_step(true, 4, Some(2), true), None);
+
+        assert!(valid_renewal_checkpoint_core(
+            true,
+            Some(3),
+            true,
+            Some(2),
+            true,
+            false
+        ));
+        assert!(!valid_renewal_checkpoint_core(
+            true,
+            Some(3),
+            true,
+            Some(2),
+            true,
+            true
+        ));
+        assert!(!valid_renewal_checkpoint_core(
+            true,
+            Some(3),
+            true,
+            Some(3),
+            true,
+            false
+        ));
+
+        assert_eq!(
+            decide_confirm_renewal(true, true, 2, None),
+            Ok(RenewalConfirmationDecision::RecordInitial)
+        );
+        assert_eq!(
+            decide_confirm_renewal(
+                true,
+                true,
+                3,
+                Some(PreviousRenewalCheck {
+                    matches_result: false,
+                    accepted_version: 3,
+                    old_record_found: true,
+                    old_saved_matches_and_not_last: true,
+                    old_has_sampled_time: true,
+                })
+            ),
+            Err(DecisionError::Stale)
+        );
+        assert_eq!(
+            decide_confirm_renewal(
+                true,
+                true,
+                4,
+                Some(PreviousRenewalCheck {
+                    matches_result: false,
+                    accepted_version: 3,
+                    old_record_found: true,
+                    old_saved_matches_and_not_last: true,
+                    old_has_sampled_time: true,
+                })
+            ),
+            Ok(RenewalConfirmationDecision::CompactAndAdvance)
+        );
     }
 }

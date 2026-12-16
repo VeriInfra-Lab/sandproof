@@ -33,31 +33,95 @@ fn remember_host(
     remember(first, FaultRecord::host(stage, kind, context));
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReclaimTargetKind {
+    OpenFence,
+    PrepareVm,
+    Ipv4Network,
+    Activation,
+    TerminalFence,
+    StopVm,
+    AbortPrepare,
+    CleanupVm,
+    Unchecked,
+}
+
+/// Classify which exact current-incarnation journal predicate validates a reclaim action.
+pub(crate) fn classify_reclaim_target(command: &core::Command) -> ReclaimTargetKind {
+    match command {
+        core::Command::InstallFence {
+            terminal: false, ..
+        } => ReclaimTargetKind::OpenFence,
+        core::Command::PrepareVm { .. } => ReclaimTargetKind::PrepareVm,
+        core::Command::ConfigureNetwork {
+            policy: core::NetworkPolicy::Ipv4 { .. },
+            ..
+        } => ReclaimTargetKind::Ipv4Network,
+        core::Command::ActivateVm { .. } => ReclaimTargetKind::Activation,
+        core::Command::InstallFence { terminal: true, .. } => ReclaimTargetKind::TerminalFence,
+        core::Command::StopVm { .. } => ReclaimTargetKind::StopVm,
+        core::Command::AbortPrepare { .. } => ReclaimTargetKind::AbortPrepare,
+        core::Command::CleanupVm { .. } => ReclaimTargetKind::CleanupVm,
+        _ => ReclaimTargetKind::Unchecked,
+    }
+}
+
+/// Pure reclaim-target binding gate for `matches_current_reclaim`:
+/// forbids startup `PrepareVm`/`ActivateVm` reclaim once the sandbox is terminally
+/// `Revoking`, requires the corresponding exact journal binding check for every
+/// reclaimable command kind, and permits `Unchecked` commands otherwise.
+pub(crate) fn matches_reclaim_target(
+    command: &core::Command,
+    journal_matches: Option<bool>,
+    terminal_revoking: bool,
+) -> bool {
+    let kind = classify_reclaim_target(command);
+    if terminal_revoking
+        && matches!(
+            kind,
+            ReclaimTargetKind::PrepareVm | ReclaimTargetKind::Activation
+        )
+    {
+        return false;
+    }
+    match kind {
+        ReclaimTargetKind::Unchecked => true,
+        _ => matches!(journal_matches, Some(true)),
+    }
+}
+
 fn matches_current_reclaim(
     journal: &ControllerJournal,
     world: &core::World,
     action: &WorkAction<core::EffectId>,
 ) -> Result<bool, ApplicationError> {
-    let matches = match action.command.command() {
-        core::Command::InstallFence {
-            terminal: false, ..
-        } => journal.matches_current_open_fence(world, action),
-        core::Command::PrepareVm { .. } => journal.matches_current_prepare(world, action),
-        core::Command::ConfigureNetwork {
-            policy: core::NetworkPolicy::Ipv4 { .. },
-            ..
-        } => journal.matches_current_network(world, action),
-        core::Command::ActivateVm { .. } => journal.matches_current_activation(world, action),
-        core::Command::InstallFence { terminal: true, .. } => {
-            journal.matches_current_terminal_fence(world, action)
+    let command = action.command.command();
+    let sandbox = command.sandbox();
+    let terminal_revoking = world
+        .sandbox_record(sandbox)
+        .is_some_and(|record| record.phase == core::Phase::Revoking && record.terminal);
+    let journal_matches = match classify_reclaim_target(command) {
+        ReclaimTargetKind::OpenFence => Some(journal.matches_current_open_fence(world, action)),
+        ReclaimTargetKind::PrepareVm => Some(journal.matches_current_prepare(world, action)),
+        ReclaimTargetKind::Ipv4Network => Some(journal.matches_current_network(world, action)),
+        ReclaimTargetKind::Activation => Some(journal.matches_current_activation(world, action)),
+        ReclaimTargetKind::TerminalFence => {
+            Some(journal.matches_current_terminal_fence(world, action))
         }
-        core::Command::StopVm { .. } => journal.matches_current_stop(world, action),
-        core::Command::AbortPrepare { .. } => journal.matches_current_abort_prepare(world, action),
-        core::Command::CleanupVm { .. } => journal.matches_current_cleanup(world, action),
-        _ => return Ok(true),
-    };
-    matches
-        .map_err(|error| map_journal_at(error, FaultStage::Reclaim, FaultContext::action(action)))
+        ReclaimTargetKind::StopVm => Some(journal.matches_current_stop(world, action)),
+        ReclaimTargetKind::AbortPrepare => {
+            Some(journal.matches_current_abort_prepare(world, action))
+        }
+        ReclaimTargetKind::CleanupVm => Some(journal.matches_current_cleanup(world, action)),
+        ReclaimTargetKind::Unchecked => None,
+    }
+    .transpose()
+    .map_err(|error| map_journal_at(error, FaultStage::Reclaim, FaultContext::action(action)))?;
+    Ok(matches_reclaim_target(
+        command,
+        journal_matches,
+        terminal_revoking,
+    ))
 }
 
 fn reclaim_uncertain_actions<H: WorkRecovery>(
@@ -158,24 +222,39 @@ fn reclaim_uncertain_actions<H: WorkRecovery>(
     Ok(recovered)
 }
 
-fn effect_needs_recovery(world: &core::World, effect: &core::EffectId) -> bool {
-    if core::maintenance::released_execution::discharged(world, effect) {
+/// Pure recovery-need classifier for `effect_needs_recovery`:
+/// discharged and settled (`Acknowledged`, `RetiredBy*`) effects never require recovery;
+/// `Dispatched`, `OutcomeUnknown`, and `None` always require recovery; `Committed`
+/// requires recovery unless `committed_dispatch_active` is explicitly `Some(false)`.
+pub(crate) fn needs_effect_recovery(
+    discharged: bool,
+    status: Option<core::EffectStatus>,
+    committed_dispatch_active: Option<bool>,
+) -> bool {
+    if discharged {
         return false;
     }
-    match world.effect_status(effect) {
+    match status {
         Some(
             core::EffectStatus::Acknowledged(_)
             | core::EffectStatus::RetiredByStop(_)
             | core::EffectStatus::RetiredByCaptureEnd(_)
             | core::EffectStatus::RetiredByCaptureDrain(_),
         ) => false,
-        Some(core::EffectStatus::Committed) => {
-            // A terminal intent forbids the original startup dispatch. This
-            // action was never claimed, so it owns no unknown physical work.
-            // Already Dispatched/OutcomeUnknown actions still block below.
-            if core::effect::startup_dispatch_revoked(world, effect.command()) {
-                return false;
-            }
+        Some(core::EffectStatus::Committed) => !matches!(committed_dispatch_active, Some(false)),
+        Some(core::EffectStatus::Dispatched | core::EffectStatus::OutcomeUnknown) | None => true,
+    }
+}
+
+fn effect_needs_recovery(world: &core::World, effect: &core::EffectId) -> bool {
+    let discharged = core::maintenance::released_execution::discharged(world, effect);
+    let status = world.effect_status(effect);
+    let committed_dispatch_active = if !discharged && status == Some(core::EffectStatus::Committed)
+    {
+        // A terminal intent forbids the original startup dispatch. This
+        // action was never claimed, so it owns no unknown physical work.
+        // Already Dispatched/OutcomeUnknown actions still block below.
+        let active = !core::effect::startup_dispatch_revoked(world, effect.command()) && {
             // Failed creates can retain unclaimed startup actions. Use the
             // dispatcher's core preview to distinguish obsolete work; never
             // suppress a dispatched action whose physical result is unknown.
@@ -187,9 +266,12 @@ fn effect_needs_recovery(world: &core::World, effect: &core::EffectId) -> bool {
                 )
                 .is_ok()
             })
-        }
-        Some(core::EffectStatus::Dispatched | core::EffectStatus::OutcomeUnknown) | None => true,
-    }
+        };
+        Some(active)
+    } else {
+        None
+    };
+    needs_effect_recovery(discharged, status, committed_dispatch_active)
 }
 
 pub(super) fn reclaimed_sandboxes(world: &core::World) -> BTreeSet<core::SandboxId> {
@@ -464,6 +546,28 @@ pub(super) fn host_routes_drained<H: ControllerHost>(
     })
 }
 
+/// Pure per-effect host-slot binding eligibility guard for `can_install_host_slot_binding`:
+/// permits binding unless an effect of the current incarnation is already claimed/active
+/// (other than a terminal fence for an unlaunched `Revoking` instance).
+#[must_use]
+pub(crate) fn permits_host_slot_binding(
+    record: &core::SandboxRecord,
+    effect_status: Option<core::EffectStatus>,
+    settled_prior: bool,
+    command: &core::Command,
+) -> bool {
+    if matches!(effect_status, Some(core::EffectStatus::Committed)) || settled_prior {
+        return true;
+    }
+    if !record.terminal || !matches!(record.phase, core::Phase::Revoking) {
+        return false;
+    }
+    if record.current_vm.is_some() {
+        return false;
+    }
+    matches!(command, core::Command::InstallFence { terminal: true, .. })
+}
+
 /// Whether a committed physical position may acquire its missing host binding.
 ///
 /// Startup inventory and managed recovery must use the same rule: no host work
@@ -476,16 +580,14 @@ pub fn can_install_host_slot_binding(world: &core::World, sandbox: core::Sandbox
     let Some(record) = world.sandbox_record(sandbox) else {
         return false;
     };
-    let terminal_before_launch =
-        record.terminal && record.phase == core::Phase::Revoking && record.current_vm.is_none();
     world.effect_ids().iter().all(|effect| {
         effect.command().sandbox() != sandbox
-            || world.effect_status(effect) == Some(core::EffectStatus::Committed)
-            || settled_prior_incarnation(world, effect, record.generation)
-            // A terminal fence alone cannot prepare or launch a VM. Any
-            // claimed opening fence, prepare or other action still blocks.
-            || (terminal_before_launch
-                && matches!(effect.command(), core::Command::InstallFence { terminal: true, .. }))
+            || permits_host_slot_binding(
+                record,
+                world.effect_status(effect),
+                settled_prior_incarnation(world, effect, record.generation),
+                effect.command(),
+            )
     })
 }
 

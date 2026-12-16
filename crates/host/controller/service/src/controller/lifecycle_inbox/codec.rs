@@ -36,6 +36,53 @@ impl InboxLoadEffects for super::super::checkpoint::StandardConfigRead<'_> {
     }
 }
 
+/// Pure `SQLite` inbox row-size and reserve-bounds check extracted from
+/// `codec::load_using`.
+#[must_use]
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "non-negative i64 values are guarded before casting to u64"
+)]
+pub(crate) fn inbox_row_bounds_valid(length: i64, reserve: i64, max_sql_value_bytes: u64) -> bool {
+    if length < 0 || reserve < 0 {
+        return false;
+    }
+    let length = length as u64;
+    let reserve = reserve as u64;
+    reserve >= length && reserve <= max_sql_value_bytes && reserve <= 16 * 1024 * 1024
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChargedBytesError {
+    CorruptStore,
+    MaintenanceCapacity,
+}
+
+/// Pure `SQLite` `charged_bytes` bounds and overflow-free arithmetic guard
+/// extracted from `codec::charged_bytes`.
+#[expect(
+    clippy::cast_sign_loss,
+    reason = "future_sql is checked non-negative before casting to u64"
+)]
+pub(crate) fn compute_charged_bytes(
+    current: u64,
+    length: u64,
+    future_sql: i64,
+    max_sql_value_bytes: u64,
+) -> Result<u64, ChargedBytesError> {
+    if future_sql < 0 {
+        return Err(ChargedBytesError::CorruptStore);
+    }
+    let future = future_sql as u64;
+    if future < length || future > max_sql_value_bytes {
+        return Err(ChargedBytesError::CorruptStore);
+    }
+    current
+        .checked_sub(length)
+        .and_then(|n| n.checked_add(future))
+        .ok_or(ChargedBytesError::MaintenanceCapacity)
+}
+
 pub(in crate::controller) fn load(connection: &Connection) -> Result<Option<Inbox>, JournalError> {
     load_using::<
         super::native_retirement::StandardRetirementEncoding,
@@ -82,17 +129,10 @@ pub(super) fn load_using<
     let (length, reserve): (i64, i64) = effects.query_i64_pair(
         "SELECT length(state_json),reserve_bytes FROM controller_lifecycle_inbox WHERE id=1",
     )?;
-    if length < 0 {
-        return Err(JournalError::CorruptStore);
-    }
-    let length = length.cast_unsigned();
-    if reserve < 0 {
+    if !inbox_row_bounds_valid(length, reserve, cap.max_sql_value_bytes) {
         return Err(JournalError::CorruptStore);
     }
     let reserve = reserve.cast_unsigned();
-    if reserve < length || reserve > cap.max_sql_value_bytes || reserve > 16 * 1024 * 1024 {
-        return Err(JournalError::CorruptStore);
-    }
     let (bytes, sha): (Vec<u8>, Vec<u8>) = effects
         .query_bytes_pair("SELECT state_json,sha256 FROM controller_lifecycle_inbox WHERE id=1")?;
     let inbox: Inbox = effects
@@ -358,14 +398,13 @@ pub(in crate::controller) fn charged_bytes(
         .as_blob()
         .map_err(|_| JournalError::CorruptStore)?
         .len() as u64;
-    let future = u64::try_from(row.get::<_, i64>(3)?).map_err(|_| JournalError::CorruptStore)?;
-    if future < length || future > cap.max_sql_value_bytes {
-        return Err(JournalError::CorruptStore);
-    }
-    current
-        .checked_sub(length)
-        .and_then(|n| n.checked_add(future))
-        .ok_or(JournalError::MaintenanceCapacity)
+    let future_sql = row.get::<_, i64>(3)?;
+    compute_charged_bytes(current, length, future_sql, cap.max_sql_value_bytes).map_err(|err| {
+        match err {
+            ChargedBytesError::CorruptStore => JournalError::CorruptStore,
+            ChargedBytesError::MaintenanceCapacity => JournalError::MaintenanceCapacity,
+        }
+    })
 }
 
 // Two original BLOB reads, preserving the requested order and first error.

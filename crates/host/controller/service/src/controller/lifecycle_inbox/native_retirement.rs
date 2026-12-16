@@ -46,6 +46,69 @@ impl RetirementEncoding for StandardRetirementEncoding {
     }
 }
 
+/// Pure saved native-retirement receipt validation guard extracted from
+/// `native_retirement::validate_saved_using`.
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure decision mirrors every saved receipt, session, and quiescence invariant"
+)]
+pub(crate) fn native_retirement_receipt_valid(
+    session_terminal: bool,
+    session_local: Option<InternalLocalBinding>,
+    saved_local: InternalLocalBinding,
+    last_operation: &LifecycleOperation,
+    last_accepted_version: u64,
+    session_current_version: u64,
+    last_local_operation: Option<core::OperationId>,
+    saved_request_binding: ContentDigest,
+    expected_request_binding: ContentDigest,
+    request: RetireRequest,
+    encoded_len: usize,
+) -> bool {
+    let qc = request.quiescence;
+    session_terminal
+        && session_local == Some(saved_local)
+        && is_destroy_operation(last_operation)
+        && last_accepted_version == session_current_version
+        && last_local_operation == Some(request.operation)
+        && saved_request_binding == expected_request_binding
+        && request.sandbox == saved_local.sandbox
+        && request.owner == saved_local.owner
+        && qc.sandbox == request.sandbox
+        && qc.owner == request.owner
+        && qc.epoch == request.epoch
+        && qc.operation == request.operation
+        && matches!(qc.worker_drained, QuiescenceStatus::Confirmed)
+        && matches!(qc.data_connections_drained, QuiescenceStatus::Confirmed)
+        && matches!(qc.host_resources_reclaimed, QuiescenceStatus::Confirmed)
+        && matches!(qc.external_pins_released, QuiescenceStatus::Confirmed)
+        && encoded_len <= 8192
+}
+
+/// Pure native-retirement readiness guard extracted from `native_retirement::ready`.
+#[must_use]
+pub(crate) fn permits_native_retirement_ready(
+    session_terminal: bool,
+    has_saved_receipt: bool,
+    last_operation: &LifecycleOperation,
+    last_local_operation: Option<core::OperationId>,
+    local_owner: core::TenantId,
+    row: &core::SandboxRecord,
+    world_cleanup_ok: bool,
+) -> bool {
+    session_terminal
+        && !has_saved_receipt
+        && is_destroy_operation(last_operation)
+        && row.terminal
+        && row.phase == core::Phase::Destroyed
+        && row.owner == local_owner
+        && row
+            .current_operation
+            .is_some_and(|op| Some(op.id) == last_local_operation)
+        && world_cleanup_ok
+}
+
 pub(super) fn validate_saved(session: &Session) -> Result<(), JournalError> {
     validate_saved_using::<StandardRetirementEncoding>(session)
 }
@@ -57,26 +120,21 @@ pub(super) fn validate_saved_using<E: RetirementEncoding>(
         return Ok(());
     };
     let last = session.last_entry().ok_or(JournalError::CorruptStore)?;
-    let request = saved.retirement;
-    let qc = request.quiescence;
-    if !session.terminal
-        || session.local != Some(saved.local)
-        || !is_destroy_operation(&last.intent.request.operation)
-        || last.intent.accepted_version != session.current_version
-        || last.local_operation != Some(request.operation)
-        || saved.request_binding != E::digest(&E::encode_intent(&last.intent)?)
-        || request.sandbox != saved.local.sandbox
-        || request.owner != saved.local.owner
-        || qc.sandbox != request.sandbox
-        || qc.owner != request.owner
-        || qc.epoch != request.epoch
-        || qc.operation != request.operation
-        || qc.worker_drained != QuiescenceStatus::Confirmed
-        || qc.data_connections_drained != QuiescenceStatus::Confirmed
-        || qc.host_resources_reclaimed != QuiescenceStatus::Confirmed
-        || qc.external_pins_released != QuiescenceStatus::Confirmed
-        || E::encode_receipt(saved)?.len() > 8192
-    {
+    let expected_binding = E::digest(&E::encode_intent(&last.intent)?);
+    let encoded_len = E::encode_receipt(saved)?.len();
+    if !native_retirement_receipt_valid(
+        session.terminal,
+        session.local,
+        saved.local,
+        &last.intent.request.operation,
+        last.intent.accepted_version,
+        session.current_version,
+        last.local_operation,
+        saved.request_binding,
+        expected_binding,
+        saved.retirement,
+        encoded_len,
+    ) {
         return Err(JournalError::CorruptStore);
     }
     Ok(())
@@ -118,18 +176,15 @@ pub(in crate::controller) fn ready(
     let Some(row) = world.sandbox_record(sandbox) else {
         return Ok(false);
     };
-    if !session.terminal
-        || session.native_retirement.is_some()
-        || !matches!(
-            last.intent.request.operation,
-            LifecycleOperation::Destroy { .. }
-        )
-        || row.owner != local.owner
-        || row
-            .current_operation
-            .is_none_or(|op| Some(op.id) != last.local_operation)
-        || core::maintenance::retirement::validate_terminal_cleanup(world, sandbox).is_err()
-    {
+    if !permits_native_retirement_ready(
+        session.terminal,
+        session.native_retirement.is_some(),
+        &last.intent.request.operation,
+        last.local_operation,
+        local.owner,
+        row,
+        core::maintenance::retirement::validate_terminal_cleanup(world, sandbox).is_ok(),
+    ) {
         return Ok(false);
     }
     match source_work::validate_terminal_sources(connection, world, sandbox) {
@@ -238,6 +293,6 @@ pub(in crate::controller) fn record(
     codec::save(connection, &inbox)
 }
 
-fn is_destroy_operation(operation: &LifecycleOperation) -> bool {
+pub(crate) fn is_destroy_operation(operation: &LifecycleOperation) -> bool {
     matches!(operation, LifecycleOperation::Destroy { .. })
 }

@@ -87,7 +87,10 @@ fn save(connection: &rusqlite::Connection, sources: &codec::Sources) -> Result<(
     codec::save(connection, sources, sources.max_sessions)
 }
 
-fn reservation(full: &FullCaptureWorkRequest) -> Result<u64, JournalError> {
+/// Pure overflow-free capture material byte-budget reservation extracted from
+/// `source_work::full::reservation`.
+#[must_use]
+pub(crate) fn full_capture_reservation(full: &FullCaptureWorkRequest) -> Option<u64> {
     // Original files plus a complete staging/sealed copy may overlap. Reserve
     // maximum manifest/metadata bytes before any physical effect, not afterwards.
     full.state_bytes
@@ -95,7 +98,35 @@ fn reservation(full: &FullCaptureWorkRequest) -> Result<u64, JournalError> {
         .and_then(|n| n.checked_add(full.disk_bytes))
         .and_then(|n| n.checked_mul(2))
         .and_then(|n| n.checked_add(2 * 262_144 + 65_536))
-        .ok_or(JournalError::MaintenanceCapacity)
+}
+
+/// Pure unload maintenance cleanup parent-link closure check extracted from
+/// `ControllerJournal::lifecycle_capture_action_record`.
+#[must_use]
+pub(crate) fn unload_cleanup_matches_capture(
+    command: &core::Command,
+    logical_origin: Option<core::EffectOrigin>,
+    sandbox: core::SandboxId,
+    row: Option<&core::SandboxRecord>,
+    capture_operation: Option<core::OperationId>,
+) -> bool {
+    matches!(
+        command,
+        core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. }
+    ) && matches!(
+        logical_origin,
+        Some(core::EffectOrigin::Maintenance(origin_sandbox)) if origin_sandbox == sandbox
+    ) && row.is_some_and(|row| {
+        !row.terminal
+            && row.phase == core::Phase::Paused
+            && row
+                .current_operation
+                .is_some_and(|op| Some(op.id) == capture_operation)
+    })
+}
+
+fn reservation(full: &FullCaptureWorkRequest) -> Result<u64, JournalError> {
+    full_capture_reservation(full).ok_or(JournalError::MaintenanceCapacity)
 }
 
 impl SourceWorkRecord {
@@ -208,21 +239,15 @@ impl super::ControllerJournal {
                 // Unload's maintenance cleanup belongs to the current Pause, not
                 // whichever capture happened to be first in the retained array.
                 let sandbox = record.work.anchor.local.sandbox;
-                matches!(
+                unload_cleanup_matches_capture(
                     action.command.command(),
-                    core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. }
-                ) && world
-                    .logical_effect(&action.command.logical)
-                    .is_some_and(|logical| {
-                        logical.origin == core::EffectOrigin::Maintenance(sandbox)
-                    })
-                    && world.sandbox_record(sandbox).is_some_and(|row| {
-                        !row.terminal
-                            && row.phase == core::Phase::Paused
-                            && row
-                                .current_operation
-                                .is_some_and(|op| Some(op.id) == record.capture_operation())
-                    })
+                    world
+                        .logical_effect(&action.command.logical)
+                        .map(|logical| logical.origin),
+                    sandbox,
+                    world.sandbox_record(sandbox),
+                    record.capture_operation(),
+                )
             })
         });
         self.committed_world.check_identity(&tx)?;

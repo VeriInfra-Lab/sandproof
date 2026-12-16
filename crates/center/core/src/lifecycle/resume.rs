@@ -9,16 +9,27 @@ use sandproof_protocol::lifecycle::{
     CaptureId, CurrentResumeReadiness, ExpectedSession, LifecycleOperation, ResumeObservation,
 };
 
+pub(crate) fn next_capture_step(maximum: u64, operation: &LifecycleOperation) -> u64 {
+    if let LifecycleOperation::Unload { capture, .. } = operation {
+        let value = capture.get();
+        if value > maximum { value } else { maximum }
+    } else {
+        maximum
+    }
+}
+
+pub(crate) fn next_capture_value(maximum: u64) -> Result<u64, DecisionError> {
+    maximum.checked_add(1).ok_or(DecisionError::Exhausted)
+}
+
 pub(super) fn next_capture(
     history: &[LifecycleOperationRecord],
 ) -> Result<CaptureId, DecisionError> {
     let mut maximum = 0u64;
     for operation in history {
-        if let LifecycleOperation::Unload { capture, .. } = operation.intent.request.operation {
-            maximum = maximum.max(capture.get());
-        }
+        maximum = next_capture_step(maximum, &operation.intent.request.operation);
     }
-    let value = maximum.checked_add(1).ok_or(DecisionError::Exhausted)?;
+    let value = next_capture_value(maximum)?;
     CaptureId::try_from(value).map_err(|_| DecisionError::Exhausted)
 }
 
@@ -150,6 +161,71 @@ pub(crate) fn permits_resume_admission(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResumeNodeSnapshot {
+    pub(crate) mode: crate::NodeMode,
+    pub(crate) healthy_until_ms: u64,
+    pub(crate) protocol_version: u16,
+    pub(crate) free: sandproof_protocol::internal::lifecycle::Resources,
+}
+
+pub(crate) fn resume_node_reachable(
+    snapshot: Option<ResumeNodeSnapshot>,
+    now_ms: u64,
+    expected_protocol_version: u16,
+) -> bool {
+    let Some(node) = snapshot else {
+        return false;
+    };
+    matches!(
+        node.mode,
+        crate::NodeMode::Accepting | crate::NodeMode::Draining
+    ) && node.healthy_until_ms > now_ms
+        && node.protocol_version == expected_protocol_version
+}
+
+pub(crate) fn resume_node_fits_free(
+    snapshot: Option<ResumeNodeSnapshot>,
+    required: sandproof_protocol::internal::lifecycle::Resources,
+) -> bool {
+    let Some(node) = snapshot else {
+        return false;
+    };
+    let disk_bytes = 0u64;
+    required.instances <= node.free.instances
+        && required.cpu <= node.free.cpu
+        && required.memory_bytes <= node.free.memory_bytes
+        && disk_bytes <= node.free.disk_bytes
+}
+
+pub(crate) fn resumed_renew_facts_match_prior(
+    base_matches: bool,
+    prior: &super::CurrentReadyFacts,
+    facts: &super::CurrentReadyFacts,
+    end_at_ms: i64,
+    extend_only: bool,
+) -> Result<bool, DecisionError> {
+    if end_at_ms < 0 {
+        return Err(DecisionError::Invalid);
+    }
+    #[allow(clippy::cast_sign_loss, reason = "negative end_at_ms rejected above")]
+    let target_end = end_at_ms as u64;
+    let expected = if extend_only {
+        if prior.end_at_ms >= target_end {
+            prior.end_at_ms
+        } else {
+            target_end
+        }
+    } else {
+        target_end
+    };
+    Ok(base_matches
+        && facts.started_at_ms == prior.started_at_ms
+        && facts.max_end_at_ms == prior.max_end_at_ms
+        && facts.startup_deadline_ms == prior.startup_deadline_ms
+        && facts.end_at_ms == expected)
+}
+
 #[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
 pub(crate) fn decide_resume_observation(
     terminating: bool,
@@ -205,14 +281,22 @@ impl CenterState {
             .acceptance_time
             .sampled_at_ms()
             .ok_or(DecisionError::Invalid)?;
-        let node = self
+        let snapshot = self
             .nodes
             .iter()
-            .find(|node| node.identity == prior.intent.request.binding.node);
-        let node_reachable = self.node_is_reachable(&prior.intent.request.binding.node, now_ms)
-            && node.is_some_and(|n| {
-                n.protocol_version == sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION
+            .find(|node| node.identity == prior.intent.request.binding.node)
+            .map(|node| ResumeNodeSnapshot {
+                mode: node.mode,
+                healthy_until_ms: node.healthy_until_ms,
+                protocol_version: node.protocol_version,
+                free: node.free,
             });
+        let node_reachable = self.node_is_reachable(&prior.intent.request.binding.node, now_ms)
+            && resume_node_reachable(
+                snapshot,
+                now_ms,
+                sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION,
+            );
         permits_resume_admission(
             previous.phase(),
             previous.terminating(),
@@ -232,13 +316,7 @@ impl CenterState {
         else {
             return Err(DecisionError::Invalid);
         };
-        let reacquired = sandproof_protocol::internal::lifecycle::Resources {
-            instances: create.resources.instances,
-            cpu: create.resources.cpu,
-            memory_bytes: create.resources.memory_bytes,
-            disk_bytes: 0,
-        };
-        if !node.is_some_and(|n| reacquired.fits(n.free)) {
+        if !resume_node_fits_free(snapshot, create.resources) {
             return Err(DecisionError::Capacity);
         }
         let target_incarnation = source
@@ -397,7 +475,7 @@ fn resumed_observed_facts_match(
     } else {
         &current.intent
     };
-    let mut matches = if matches!(lifetime.request.operation, LifecycleOperation::Renew { .. }) {
+    let matches = if matches!(lifetime.request.operation, LifecycleOperation::Renew { .. }) {
         facts.matches_resumed_renewal(origin, lifetime, source)
     } else {
         facts.matches_resumed(origin, source)
@@ -410,16 +488,7 @@ fn resumed_observed_facts_match(
         && current.running().is_none()
     {
         let prior = session.last_running().ok_or(DecisionError::Invalid)?;
-        let target_end = u64::try_from(end_at_ms).map_err(|_| DecisionError::Invalid)?;
-        let expected = if extend_only {
-            prior.end_at_ms.max(target_end)
-        } else {
-            target_end
-        };
-        matches &= facts.started_at_ms == prior.started_at_ms
-            && facts.max_end_at_ms == prior.max_end_at_ms
-            && facts.startup_deadline_ms == prior.startup_deadline_ms
-            && facts.end_at_ms == expected;
+        return resumed_renew_facts_match_prior(matches, prior, facts, end_at_ms, extend_only);
     }
     Ok(matches)
 }
@@ -440,4 +509,117 @@ pub(super) fn resume_source(
         .as_ref()?
         .outcome
         .unloaded()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::NodeMode;
+    use sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION;
+    use sandproof_protocol::internal::lifecycle::Resources;
+
+    #[test]
+    fn resume_node_eligibility_checks_mode_protocol_health_and_free() {
+        let free = Resources {
+            instances: 1,
+            cpu: 2,
+            memory_bytes: 1024,
+            disk_bytes: 0,
+        };
+        let required = Resources {
+            instances: 1,
+            cpu: 2,
+            memory_bytes: 1024,
+            disk_bytes: 4096,
+        };
+        let draining = Some(ResumeNodeSnapshot {
+            mode: NodeMode::Draining,
+            healthy_until_ms: 500,
+            protocol_version: INTERNAL_PROTOCOL_VERSION,
+            free,
+        });
+        assert!(resume_node_reachable(
+            draining,
+            499,
+            INTERNAL_PROTOCOL_VERSION
+        ));
+        assert!(!resume_node_reachable(
+            draining,
+            500,
+            INTERNAL_PROTOCOL_VERSION
+        ));
+        assert!(resume_node_fits_free(draining, required));
+
+        let bad_proto = Some(ResumeNodeSnapshot {
+            protocol_version: INTERNAL_PROTOCOL_VERSION + 1,
+            ..draining.unwrap()
+        });
+        assert!(!resume_node_reachable(
+            bad_proto,
+            100,
+            INTERNAL_PROTOCOL_VERSION
+        ));
+
+        let offline = Some(ResumeNodeSnapshot {
+            mode: NodeMode::Unreachable,
+            ..draining.unwrap()
+        });
+        assert!(!resume_node_reachable(
+            offline,
+            100,
+            INTERNAL_PROTOCOL_VERSION
+        ));
+
+        let low_mem = Some(ResumeNodeSnapshot {
+            free: Resources {
+                memory_bytes: 512,
+                ..free
+            },
+            ..draining.unwrap()
+        });
+        assert!(!resume_node_fits_free(low_mem, required));
+    }
+
+    #[test]
+    fn next_capture_and_resumed_renew_preserve_lineage_and_bounds() {
+        assert_eq!(next_capture_step(2, &LifecycleOperation::Destroy {}), 2);
+        assert_eq!(
+            next_capture_step(
+                2,
+                &LifecycleOperation::Unload {
+                    source_incarnation: 1.try_into().unwrap(),
+                    capture: 5.try_into().unwrap(),
+                }
+            ),
+            5
+        );
+        assert_eq!(next_capture_value(5), Ok(6));
+        assert_eq!(next_capture_value(u64::MAX), Err(DecisionError::Exhausted));
+
+        let prior = super::super::CurrentReadyFacts {
+            started_at_ms: 100,
+            end_at_ms: 500,
+            max_end_at_ms: 1000,
+            startup_deadline_ms: 150,
+            observed_at_ms: 200,
+        };
+        let mut facts = prior.clone();
+        assert_eq!(
+            resumed_renew_facts_match_prior(true, &prior, &facts, 300, true),
+            Ok(true)
+        );
+        facts.end_at_ms = 300;
+        assert_eq!(
+            resumed_renew_facts_match_prior(true, &prior, &facts, 300, true),
+            Ok(false)
+        );
+        assert_eq!(
+            resumed_renew_facts_match_prior(true, &prior, &facts, 300, false),
+            Ok(true)
+        );
+        assert_eq!(
+            resumed_renew_facts_match_prior(true, &prior, &facts, -1, false),
+            Err(DecisionError::Invalid)
+        );
+    }
 }

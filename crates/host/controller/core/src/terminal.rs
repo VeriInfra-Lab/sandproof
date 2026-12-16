@@ -52,12 +52,96 @@ fn startup_command_scope(
 /// An already dispatched startup effect can finish after cancellation. It may
 /// add physical resource facts to the original compensation, never reopen
 /// access, replace its operation, or authorize another startup command.
+const fn is_startup_operation_kind(kind: OperationKind) -> bool {
+    match kind {
+        OperationKind::Create | OperationKind::Resume => true,
+        OperationKind::Pause | OperationKind::Kill => false,
+    }
+}
+
+const fn is_compensating_status(status: OperationStatus) -> bool {
+    match status {
+        OperationStatus::Compensating(_) => true,
+        OperationStatus::Pending
+        | OperationStatus::OutcomeUnknown
+        | OperationStatus::Succeeded
+        | OperationStatus::Failed(_) => false,
+    }
+}
+
+const fn is_unresolved_effect_status(status: Option<EffectStatus>) -> bool {
+    match status {
+        Some(EffectStatus::Dispatched | EffectStatus::OutcomeUnknown) => true,
+        Some(
+            EffectStatus::Committed
+            | EffectStatus::Acknowledged(_)
+            | EffectStatus::RetiredByStop(_)
+            | EffectStatus::RetiredByCaptureEnd(_)
+            | EffectStatus::RetiredByCaptureDrain(_),
+        )
+        | None => false,
+    }
+}
+
+const fn is_prepare_command(command: &Command) -> bool {
+    match command {
+        Command::PrepareVm { .. } => true,
+        Command::InstallFence { .. }
+        | Command::ConfigureNetwork { .. }
+        | Command::ActivateVm { .. }
+        | Command::FreezeVm { .. }
+        | Command::ApplyFilePolicy { .. }
+        | Command::SealSnapshot { .. }
+        | Command::CommitSnapshot { .. }
+        | Command::StopVm { .. }
+        | Command::AbortPrepare { .. }
+        | Command::CleanupVm { .. }
+        | Command::CleanupSlot { .. } => false,
+    }
+}
+
+const fn is_non_terminal_fence_command(command: &Command) -> bool {
+    match command {
+        Command::InstallFence { terminal, .. } => !*terminal,
+        Command::PrepareVm { .. }
+        | Command::ConfigureNetwork { .. }
+        | Command::ActivateVm { .. }
+        | Command::FreezeVm { .. }
+        | Command::ApplyFilePolicy { .. }
+        | Command::SealSnapshot { .. }
+        | Command::CommitSnapshot { .. }
+        | Command::StopVm { .. }
+        | Command::AbortPrepare { .. }
+        | Command::CleanupVm { .. }
+        | Command::CleanupSlot { .. } => false,
+    }
+}
+
+fn abort_epoch_relation_ok(
+    same_op: bool,
+    operation: crate::Operation,
+    record_epoch: crate::Epoch,
+    epoch: crate::Epoch,
+) -> bool {
+    if same_op {
+        is_startup_operation_kind(operation.kind)
+            && is_compensating_status(operation.status)
+            && record_epoch == epoch
+    } else {
+        operation.kind == OperationKind::Kill && record_epoch > epoch
+    }
+}
+
 #[must_use]
 pub fn startup_effect_in_current_abort(world: &World, effect: &EffectId) -> bool {
-    let command = effect.command();
     if crate::capture::continuation::activation_in_current_abort(world, effect) {
         return true;
     }
+    startup_effect_in_current_abort_direct(world, effect)
+}
+
+pub(crate) fn startup_effect_in_current_abort_direct(world: &World, effect_id: &EffectId) -> bool {
+    let command = effect_id.command();
     let Some((sandbox, epoch, generation)) = startup_command_scope(world, command) else {
         return false;
     };
@@ -67,7 +151,7 @@ pub fn startup_effect_in_current_abort(world: &World, effect: &EffectId) -> bool
     let Some(operation) = record.current_operation else {
         return false;
     };
-    let Some(logical) = world.logical_effect(&effect.logical) else {
+    let Some(logical) = world.logical_effect(&effect_id.logical) else {
         return false;
     };
     let EffectOrigin::Operation(original_key) = logical.origin else {
@@ -79,49 +163,42 @@ pub fn startup_effect_in_current_abort(world: &World, effect: &EffectId) -> bool
     let Some(plan) = world.operation_plan(original_key) else {
         return false;
     };
-    let is_prepare_for_resume = original.operation.kind == OperationKind::Resume
-        && matches!(command, Command::PrepareVm { .. });
-    let prepare_origin_ok =
-        !is_prepare_for_resume || resumed_prepare_origin(world, original, plan, command, record);
-    let same_compensation = operation.id == original_key.operation
-        && matches!(
-            operation.kind,
-            OperationKind::Create | OperationKind::Resume
-        )
-        && matches!(operation.status, OperationStatus::Compensating(_))
-        && record.epoch == epoch;
-    let later_kill = operation.kind == OperationKind::Kill
-        && operation.id != original_key.operation
-        && record.epoch > epoch;
-    let command_matches = startup_command_matches(world, command, plan, record);
-    let sealed_ok = matches!(
-        command,
-        Command::InstallFence {
-            terminal: false,
-            ..
-        }
-    ) || plan.sealed;
-    record.terminal
-        && record.phase == Phase::Revoking
-        && (same_compensation || later_kill)
-        && matches!(
-            original.operation.kind,
-            OperationKind::Create | OperationKind::Resume
-        )
-        && prepare_origin_ok
-        && original_key.sandbox == sandbox
-        && plan.key == original_key
-        && record.generation == generation
-        && plan.generation == generation
-        && plan.epoch == epoch
-        && sealed_ok
-        && command_matches
-        && logical.current_attempt == effect.attempt
+    if original.operation.kind == OperationKind::Resume
+        && is_prepare_command(command)
+        && !resumed_prepare_origin(world, original, plan, command, record)
+    {
+        return false;
+    }
+    let abort_relation_ok = abort_epoch_relation_ok(
+        operation.id == original_key.operation,
+        operation,
+        record.epoch,
+        epoch,
+    );
+    if !is_non_terminal_fence_command(command) && !plan.sealed {
+        return false;
+    }
+    if !record.terminal
+        || record.phase != Phase::Revoking
+        || !abort_relation_ok
+        || !is_startup_operation_kind(original.operation.kind)
+    {
+        return false;
+    }
+    if original_key.sandbox != sandbox
+        || plan.key != original_key
+        || record.generation != generation
+        || plan.generation != generation
+        || plan.epoch != epoch
+    {
+        return false;
+    }
+    if !startup_command_matches(world, command, plan, record) {
+        return false;
+    }
+    logical.current_attempt == effect_id.attempt
         && logical.result.is_none()
-        && matches!(
-            world.effect_status(effect),
-            Some(EffectStatus::Dispatched | EffectStatus::OutcomeUnknown)
-        )
+        && is_unresolved_effect_status(world.effect_status(effect_id))
 }
 
 // This accepts only a positive observation of the original load after its
@@ -359,12 +436,52 @@ pub fn activation_in_current_abort(world: &World, effect: &EffectId) -> bool {
     if crate::capture::continuation::activation_bound_in_current_abort(world, effect) {
         return true;
     }
+    activation_in_current_abort_direct(world, effect)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn activation_plans_and_resources_ok(
+    world: &World,
+    record: &crate::SandboxRecord,
+    plan: &crate::OperationPlan,
+    current_plan: &crate::OperationPlan,
+    logical: &crate::LogicalEffectRecord,
+    effect_id: &EffectId,
+    original_key: OperationKey,
+    sandbox: SandboxId,
+    epoch: crate::Epoch,
+    generation: crate::Generation,
+    vm: crate::VmId,
+    slot: crate::NetSlotId,
+) -> bool {
+    if plan.key != original_key
+        || !plan.sealed
+        || plan.epoch != epoch
+        || plan.generation != generation
+        || plan.vm != Some(vm)
+        || plan.slot != Some(slot)
+    {
+        return false;
+    }
+    if !plan.stop_vms.contains(&vm)
+        || !plan.close_slots.contains(&slot)
+        || !current_plan.stop_vms.contains(&vm)
+        || !current_plan.close_slots.contains(&slot)
+    {
+        return false;
+    }
+    logical.current_attempt == effect_id.attempt
+        && logical.result.is_none()
+        && activation_resources_match(world, record, sandbox, generation, vm, slot)
+}
+
+pub(crate) fn activation_in_current_abort_direct(world: &World, effect_id: &EffectId) -> bool {
     let Command::ActivateVm {
         sandbox,
         epoch,
         generation,
         vm,
-    } = *effect.command()
+    } = *effect_id.command()
     else {
         return false;
     };
@@ -378,7 +495,7 @@ pub fn activation_in_current_abort(world: &World, effect: &EffectId) -> bool {
         sandbox,
         operation: operation.id,
     };
-    let Some(logical) = world.logical_effects.get(&effect.logical) else {
+    let Some(logical) = world.logical_effects.get(&effect_id.logical) else {
         return false;
     };
     let EffectOrigin::Operation(original_key) = logical.origin else {
@@ -393,21 +510,14 @@ pub fn activation_in_current_abort(world: &World, effect: &EffectId) -> bool {
     let Some(original) = world.operation_record(original_key) else {
         return false;
     };
-    let resume = resume_activation_origin(world, original, plan, effect);
+    let resume = resume_activation_origin(world, original, plan, effect_id);
     if original.operation.kind != OperationKind::Create && !resume {
         return false;
     }
-    let same_compensation = original_key == key
-        && matches!(
-            operation.kind,
-            OperationKind::Create | OperationKind::Resume
-        )
-        && matches!(operation.status, OperationStatus::Compensating(_))
-        && record.epoch == epoch;
-    let later_kill =
-        original_key != key && operation.kind == OperationKind::Kill && record.epoch > epoch;
+    let abort_relation_ok =
+        abort_epoch_relation_ok(original_key == key, operation, record.epoch, epoch);
     if resume
-        && (!(same_compensation || later_kill)
+        && (!abort_relation_ok
             || current_plan.key != key
             || !current_plan.sealed
             || current_plan.epoch != record.epoch
@@ -418,26 +528,30 @@ pub fn activation_in_current_abort(world: &World, effect: &EffectId) -> bool {
     let Some(slot) = plan.slot else {
         return false;
     };
-    record.phase == Phase::Revoking
-        && record.terminal
-        && (same_compensation || later_kill)
-        && operation.epoch == record.epoch
-        && record.generation == generation
-        && record.current_vm == Some(vm)
-        && record.net_slot == Some(slot)
-        && plan.key == original_key
-        && plan.sealed
-        && plan.epoch == epoch
-        && plan.generation == generation
-        && plan.vm == Some(vm)
-        && plan.slot == Some(slot)
-        && plan.stop_vms.contains(&vm)
-        && plan.close_slots.contains(&slot)
-        && current_plan.stop_vms.contains(&vm)
-        && current_plan.close_slots.contains(&slot)
-        && logical.current_attempt == effect.attempt
-        && logical.result.is_none()
-        && activation_resources_match(world, record, sandbox, generation, vm, slot)
+    if record.phase != Phase::Revoking
+        || !record.terminal
+        || !abort_relation_ok
+        || operation.epoch != record.epoch
+        || record.generation != generation
+        || record.current_vm != Some(vm)
+        || record.net_slot != Some(slot)
+    {
+        return false;
+    }
+    activation_plans_and_resources_ok(
+        world,
+        record,
+        plan,
+        current_plan,
+        logical,
+        effect_id,
+        original_key,
+        sandbox,
+        epoch,
+        generation,
+        vm,
+        slot,
+    )
 }
 
 // A restored candidate can be stopped without learning whether activation
@@ -447,7 +561,7 @@ fn resume_activation_origin(
     world: &World,
     original: &crate::OperationLedgerRecord,
     plan: &crate::OperationPlan,
-    effect: &EffectId,
+    effect_id: &EffectId,
 ) -> bool {
     let crate::OperationInput::Resume { source } = original.input else {
         return false;
@@ -457,7 +571,7 @@ fn resume_activation_origin(
         epoch,
         generation,
         vm,
-    } = *effect.command()
+    } = *effect_id.command()
     else {
         return false;
     };

@@ -103,8 +103,8 @@ fn unresolved(world: &World, sandbox: SandboxId) -> bool {
     let mut index = 0;
     let mut found = false;
     while index < world.effect_ids().len() && !found {
-        let effect = &world.effect_ids()[index];
-        found = effect.command().sandbox() == sandbox && effect_unresolved(world, effect);
+        let effect_id = &world.effect_ids()[index];
+        found = effect_id.command().sandbox() == sandbox && effect_unresolved(world, effect_id);
         index += 1;
     }
     found
@@ -438,12 +438,14 @@ fn pause_step(
     record: &crate::SandboxRecord,
     plan: &crate::OperationPlan,
 ) -> WorkflowStep {
-    let accepts_registration = plan
-        .capture
-        .is_some_and(crate::capture::CaptureHandoff::accepts_registration);
-    let may_stop_original = plan
-        .capture
-        .is_some_and(crate::capture::CaptureHandoff::may_stop_original);
+    let accepts_registration = match plan.capture {
+        Some(handoff) => handoff.accepts_registration(),
+        None => false,
+    };
+    let may_stop_original = match plan.capture {
+        Some(handoff) => handoff.may_stop_original(),
+        None => false,
+    };
     if !accepts_registration && !may_stop_original {
         return WorkflowStep::Blocked;
     }

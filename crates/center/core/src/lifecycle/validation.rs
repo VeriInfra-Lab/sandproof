@@ -8,6 +8,148 @@ use super::{
 use sandproof_protocol::lifecycle::TerminalStatus;
 use std::collections::BTreeSet;
 
+pub(crate) fn valid_predecessor_effective_end(
+    previous_end: u64,
+    prior_started_at_ms: u64,
+    prior_end_at_ms: u64,
+    prior_max_end_at_ms: u64,
+    expected_version: u64,
+    previous_accepted_version: u64,
+) -> bool {
+    previous_end > prior_started_at_ms
+        && previous_end <= prior_max_end_at_ms
+        && (expected_version != previous_accepted_version || previous_end == prior_end_at_ms)
+}
+
+pub(crate) fn valid_unload_observation_lifetime(
+    outcome: &sandproof_protocol::lifecycle::UnloadOutcome,
+    prior: &sandproof_protocol::lifecycle::CurrentReadyFacts,
+    previous_end: u64,
+) -> bool {
+    match outcome {
+        sandproof_protocol::lifecycle::UnloadOutcome::Pending => false,
+        sandproof_protocol::lifecycle::UnloadOutcome::Unloaded { facts } => {
+            facts.started_at_ms == prior.started_at_ms
+                && facts.end_at_ms == previous_end
+                && facts.max_end_at_ms == prior.max_end_at_ms
+                && facts.startup_deadline_ms == prior.startup_deadline_ms
+        }
+        sandproof_protocol::lifecycle::UnloadOutcome::OriginalContinued { facts } => {
+            facts.started_at_ms == prior.started_at_ms
+                && facts.end_at_ms == previous_end
+                && facts.max_end_at_ms == prior.max_end_at_ms
+                && facts.startup_deadline_ms == prior.startup_deadline_ms
+                && facts.observed_at_ms >= prior.started_at_ms
+                && facts.observed_at_ms < previous_end
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub(crate) fn valid_renew_followup_core(
+    expected_matches: bool,
+    session_matches: bool,
+    extend_only: bool,
+    actual_extend: bool,
+    incarnation_matches: bool,
+    timeout_secs: u64,
+    accepted_at_ms: u64,
+    end_at_ms: i64,
+    previous_end: u64,
+    expected_version: u64,
+    previous_accepted_version: u64,
+    prior: &sandproof_protocol::lifecycle::CurrentReadyFacts,
+    terminal_is_none: bool,
+    running: Option<&sandproof_protocol::lifecycle::CurrentReadyFacts>,
+    renewed_facts_ok: bool,
+) -> bool {
+    if end_at_ms < 0 {
+        return false;
+    }
+    #[allow(clippy::cast_sign_loss, reason = "negative end_at_ms rejected above")]
+    let end = end_at_ms as u64;
+    let target = if extend_only {
+        if previous_end >= end {
+            previous_end
+        } else {
+            end
+        }
+    } else {
+        end
+    };
+    expected_matches
+        && session_matches
+        && extend_only == actual_extend
+        && incarnation_matches
+        && timeout_secs > 0
+        && super::normalized_renewal_end(accepted_at_ms, timeout_secs, prior.max_end_at_ms) == end
+        && previous_end > accepted_at_ms
+        && valid_predecessor_effective_end(
+            previous_end,
+            prior.started_at_ms,
+            prior.end_at_ms,
+            prior.max_end_at_ms,
+            expected_version,
+            previous_accepted_version,
+        )
+        && prior.max_end_at_ms > accepted_at_ms
+        && terminal_is_none
+        && match running {
+            None => true,
+            Some(facts) => {
+                renewed_facts_ok
+                    && facts.started_at_ms == prior.started_at_ms
+                    && facts.max_end_at_ms == prior.max_end_at_ms
+                    && facts.startup_deadline_ms == prior.startup_deadline_ms
+                    && facts.end_at_ms == target
+            }
+        }
+}
+
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub(crate) fn valid_create_record_core(
+    position: usize,
+    accepted_version: u64,
+    has_previous_effective_end: bool,
+    expected: ExpectedSession,
+    target_incarnation: u64,
+    create_valid: bool,
+    options_len: usize,
+    max_options_bytes: u32,
+    parameters_match: bool,
+    startup_timeout_ms: u64,
+    accepted_at_ms: u64,
+    startup_deadline_ms: u64,
+    has_terminal: bool,
+    running_matches: bool,
+) -> bool {
+    position == 0
+        && accepted_version == 1
+        && !has_previous_effective_end
+        && matches!(expected, ExpectedSession::Absent)
+        && target_incarnation == 1
+        && create_valid
+        && options_len <= max_options_bytes as usize
+        && parameters_match
+        && startup_timeout_ms > 0
+        && match accepted_at_ms.checked_add(startup_timeout_ms) {
+            Some(deadline) => deadline == startup_deadline_ms,
+            None => false,
+        }
+        && !has_terminal
+        && running_matches
+}
+
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn valid_create_refusal_session(
+    has_create_refusal: bool,
+    operations_len: usize,
+    last_is_destroy: bool,
+    any_running: bool,
+) -> bool {
+    !has_create_refusal || (operations_len == 2 && last_is_destroy && !any_running)
+}
+
 impl CenterState {
     pub(crate) fn lifecycle_registration_matches(&self, expected: &Self) -> bool {
         self.lifecycle.format_version == expected.lifecycle.format_version
@@ -142,16 +284,18 @@ impl CenterState {
                 != Some(origin.retention.window.get())
             || !self.tenant_is_registered(&b.key.owner)
             || !self.nodes.iter().any(|node| node.identity == b.node)
-            || (first.create_refusal.is_some()
-                && (session.operations.len() != 2
-                    || !matches!(
-                        last.intent.request.operation,
-                        LifecycleOperation::Destroy {}
-                    )
-                    || session
-                        .operations
-                        .iter()
-                        .any(|operation| operation.running().is_some())))
+            || !valid_create_refusal_session(
+                first.create_refusal.is_some(),
+                session.operations.len(),
+                matches!(
+                    last.intent.request.operation,
+                    LifecycleOperation::Destroy {}
+                ),
+                session
+                    .operations
+                    .iter()
+                    .any(|operation| operation.running().is_some()),
+            )
             || session
                 .terminal_confirmation
                 .as_ref()
@@ -242,24 +386,7 @@ impl CenterState {
             if !observation.matches_request(&op.intent) || op.running.is_some() {
                 return false;
             }
-            let valid = match &observation.outcome {
-                sandproof_protocol::lifecycle::UnloadOutcome::Pending => false,
-                sandproof_protocol::lifecycle::UnloadOutcome::Unloaded { facts } => {
-                    facts.started_at_ms == prior.started_at_ms
-                        && facts.end_at_ms == previous_end
-                        && facts.max_end_at_ms == prior.max_end_at_ms
-                        && facts.startup_deadline_ms == prior.startup_deadline_ms
-                }
-                sandproof_protocol::lifecycle::UnloadOutcome::OriginalContinued { facts } => {
-                    facts.started_at_ms == prior.started_at_ms
-                        && facts.end_at_ms == previous_end
-                        && facts.max_end_at_ms == prior.max_end_at_ms
-                        && facts.startup_deadline_ms == prior.startup_deadline_ms
-                        && facts.observed_at_ms >= prior.started_at_ms
-                        && facts.observed_at_ms < previous_end
-                }
-            };
-            if !valid {
+            if !valid_unload_observation_lifetime(&observation.outcome, prior, previous_end) {
                 return false;
             }
         }
@@ -324,35 +451,26 @@ impl CenterState {
         let Some(accepted_at_ms) = op.acceptance_time.sampled_at_ms() else {
             return false;
         };
-        let Ok(end) = u64::try_from(*end_at_ms) else {
-            return false;
-        };
-        let target = if *extend_only {
-            previous_end.max(end)
-        } else {
-            end
-        };
-        request.binding.expected == ExpectedSession::Version(*expected_version)
-            && named == &request.binding.session
-            && *extend_only == *actual_extend
-            && Some(*incarnation) == previous.running_incarnation()
-            && *timeout_secs > 0
-            && super::normalized_renewal_end(accepted_at_ms, *timeout_secs, prior.max_end_at_ms)
-                == end
-            && previous_end > accepted_at_ms
-            && previous_end > prior.started_at_ms
-            && previous_end <= prior.max_end_at_ms
-            && (*expected_version != previous.intent.accepted_version
-                || previous_end == prior.end_at_ms)
-            && prior.max_end_at_ms > accepted_at_ms
-            && op.terminal.is_none()
-            && op.running.as_ref().is_none_or(|facts| {
-                super::resume::renewed_facts_match(history, &origin.intent, intent, facts)
-                    && facts.started_at_ms == prior.started_at_ms
-                    && facts.max_end_at_ms == prior.max_end_at_ms
-                    && facts.startup_deadline_ms == prior.startup_deadline_ms
-                    && facts.end_at_ms == target
-            })
+        let renewed_facts_ok = op.running.as_ref().is_none_or(|facts| {
+            super::resume::renewed_facts_match(history, &origin.intent, intent, facts)
+        });
+        valid_renew_followup_core(
+            request.binding.expected == ExpectedSession::Version(*expected_version),
+            named == &request.binding.session,
+            *extend_only,
+            *actual_extend,
+            Some(*incarnation) == previous.running_incarnation(),
+            *timeout_secs,
+            accepted_at_ms,
+            *end_at_ms,
+            previous_end,
+            *expected_version,
+            previous.intent.accepted_version,
+            prior,
+            op.terminal.is_none(),
+            op.running.as_ref(),
+            renewed_facts_ok,
+        )
     }
 
     fn valid_lifecycle_nonrenewal(
@@ -368,30 +486,7 @@ impl CenterState {
                 expected_version,
                 ..
             } => {
-                let LifecycleOperation::Unload {
-                    source_incarnation,
-                    capture,
-                } = &request.operation
-                else {
-                    return false;
-                };
-                let Some(prior) = previous.running() else {
-                    return false;
-                };
-                let Some(previous_end) = op.previous_effective_end_at_ms else {
-                    return false;
-                };
-                request.binding.expected == ExpectedSession::Version(*expected_version)
-                    && named == &request.binding.session
-                    && previous_end > prior.started_at_ms
-                    && previous_end <= prior.max_end_at_ms
-                    && (*expected_version != previous.intent.accepted_version
-                        || previous_end == prior.end_at_ms)
-                    && Some(*source_incarnation) == previous.running_incarnation()
-                    && super::resume::next_capture(history) == Ok(*capture)
-                    && op.acceptance_time.sampled_at_ms().is_some()
-                    && op.running.is_none()
-                    && op.terminal.is_none()
+                Self::valid_lifecycle_unload_record(op, previous, named, *expected_version, history)
             }
             LifecycleSubmission::Resume {
                 session: named,
@@ -461,6 +556,44 @@ impl CenterState {
         }
     }
 
+    fn valid_lifecycle_unload_record(
+        op: &LifecycleOperationRecord,
+        previous: &LifecycleOperationRecord,
+        named: &sandproof_protocol::lifecycle::SessionId,
+        expected_version: u64,
+        history: &[LifecycleOperationRecord],
+    ) -> bool {
+        let request = &op.intent.request;
+        let LifecycleOperation::Unload {
+            source_incarnation,
+            capture,
+        } = &request.operation
+        else {
+            return false;
+        };
+        let Some(prior) = previous.running() else {
+            return false;
+        };
+        let Some(previous_end) = op.previous_effective_end_at_ms else {
+            return false;
+        };
+        request.binding.expected == ExpectedSession::Version(expected_version)
+            && named == &request.binding.session
+            && valid_predecessor_effective_end(
+                previous_end,
+                prior.started_at_ms,
+                prior.end_at_ms,
+                prior.max_end_at_ms,
+                expected_version,
+                previous.intent.accepted_version,
+            )
+            && Some(*source_incarnation) == previous.running_incarnation()
+            && super::resume::next_capture(history) == Ok(*capture)
+            && op.acceptance_time.sampled_at_ms().is_some()
+            && op.running.is_none()
+            && op.terminal.is_none()
+    }
+
     /// The same initial-record branch, kept separate from follow-up checks.
     fn valid_lifecycle_create_record(
         &self,
@@ -482,25 +615,180 @@ impl CenterState {
         else {
             return false;
         };
-        position == 0
-            && op.previous_effective_end_at_ms.is_none()
-            && request.binding.expected == ExpectedSession::Absent
-            && target_incarnation.get() == 1
-            && create.is_valid()
-            && create.options.len() <= self.bounds.max_options_bytes as usize
-            && parameters.template_revision == create.template_revision
+        let parameters_match = parameters.template_revision == create.template_revision
             && parameters.template_digest == create.template_digest
             && parameters.resources == create.resources
             && parameters.options == create.options
-            && parameters.startup_timeout_ms > 0
-            && accepted_at_ms.checked_add(parameters.startup_timeout_ms)
-                == Some(create.startup_deadline_ms)
             && parameters.timeout_ms == create.timeout_ms
-            && parameters.max_lifetime_ms == create.max_lifetime_ms
-            && op.terminal.is_none()
-            && op
-                .running
-                .as_ref()
-                .is_none_or(|facts| facts.matches_create(intent))
+            && parameters.max_lifetime_ms == create.max_lifetime_ms;
+        let running_matches = op
+            .running
+            .as_ref()
+            .is_none_or(|facts| facts.matches_create(intent));
+        valid_create_record_core(
+            position,
+            intent.accepted_version,
+            op.previous_effective_end_at_ms.is_some(),
+            request.binding.expected,
+            target_incarnation.get(),
+            create.is_valid(),
+            create.options.len(),
+            self.bounds.max_options_bytes,
+            parameters_match,
+            parameters.startup_timeout_ms,
+            accepted_at_ms,
+            create.startup_deadline_ms,
+            op.terminal.is_some(),
+            running_matches,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sandproof_protocol::lifecycle::{CurrentReadyFacts, UnloadOutcome, UnloadedFacts};
+
+    fn ready_facts() -> CurrentReadyFacts {
+        CurrentReadyFacts {
+            started_at_ms: 100,
+            end_at_ms: 200,
+            max_end_at_ms: 1000,
+            startup_deadline_ms: 150,
+            observed_at_ms: 120,
+        }
+    }
+
+    #[test]
+    fn predecessor_effective_end_distinguishes_uncompacted_and_compacted() {
+        assert!(valid_predecessor_effective_end(200, 100, 200, 1000, 1, 1));
+        assert!(!valid_predecessor_effective_end(500, 100, 200, 1000, 1, 1));
+        assert!(valid_predecessor_effective_end(500, 100, 200, 1000, 2, 1));
+        assert!(!valid_predecessor_effective_end(100, 100, 200, 1000, 2, 1));
+        assert!(!valid_predecessor_effective_end(1001, 100, 200, 1000, 2, 1));
+    }
+
+    #[test]
+    fn unload_observation_lifetime_checks_compacted_previous_end() {
+        let prior = ready_facts();
+        assert!(!valid_unload_observation_lifetime(
+            &UnloadOutcome::Pending,
+            &prior,
+            600
+        ));
+        let unloaded = UnloadOutcome::Unloaded {
+            facts: UnloadedFacts {
+                source_incarnation: 1.try_into().unwrap(),
+                capture: 1.try_into().unwrap(),
+                manifest_digest: sandproof_protocol::lifecycle::ContentDigest::from_sha256([1; 32]),
+                material_bytes: 7,
+                started_at_ms: 100,
+                end_at_ms: 600,
+                max_end_at_ms: 1000,
+                startup_deadline_ms: 150,
+            },
+        };
+        assert!(valid_unload_observation_lifetime(&unloaded, &prior, 600));
+        assert!(!valid_unload_observation_lifetime(&unloaded, &prior, 200));
+
+        let mut cont_facts = prior.clone();
+        cont_facts.end_at_ms = 600;
+        cont_facts.observed_at_ms = 599;
+        assert!(valid_unload_observation_lifetime(
+            &UnloadOutcome::OriginalContinued {
+                facts: cont_facts.clone(),
+            },
+            &prior,
+            600
+        ));
+        cont_facts.observed_at_ms = 600;
+        assert!(!valid_unload_observation_lifetime(
+            &UnloadOutcome::OriginalContinued { facts: cont_facts },
+            &prior,
+            600
+        ));
+    }
+
+    #[test]
+    fn renew_followup_core_enforces_extend_only_monotonicity() {
+        let mut prior = ready_facts();
+        prior.max_end_at_ms = 2000;
+        let mut updated = prior.clone();
+        updated.end_at_ms = 1200;
+        assert!(valid_renew_followup_core(
+            true,
+            true,
+            true,
+            true,
+            true,
+            1,
+            150,
+            1150,
+            1200,
+            2,
+            1,
+            &prior,
+            true,
+            Some(&updated),
+            true,
+        ));
+        updated.end_at_ms = 1150;
+        assert!(!valid_renew_followup_core(
+            true,
+            true,
+            true,
+            true,
+            true,
+            1,
+            150,
+            1150,
+            1200,
+            2,
+            1,
+            &prior,
+            true,
+            Some(&updated),
+            true,
+        ));
+    }
+
+    #[test]
+    fn create_record_and_refusal_bounds_enforce_initial_invariants() {
+        assert!(valid_create_record_core(
+            0,
+            1,
+            false,
+            ExpectedSession::Absent,
+            1,
+            true,
+            10,
+            64,
+            true,
+            50,
+            100,
+            150,
+            false,
+            true,
+        ));
+        assert!(!valid_create_record_core(
+            0,
+            2,
+            false,
+            ExpectedSession::Absent,
+            1,
+            true,
+            10,
+            64,
+            true,
+            50,
+            100,
+            150,
+            false,
+            true,
+        ));
+        assert!(valid_create_refusal_session(false, 1, false, true));
+        assert!(valid_create_refusal_session(true, 2, true, false));
+        assert!(!valid_create_refusal_session(true, 2, true, true));
+        assert!(!valid_create_refusal_session(true, 1, true, false));
     }
 }

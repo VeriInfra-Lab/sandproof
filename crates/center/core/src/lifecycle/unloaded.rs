@@ -67,6 +67,31 @@ pub(crate) fn unload_outcome_lifetime_valid(
     }
 }
 
+pub(crate) fn permits_unload_record_clock_domain(
+    outcome: &UnloadOutcome,
+    prior_started_at_ms: u64,
+    prior_end_at_ms: u64,
+    prior_max_end_at_ms: u64,
+    prior_startup_deadline_ms: u64,
+    accepted_ms: u64,
+    now_ms: u64,
+) -> Result<(), DecisionError> {
+    if !unload_outcome_lifetime_valid(
+        outcome,
+        prior_started_at_ms,
+        prior_end_at_ms,
+        prior_max_end_at_ms,
+        prior_startup_deadline_ms,
+        accepted_ms,
+        now_ms,
+    ) || now_ms < accepted_ms
+        || now_ms >= prior_end_at_ms
+    {
+        return Err(DecisionError::Stale);
+    }
+    Ok(())
+}
+
 impl CenterState {
     /// # Errors
     /// Foreign/stale results, changed lifetime/material and expired sessions
@@ -108,7 +133,7 @@ impl CenterState {
             .acceptance_time
             .sampled_at_ms()
             .ok_or(DecisionError::Invalid)?;
-        let valid_lifetime = unload_outcome_lifetime_valid(
+        let valid_lifetime = permits_unload_record_clock_domain(
             &observation.outcome,
             prior.started_at_ms,
             prior.end_at_ms,
@@ -116,7 +141,8 @@ impl CenterState {
             prior.startup_deadline_ms,
             accepted,
             now_ms,
-        );
+        )
+        .is_ok();
         match decide_unload_observation(
             matches_request,
             terminating,
@@ -141,5 +167,49 @@ impl CenterState {
             return Err(DecisionError::Invalid);
         }
         Ok(next)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sandproof_protocol::lifecycle::CurrentReadyFacts;
+
+    #[test]
+    fn continued_clock_domain_allows_host_skew_while_bounding_center_clock() {
+        let facts = CurrentReadyFacts {
+            started_at_ms: 100,
+            end_at_ms: 200,
+            max_end_at_ms: 1000,
+            startup_deadline_ms: 150,
+            observed_at_ms: 149,
+        };
+        let outcome = UnloadOutcome::OriginalContinued {
+            facts: facts.clone(),
+        };
+        assert_eq!(
+            permits_unload_record_clock_domain(&outcome, 100, 200, 1000, 150, 150, 160),
+            Ok(())
+        );
+        assert_eq!(
+            permits_unload_record_clock_domain(&outcome, 100, 200, 1000, 150, 150, 149),
+            Err(DecisionError::Stale)
+        );
+        assert_eq!(
+            permits_unload_record_clock_domain(&outcome, 100, 200, 1000, 150, 150, 200),
+            Err(DecisionError::Stale)
+        );
+        assert_eq!(
+            permits_unload_record_clock_domain(
+                &UnloadOutcome::Pending,
+                100,
+                200,
+                1000,
+                150,
+                150,
+                160
+            ),
+            Err(DecisionError::Stale)
+        );
     }
 }

@@ -6,15 +6,20 @@ import Proofs.Properties.MaterialRetentionSafety
 import Proofs.Properties.HostRuntimeSafety
 import Proofs.Properties.Mode2BranchdIsolationSafety
 import Proofs.Properties.SystemRefinement.Contract
+import Proofs.Units.CenterCore.LifecycleState.Proof.LifecycleState
 import Proofs.Units.CenterCore.Proof.NextLifecycleVersion
 import Proofs.Units.CenterCore.ValidityProof.Proof.ValidityProof
 import Proofs.Units.CenterService.LifecycleDispatch.Proof.LifecycleDispatch
 import Proofs.Units.ControllerCore.Promote.Proof.Promote
 import Proofs.Units.ControllerCore.StateMachine.Proof.StateMachine
 import Proofs.Units.ControllerCore.TerminalCleanup.Proof.TerminalCleanup
+import Proofs.Units.ControllerCore.WorkflowEffects.Proof.WorkflowEffects
+import Proofs.Units.ControllerService.CoordinatorFlow.Proof.CoordinatorFlow
 import Proofs.Units.ControllerService.DeltaBoxGuard.Proof.DeltaBoxGuard
+import Proofs.Units.ControllerService.LifecycleInbox.Proof.LifecycleInbox
 import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
 import Proofs.Units.SandboxRuntime.RetirementPlan.Proof.RetirementPlan
+import Proofs.Units.SandboxRuntime.TemplateRestore.Proof.TemplateRestore
 
 /-!
 # V9 Top-Level System Composition (`SystemCompositionV9`)
@@ -53,14 +58,19 @@ open Proofs.Properties.HostRuntimeSafety
 open Proofs.Properties.Mode2BranchdIsolationSafety
 open Proofs.Properties.SystemRefinement
 open Proofs.Units.CenterCore
+open Proofs.Units.CenterCore.LifecycleState
 open Proofs.Units.CenterCore.ValidityProof
 open Proofs.Units.CenterService.LifecycleDispatch
 open Proofs.Units.ControllerCore.Promote
 open Proofs.Units.ControllerCore.StateMachine
 open Proofs.Units.ControllerCore.TerminalCleanup
+open Proofs.Units.ControllerCore.WorkflowEffects
+open Proofs.Units.ControllerService.CoordinatorFlow
 open Proofs.Units.ControllerService.DeltaBoxGuard
+open Proofs.Units.ControllerService.LifecycleInbox
 open Proofs.Units.Protocol.Lifecycle
 open Proofs.Units.SandboxRuntime.RetirementPlan
+open Proofs.Units.SandboxRuntime.TemplateRestore
 
 /-- V1 Center lifecycle version monotonicity & full state/node/tenant/quota/selection validity
 guards (`L3:KernelProved`, retiring the obsolete `.unmodeled` `CenterCore/Validity.lean`). -/
@@ -431,6 +441,249 @@ theorem v9_promote_safety_ok : V9PromoteSafety :=
    recover_promote_after_crash_exhaustive_ok,
    winner_recoverable_before_or_after_crash_ok⟩
 
+/-- V4 `sandbox-controller-core` remaining state machine (effect dispatch/timeout, scheduler
+abort-prepare, C7 Create/Resume abort coverage, worker fences, workflow reclamation & H6 pause
+step) (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_controller_workflow_effects_safety",
+  uses := [
+    "unit:controller_core::workflow_effects#command_result_present_iff",
+    "unit:controller_core::workflow_effects#effect_outcome_valid_iff",
+    "unit:controller_core::workflow_effects#is_startup_command_iff",
+    "unit:controller_core::workflow_effects#startup_dispatch_revoked_iff",
+    "unit:controller_core::workflow_effects#handle_effect_dispatch_contract",
+    "unit:controller_core::workflow_effects#handle_effect_timeout_contract",
+    "unit:controller_core::workflow_effects#stoppable_vm_status_iff",
+    "unit:controller_core::workflow_effects#handle_schedule_abort_prepare_contract",
+    "unit:controller_core::workflow_effects#prepare_abort_dispatch_allowed_iff",
+    "unit:controller_core::workflow_effects#startup_effect_in_current_abort_iff",
+    "unit:controller_core::workflow_effects#activation_in_current_abort_iff",
+    "unit:controller_core::workflow_effects#activation_stop_iff",
+    "unit:controller_core::workflow_effects#activation_stop_covered_iff",
+    "unit:controller_core::workflow_effects#fence_can_advance_iff",
+    "unit:controller_core::workflow_effects#revocation_phase_iff",
+    "unit:controller_core::workflow_effects#operation_is_compensating_iff",
+    "unit:controller_core::workflow_effects#vm_reclaimed_iff",
+    "unit:controller_core::workflow_effects#slot_reclaimed_iff",
+    "unit:controller_core::workflow_effects#vm_needs_stop_iff",
+    "unit:controller_core::workflow_effects#pause_step_h6_contract"
+  ],
+  stack := "pure_lean"]
+def V9ControllerWorkflowEffectsSafety : Prop :=
+  CommandResultPresentIff ∧
+  EffectOutcomeValidIff ∧
+  IsStartupCommandIff ∧
+  StartupDispatchRevokedIff ∧
+  HandleEffectDispatchContract ∧
+  HandleEffectTimeoutContract ∧
+  StoppableVmStatusIff ∧
+  HandleScheduleAbortPrepareContract ∧
+  PrepareAbortDispatchAllowedIff ∧
+  StartupEffectInCurrentAbortIff ∧
+  ActivationInCurrentAbortIff ∧
+  ActivationStopIff ∧
+  ActivationStopCoveredIff ∧
+  FenceCanAdvanceIff ∧
+  RevocationPhaseIff ∧
+  OperationIsCompensatingIff ∧
+  VmReclaimedIff ∧
+  SlotReclaimedIff ∧
+  VmNeedsStopIff ∧
+  PauseStepH6Contract
+
+@[qedup.proof of := V9ControllerWorkflowEffectsSafety]
+theorem v9_controller_workflow_effects_safety_ok : V9ControllerWorkflowEffectsSafety :=
+  ⟨command_result_present_iff_ok,
+   effect_outcome_valid_iff_ok,
+   is_startup_command_iff_ok,
+   startup_dispatch_revoked_iff_ok,
+   handle_effect_dispatch_contract_ok,
+   handle_effect_timeout_contract_ok,
+   stoppable_vm_status_iff_ok,
+   handle_schedule_abort_prepare_contract_ok,
+   prepare_abort_dispatch_allowed_iff_ok,
+   startup_effect_in_current_abort_iff_ok,
+   activation_in_current_abort_iff_ok,
+   activation_stop_iff_ok,
+   activation_stop_covered_iff_ok,
+   fence_can_advance_iff_ok,
+   revocation_phase_iff_ok,
+   operation_is_compensating_iff_ok,
+   vm_reclaimed_iff_ok,
+   slot_reclaimed_iff_ok,
+   vm_needs_stop_iff_ok,
+   pause_step_h6_contract_ok⟩
+
+/-- V1 `sandproof-center-core` lifecycle validation, renewal confirmation, resume placement,
+and unloaded capture progression guards (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_center_lifecycle_state_safety",
+  uses := [
+    "unit:center_core::lifecycle_state#valid_predecessor_effective_end_exact",
+    "unit:center_core::lifecycle_state#valid_unload_observation_lifetime_exact",
+    "unit:center_core::lifecycle_state#valid_renew_followup_core_exact",
+    "unit:center_core::lifecycle_state#valid_create_record_core_exact",
+    "unit:center_core::lifecycle_state#valid_create_refusal_session_exact",
+    "unit:center_core::lifecycle_state#valid_version_link_fields_exact",
+    "unit:center_core::lifecycle_state#valid_renewal_checkpoint_core_exact",
+    "unit:center_core::lifecycle_state#decide_confirm_renewal_exact",
+    "unit:center_core::lifecycle_state#resume_node_reachable_exact",
+    "unit:center_core::lifecycle_state#resume_node_fits_free_exact",
+    "unit:center_core::lifecycle_state#next_capture_step_exact",
+    "unit:center_core::lifecycle_state#next_capture_value_exact",
+    "unit:center_core::lifecycle_state#resumed_renew_facts_match_prior_exact",
+    "unit:center_core::lifecycle_state#permits_unload_record_clock_domain_exact"
+  ],
+  stack := "pure_lean"]
+def V9CenterLifecycleStateSafety : Prop :=
+  ValidPredecessorEffectiveEndExact ∧
+  ValidUnloadObservationLifetimeExact ∧
+  ValidRenewFollowupCoreExact ∧
+  ValidCreateRecordCoreExact ∧
+  ValidCreateRefusalSessionExact ∧
+  ValidVersionLinkFieldsExact ∧
+  ValidRenewalCheckpointCoreExact ∧
+  DecideConfirmRenewalExact ∧
+  ResumeNodeReachableExact ∧
+  ResumeNodeFitsFreeExact ∧
+  NextCaptureStepExact ∧
+  NextCaptureValueExact ∧
+  ResumedRenewFactsMatchPriorExact ∧
+  PermitsUnloadRecordClockDomainExact
+
+@[qedup.proof of := V9CenterLifecycleStateSafety]
+theorem v9_center_lifecycle_state_safety_ok : V9CenterLifecycleStateSafety :=
+  ⟨valid_predecessor_effective_end_exact_ok,
+   valid_unload_observation_lifetime_exact_ok,
+   valid_renew_followup_core_exact_ok,
+   valid_create_record_core_exact_ok,
+   valid_create_refusal_session_exact_ok,
+   valid_version_link_fields_exact_ok,
+   valid_renewal_checkpoint_core_exact_ok,
+   decide_confirm_renewal_exact_ok,
+   resume_node_reachable_exact_ok,
+   resume_node_fits_free_exact_ok,
+   next_capture_step_exact_ok,
+   next_capture_value_exact_ok,
+   resumed_renew_facts_match_prior_exact_ok,
+   permits_unload_record_clock_domain_exact_ok⟩
+
+/-- V5 `sandproof-controller-service` lifecycle inbox bounds, SQLite row/codec guards,
+native retirement readiness, full-capture reservation, and local access/checkpoint routing
+(`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_controller_lifecycle_inbox_safety",
+  uses := [
+    "unit:controller_service::lifecycle_inbox#config_bounds_valid_iff",
+    "unit:controller_service::lifecycle_inbox#retention_slot_decision_classified",
+    "unit:controller_service::lifecycle_inbox#sessions_conflict_iff",
+    "unit:controller_service::lifecycle_inbox#sql_i64_iff",
+    "unit:controller_service::lifecycle_inbox#source_work_rows_valid_iff",
+    "unit:controller_service::lifecycle_inbox#inbox_row_bounds_valid_iff",
+    "unit:controller_service::lifecycle_inbox#compute_charged_bytes_classified",
+    "unit:controller_service::lifecycle_inbox#permits_native_retirement_ready_iff",
+    "unit:controller_service::lifecycle_inbox#native_retirement_receipt_valid_iff",
+    "unit:controller_service::lifecycle_inbox#full_capture_reservation_iff",
+    "unit:controller_service::lifecycle_inbox#unload_cleanup_matches_capture_iff",
+    "unit:controller_service::lifecycle_inbox#native_post_continuation_readiness_classified",
+    "unit:controller_service::lifecycle_inbox#decide_lifecycle_local_access_classified",
+    "unit:controller_service::lifecycle_inbox#decide_checkpoint_route_classified"
+  ],
+  stack := "pure_lean"]
+def V9ControllerLifecycleInboxSafety : Prop :=
+  ConfigBoundsValidIff ∧
+  RetentionSlotDecisionClassified ∧
+  SessionsConflictIff ∧
+  SqlI64Iff ∧
+  SourceWorkRowsValidIff ∧
+  InboxRowBoundsValidIff ∧
+  ComputeChargedBytesClassified ∧
+  PermitsNativeRetirementReadyIff ∧
+  NativeRetirementReceiptValidIff ∧
+  FullCaptureReservationIff ∧
+  UnloadCleanupMatchesCaptureIff ∧
+  NativePostContinuationReadinessClassified ∧
+  DecideLifecycleLocalAccessClassified ∧
+  DecideCheckpointRouteClassified
+
+@[qedup.proof of := V9ControllerLifecycleInboxSafety]
+theorem v9_controller_lifecycle_inbox_safety_ok : V9ControllerLifecycleInboxSafety :=
+  ⟨config_bounds_valid_iff_ok,
+   retention_slot_decision_classified_ok,
+   sessions_conflict_iff_ok,
+   sql_i64_iff_ok,
+   source_work_rows_valid_iff_ok,
+   inbox_row_bounds_valid_iff_ok,
+   compute_charged_bytes_classified_ok,
+   permits_native_retirement_ready_iff_ok,
+   native_retirement_receipt_valid_iff_ok,
+   full_capture_reservation_iff_ok,
+   unload_cleanup_matches_capture_iff_ok,
+   native_post_continuation_readiness_classified_ok,
+   decide_lifecycle_local_access_classified_ok,
+   decide_checkpoint_route_classified_ok⟩
+
+/-- V6 `sandbox-runtime` template-snapshot restore ordering state machine (H11: intent before
+load, loaded persisted before activate, strict monotonicity) (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_runtime_template_restore_safety",
+  uses := [
+    "unit:sandbox_runtime::template_restore#validate_template_spec_iff",
+    "unit:sandbox_runtime::template_restore#advance_template_restore_exhaustive",
+    "unit:sandbox_runtime::template_restore#template_restore_forbids_load_before_intent",
+    "unit:sandbox_runtime::template_restore#template_restore_forbids_activate_before_loaded_persisted",
+    "unit:sandbox_runtime::template_restore#permits_template_activate_iff",
+    "unit:sandbox_runtime::template_restore#template_restore_strictly_monotone"
+  ],
+  stack := "pure_lean"]
+def V9RuntimeTemplateRestoreSafety : Prop :=
+  ValidateTemplateSpecIff ∧
+  AdvanceTemplateRestoreExhaustive ∧
+  TemplateRestoreForbidsLoadBeforeIntent ∧
+  TemplateRestoreForbidsActivateBeforeLoadedPersisted ∧
+  PermitsTemplateActivateIff ∧
+  TemplateRestoreStrictlyMonotone
+
+@[qedup.proof of := V9RuntimeTemplateRestoreSafety]
+theorem v9_runtime_template_restore_safety_ok : V9RuntimeTemplateRestoreSafety :=
+  ⟨validate_template_spec_iff_ok,
+   advance_template_restore_exhaustive_ok,
+   template_restore_forbids_load_before_intent_ok,
+   template_restore_forbids_activate_before_loaded_persisted_ok,
+   permits_template_activate_iff_ok,
+   template_restore_strictly_monotone_ok⟩
+
+/-- V5 `sandproof-controller-service` coordinator execution, branch-freeze, unlaunched-abort,
+and recovery identity guards (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_controller_coordinator_flow_safety",
+  uses := [
+    "unit:controller_service::coordinator_flow#decide_branch_freeze_action_exhaustive",
+    "unit:controller_service::coordinator_flow#permits_unlaunched_abort_iff",
+    "unit:controller_service::coordinator_flow#matches_cleanup_identity_iff",
+    "unit:controller_service::coordinator_flow#matches_capture_action_identity_iff",
+    "unit:controller_service::coordinator_flow#permits_host_slot_binding_iff",
+    "unit:controller_service::coordinator_flow#needs_effect_recovery_iff",
+    "unit:controller_service::coordinator_flow#matches_reclaim_target_iff",
+    "unit:controller_service::coordinator_flow#permits_workflow_resource_reclaimed_iff"
+  ],
+  stack := "pure_lean"]
+def V9ControllerCoordinatorFlowSafety : Prop :=
+  DecideBranchFreezeActionExhaustive ∧
+  PermitsUnlaunchedAbortIff ∧
+  MatchesCleanupIdentityIff ∧
+  MatchesCaptureActionIdentityIff ∧
+  PermitsHostSlotBindingIff ∧
+  NeedsEffectRecoveryIff ∧
+  MatchesReclaimTargetIff ∧
+  PermitsWorkflowResourceReclaimedIff
+
+@[qedup.proof of := V9ControllerCoordinatorFlowSafety]
+theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSafety :=
+  ⟨decide_branch_freeze_action_exhaustive_ok,
+   permits_unlaunched_abort_iff_ok,
+   matches_cleanup_identity_iff_ok,
+   matches_capture_action_identity_iff_ok,
+   permits_host_slot_binding_iff_ok,
+   needs_effect_recovery_iff_ok,
+   matches_reclaim_target_iff_ok,
+   permits_workflow_resource_reclaimed_iff_ok⟩
+
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
 pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness, M1–M3, V1/V2/V3/V4/V5/V6/V8,
 center dispatch routing, protocol invariants, main controller state machine, cross-layer `Promote`,
@@ -457,7 +710,12 @@ isolation across 9 verified crates. -/
     "prop:system_composition_v9#v9_center_service_dispatch_safety",
     "prop:system_composition_v9#v9_controller_state_machine_safety",
     "prop:system_composition_v9#v9_runtime_retirement_safety",
-    "prop:system_composition_v9#v9_promote_safety"
+    "prop:system_composition_v9#v9_promote_safety",
+    "prop:system_composition_v9#v9_controller_workflow_effects_safety",
+    "prop:system_composition_v9#v9_center_lifecycle_state_safety",
+    "prop:system_composition_v9#v9_controller_lifecycle_inbox_safety",
+    "prop:system_composition_v9#v9_runtime_template_restore_safety",
+    "prop:system_composition_v9#v9_controller_coordinator_flow_safety"
   ],
   stack := "pure_lean"]
 def V9SystemCompositionMaster : Prop :=
@@ -482,7 +740,12 @@ def V9SystemCompositionMaster : Prop :=
   V9CenterServiceDispatchSafety ∧
   V9ControllerStateMachineSafety ∧
   V9RuntimeRetirementSafety ∧
-  V9PromoteSafety
+  V9PromoteSafety ∧
+  V9ControllerWorkflowEffectsSafety ∧
+  V9CenterLifecycleStateSafety ∧
+  V9ControllerLifecycleInboxSafety ∧
+  V9RuntimeTemplateRestoreSafety ∧
+  V9ControllerCoordinatorFlowSafety
 
 @[qedup.proof of := V9SystemCompositionMaster]
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
@@ -507,6 +770,11 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_center_service_dispatch_safety_ok,
    v9_controller_state_machine_safety_ok,
    v9_runtime_retirement_safety_ok,
-   v9_promote_safety_ok⟩
+   v9_promote_safety_ok,
+   v9_controller_workflow_effects_safety_ok,
+   v9_center_lifecycle_state_safety_ok,
+   v9_controller_lifecycle_inbox_safety_ok,
+   v9_runtime_template_restore_safety_ok,
+   v9_controller_coordinator_flow_safety_ok⟩
 
 end Proofs.Properties.SystemCompositionV9
