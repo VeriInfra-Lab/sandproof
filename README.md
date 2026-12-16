@@ -2,78 +2,150 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-**CertiBox** is a formally verified, crash-resilient stateful sandbox system built in Rust and Lean 4. It is designed for long-running AI agent and stateful compute workloads that require safe suspension, fast restoration, and high-density branching without losing user state or violating isolation—even across control-plane crashes, request retries, and concurrent data-plane writes.
+[![Lean 4.31](https://img.shields.io/badge/Lean%204.31-320%2F320%20L3%20Proved-2ea44f)](#machine-checked-formal-verification)
+[![Zero Sorry](https://img.shields.io/badge/Proof%20Integrity-0%20sorry%20%C2%B7%200%20Rust%20TCB%20Placeholders-0969da)](#explicit-deletion-verified-tcb-envelope)
+[![Mode 1 KVM](https://img.shields.io/badge/Mode%201%20Launch-94.7%20ms%20(33x%20vs%20Cold)-6f42c1)](#experimental-evaluation)
+[![Mode 2 Rollouts](https://img.shields.io/badge/Mode%202%20Density-425.9%20rollouts%2Fmin%20%C2%B7%200.31%20MiB-d97706)](#experimental-evaluation)
 
-Rust package names are stable. The 18 workspace members are grouped under `crates/` by role.
+**CertiBox** is a formally verified, crash-resilient dual-mode sandbox system built in **Rust** and **Lean 4** for long-running AI agents, RL rollout exploration, and stateful compute workloads. It eliminates the classic trade-off between **heavy MicroVMs** (slow startup, high memory footprint, or fragile pause/resume control planes) and **lightweight containers** (weak isolation and lost in-memory state on crash) by unifying **crash-safe stateful MicroVMs (Mode 1)** and **zero-kernel-patch high-density branching (Mode 2)** under a single machine-checked control plane and verified cross-layer **`Promote`** protocol.
+
+---
+
+## Key Highlights
+
+- **320 / 320 `L3:KernelProved` Theorems Across 9 Production Rust Crates**: Real production Rust code (**639 functions / 26,923 extracted Lean LoC**) is extracted via **Charon + Aeneas** orchestrated by **`qedup` v1.0** and checked by the Lean 4.31 kernel (**87 hand-written Lean files / 29,546 LoC**, **0 `sorry`**, **0 `admit`**, **0 `native_decide`**, **0 unregistered axioms**, **0 Rust placeholder boundaries**, **0 dead bindings**).
+- **Genuine Refinement, Bounded Liveness & Closed Reachability**: Top-level proofs establish `LC-G1..G4` (state continuity, unique execution authority, safe material retention, absorbing destroy), bounded transition-state liveness, genuine stuttering refinement directly driving extracted Rust transitions (with explicit `crash` + `recover` + `Promote`), and a machine-checked full-lifecycle reachability witness (`V9EndToEndReachabilityWitness`).
+- **29 Real Production Bugs Caught & Eliminated**: Adversarial verification across both proof specs and outer Rust call sites uncovered **7 Critical, 13 High, and 9 Medium** production defects (including silent Redis AOF TTL cache bypass, SDK renewal compaction deadlocks, `Resume` abort deadlocks, Mode 2 `nsenter` `LD_PRELOAD` container escape, `root_fd`/PID-reuse races, and template-restore ordering inversion)—all **29/29 fixed**, backed by **73 targeted regression tests** and exact bidirectional `↔` specifications.
+- **33.0× Faster MicroVM Launch & 0-Byte Crash Loss (Mode 1)**: `TemplateSnapshotCreate` on XFS drops 2 GiB Firecracker launch from **3,121.5 ms → 94.7 ms** (File Lazy) and cuts host RAM from **159.7 MiB → 9.85 MiB** under UFFD demand paging (**16.2× reduction**), stages 4 GiB XFS `FICLONE` bundles in **10.22 ms**, verifies 10 GiB sparse `Merkle4M` snapshots in **32.21 ms**, and passes **6/6 live KVM crash-fault groups (`DK01–DK06`)** with **0-byte loss** and exact resource cleanup.
+- **425.9 Rollouts/min on Stock Linux Kernels + Verified `Promote` (Mode 2)**: Btrfs copy-on-write + Linux namespaces + `sandproof-branchd` runs **64 concurrent rollouts** on a real Python repository (`bottlepy/bottle`, 206 tests/winner) at **0.31 MiB/rollout** guest PSS (**17.1 MiB/rollout** incl. full KVM host RAM)—**2.38× higher throughput** and **12.5× lower host RAM** than tuned MicroVM-per-branch baselines, and **7.5× faster** than Docker-based sandboxes—while crash-safe `Promote` to durable Mode 1 adds only **6.3% amortized overhead** at `G=64` with **100% 0-byte loss under `SIGKILL`**.
 
 ---
 
 ## Core Architecture
 
-CertiBox unifies two complementary execution modes under a single verified control and runtime foundation:
+CertiBox decouples global coordination from host execution without assuming any cross-layer atomic transaction across Redis, SQLite, XFS/Btrfs snapshots, and Firecracker:
 
 ```text
-                       ┌───────────────────────────────────────────┐
-                       │          Control Plane (Center)           │
-                       │  Global authority · Leases · Operation    │
-                       │  idempotency · Authoritative Redis (V1/V2)│
-                       └─────────────────────┬─────────────────────┘
-                                             │ mTLS RPC + Operation Keys
-                       ┌─────────────────────▼─────────────────────┐
-                       │           Host Controller (V3/V4/V5/V8)   │
-                       │  Durable inbox · SQLite · Write draining  │
-                       │  Single-activation fencing · Material GC  │
-                       └──────────┬─────────────────────┬──────────┘
-                                  │                     │
-              ┌───────────────────▼──────────┐ ┌────────▼───────────────────┐
-              │ Mode 1: Stateful MicroVMs    │ │ Mode 2: Instant Branching  │
-              │ (Firecracker + V6 Runtime)   │ │ (Stock Linux Btrfs +       │
-              │ • Sparse 4 MiB Merkle4M      │ │  Namespace + branchd)      │
-              │ • syncfs + UFFD/template     │ │ • Zero kernel patches      │
-              │ • Lineage & anti-PID-reuse   │ │ • Per-branch token auth    │
-              │   guards                     │ │ • root_fd path containment │
-              └──────────────────────────────┘ └────────────────────────────┘
+                       ┌────────────────────────────────────────────┐
+                       │       Authoritative Control Plane (V1/V2)  │
+                       │  Center Core · Monotonic lifecycle epochs  │
+                       │  Operation-key idempotency · Redis CAS+AOF │
+                       └─────────────────────┬──────────────────────┘
+                                             │ mTLS RPC + Protocol Invariants (V3)
+                       ┌─────────────────────▼──────────────────────┐
+                       │         Host Controller (V4/V5/V8)         │
+                       │  Durable SQLite inbox · Pre-freeze write   │
+                       │  drain · Single-activation fencing ·       │
+                       │  Verified Promote journal · Material GC    │
+                       └──────────┬──────────────────────┬──────────┘
+                                  │                      │
+             ┌────────────────────▼──────────┐  ┌────────▼─────────────────────┐
+             │ Mode 1: Durable MicroVMs (V6) │  │ Mode 2: Hot Branching        │
+             │ Firecracker + Jailer + XFS    │  │ Stock Linux Btrfs + NS +     │
+             │ • TemplateSnapshotCreate      │  │ sandproof-branchd            │
+             │   (File Lazy / UFFD paging)   │  │ • Zero kernel patches        │
+             │ • Sparse 4 MiB Merkle4M       │  │ • Constant-time SHA-512 auth │
+             │ • Ordered restore-intent /    │  │ • Owned root_fd + pidfd      │
+             │   restore-loaded & diff_parent│  │ • env_clear() nsenter guard  │
+             │ • Anti-PID-reuse stop guard   │  │                              │
+             └────────────────────▲──────────┘  └────────┬─────────────────────┘
+                                  │                      │
+                                  └── Verified Promote ──┘
+                    Idle → WinnerPinned → Mode1Applying → Mode1Committed → Settled
+                         (SQLite WAL journal · 0-byte loss across SIGKILL)
 ```
 
-### Mode 1: Crash-Safe Stateful MicroVMs
-CertiBox separates global coordination (an authoritative center backed by Redis) from local host execution (a Linux/KVM host backed by SQLite and Firecracker) without assuming any cross-layer atomic transaction across Redis, SQLite, disk snapshots, and the VMM:
-- **State continuity (`LC-G1`)**: In-flight data-plane writes are drained and write routes revoked before VM freeze; full memory, VM/device state, and private disk state are captured coherently (using sparse 4 MiB `Merkle4M` integrity hashing, `syncfs`, and UFFD/template fast restore) before unloading the previous execution.
-- **Exclusive execution authority (`LC-G2`)**: Every restoration creates a monotonically advancing execution incarnation with single-activation fencing and operation-key idempotency, preventing split-brain execution from duplicate requests, late acknowledgments, or stale executors.
-- **Safe material reclamation (`LC-G3` / `LC-G4`)**: Unloading releases execution slots while keeping recovery materials pinned until no active restore, running VM, or live connection depends on them.
+### Dual-Mode Execution & Verified `Promote`
 
-### Mode 2: Zero-Kernel-Patch Instant Branching (`branchd`)
-For high-density branching workloads on stock Linux kernels, CertiBox combines Btrfs copy-on-write storage, Linux namespace containment, and the guest daemon `branchd`:
-- **Strict revocation**: Unregistering a branch immediately invalidates every HTTP route (returning `401 Unauthorized` with connection close), even for previously valid tokens.
-- **Cross-branch isolation**: Constant-time SHA-512 token authentication, `root_fd`-anchored path traversal and symlink-loop prevention (re-anchoring absolute symlinks inside the branch root), and per-branch PID signal isolation prevent cross-branch access or escape.
+- **Mode 1 (Crash-Resilient Stateful MicroVMs)**: Enforces **State Continuity (`LC-G1`)** by draining all in-flight data leases and revoking write routes (`DataDrain` + `AccessGate`) before VM freeze; **Unique Execution Authority (`LC-G2`)** via monotonic incarnation fencing and write-once restore claims; **Safe Material Retention (`LC-G3`)** via reference-closed retirement manifests; and **Absorbing Destroy (`LC-G4`)** without interfering with active executions.
+- **Mode 2 (Zero-Kernel-Patch Instant Branching)**: Runs dense speculative branches inside a host-isolated KVM MicroVM using stock Btrfs subvolumes, Linux namespaces, and `sandproof-branchd`. Unregistering a branch unconditionally returns `401 Unauthorized` across all HTTP routes (including `/health`), while `Arc<OwnedFd>` `root_fd` containment, 40-hop symlink re-anchoring, `pidfd` binding, `SO_PEERCRED` `uid == 0` control UDS, and post-`setns` `env_clear()` prevent cross-branch escape.
+- **Cross-Layer `Promote`**: Bridges speculative Mode 2 exploration to durable Mode 1 execution through a formally verified 5-state journal (`promote.rs` + `promote_journal.rs`) that refuses to delete the Mode 2 winner until Mode 1 state is durably committed, guaranteeing zero data loss and idempotent replay across mid-promotion `SIGKILL`.
+
+---
+
+## Experimental Evaluation
+
+All experiments below were measured on the same bare-metal KVM testbed (`msra`: 96-vCPU AMD EPYC 9V74, 377 GiB RAM, Firecracker 1.16.1 + Jailer, `/e2` XFS persistent storage).
+
+### 1. Mode 1 MicroVM Performance & Crash-Fault Verification (Freshly Verified on `integration` `e63ce5f0`)
+
+| Configuration (`msra`, `/e2` XFS, 4 MiB dirty RAM) | Create P50 | Cycle-0 Diff Pause P50 | Resume P50 | Per-VM Host RSS | Crash Loss |
+|---|---:|---:|---:|---:|---:|
+| Firecracker Cold Boot (512 MiB / 2 vCPU) | 3,110.3 ms | — | — | 124.23 MiB | 0 B |
+| **CertiBox Mode 1 — File Lazy (512 MiB)** | **110.8 ms** *(28.1×)* | **204.9 ms** | **146.8 ms** | **26.79 MiB** | **0 B** |
+| **CertiBox Mode 1 — UFFD Lazy (512 MiB)** | **152.5 ms** *(20.4×)* | **402.0 ms** | **189.1 ms** | **9.90 MiB** *(12.5×↓)* | **0 B** |
+| Firecracker Cold Boot (2048 MiB / 2 vCPU) | 3,121.5 ms | — | — | 159.73 MiB | 0 B |
+| **CertiBox Mode 1 — File Lazy (2048 MiB)** | **94.7 ms** *(33.0×)* | **196.4 ms** | **143.1 ms** | **26.52 MiB** *(6.0×↓)* | **0 B** |
+| **CertiBox Mode 1 — UFFD Lazy (2048 MiB)** | **156.6 ms** *(19.9×)* | **464.4 ms** | **250.7 ms** | **9.85 MiB** *(16.2×↓)* | **0 B** |
+
+Additional real-machine measurements on `e63ce5f0`:
+- **XFS `FICLONE` Template Staging (2 GiB mem + 2 GiB rootfs + 4 MiB state, `--release`)**: **10.22 ms** (`template_create` 5/5 pass).
+- **10 GiB Sparse `Merkle4M` Integrity Verification (367 MiB allocated, `--release`)**: **32.21 ms** (~11.4 GiB/s allocated throughput; `merkle` 6/6 pass).
+- **Active UFFD Density Scaling (512 MiB/VM + 4 MiB active RAM dirtying + file write)**: Scales cleanly to **N = 32 concurrent VMs** at **34.4 MiB/VM** active host RAM (**1,102 MiB total** for 16 GiB virtual guest RAM, **0 UFFD errors**).
+- **Mandatory Live KVM Crash-Fault Suite (`DK01–DK06`) on `e63ce5f0`**: **6 / 6 PASS** with **6 / 6 `exact_cleanup: passed`** (execution manifest `4a280c03c10c9bdf...`), alongside **48 / 48** live Redis C1 AOF bypass tests, **642 / 642** Mode 2 security tests, and **239 / 239** V4/V5 `Promote` & audit regression tests.
+
+### 2. Mode 2 High-Density Agent/RL Rollouts & Same-Machine Comparison (`G = 64`)
+
+Measured on `msra` running a real multi-turn code-repair + rollback workload (`bottlepy/bottle`, 258 files, 206 tests/winner, `K = 5` turns, `G = 64` parallel trajectories):
+
+| System (Same-Machine `msra` Evaluation) | Rollouts / min (`G=64`) | Mid-Ckpt P50 | Rollback P50 | Host RAM / Rollout | Crash Durability (`SIGKILL` while Paused) |
+|---|---:|---:|---:|---:|---|
+| **CertiBox Mode 2 (Btrfs + `branchd` in KVM)** | **425.9** *(35.5 turns/s)* | **32.3 ms** | **83.0 ms** | **17.1 MiB** *(0.31 MiB guest PSS)* | Speculative tier (isolated inside KVM) |
+| **CertiBox Mode 2 + Verified `Promote` (Warm)** | **399.2** *(6.3% overhead)* | **32.3 ms** | **83.0 ms** | **17.9 MiB** | **0 B loss** (100% 206/206 pass; 133.4 ms recover) |
+| CertiBox Mode 1 (512 MiB MicroVM / branch) | 66.9 | 5,730.3 ms | 993.0 ms | 86.9 MiB | **0 B loss** (formally verified + DK01–DK06) |
+| E2B Embed (Firecracker v1.17 + UFFD, tuned) | 179.1 | 3,557.6 ms | 439.4 ms | 213.9 MiB *(13.7 GiB total)* | No management-plane crash durability proof |
+| OpenSandbox (Docker + `execd` v1.3.0) | 56.9 | — | 14,687.5 ms | 10.9 MiB *(container cgroup)* | **`FAIL_STATE_LOST_ON_SIGKILL`** (`SANDBOX_NOT_PAUSED`) |
+
+> **Promote Amortization**: Warm/cold `Promote` of a winning trajectory into durable Mode 1 takes **605.5 ms / 697.9 ms** P50 (with **133.4 ms** post-`SIGKILL` recovery and **100% 0-byte loss** across 5/5 `SIGKILL` trials), amortizing to just **6.3% / 7.2%** total wall-time overhead at `G = 64`.
 
 ---
 
 ## Machine-Checked Formal Verification
 
-CertiBox extracts **real production Rust code** directly into Lean 4.31 via **Charon + Aeneas** orchestrated by **`qedup` v1.0** (`proofs/`). All verified properties are checked by the Lean 4 kernel with **0 `sorry`, 0 `admit`, 0 `native_decide`, and 0 unregistered axioms**.
+CertiBox extracts **real production Rust code** into Lean 4.31 via **Charon + Aeneas** managed by **`qedup` v1.0** ([proofs/](proofs/README.md)). Every property is checked by the Lean 4 kernel with **0 `sorry`, 0 `admit`, 0 `native_decide`, 0 unregistered axioms, and 0 `have _h` dead bindings**.
 
-### Verified Coverage (`135 / 135 own_L3`, `134 / 134 eff_L3`)
+### Per-Crate Verification Coverage (`integration` `e63ce5f0`: `320 / 320 own_L3`, `318 / 320 eff_L3`)
 
-| Layer | Rust Crates Extracted | Machine-Checked (`L3:KernelProved`) Guarantees | Theorems |
-|---|---|---|---:|
-| **Abstract Models** | *(Pure Lean)* | `LC-G1` state continuity, `LC-G2` unique execution, `LC-G3` safe material retention, monotone restore lineage | 5 |
-| **V1 Center Core** | `sandproof-center-core` | Monotonic lifecycle versioning, operation replay idempotency & conflict rejection, `StateLost` irreversibility, unload/resume phase guards, capacity & highwater overflow safety | 20 |
-| **V2 Center Store** | `sandproof-center-store` | `BoundedWriter` framing & overflow guards, write-fencing on uncertain CAS outcomes, durable reaffirmation, three-step fence recovery | 10 |
-| **V3 / V4 Local Core** | `sandbox-controller-core` | Host slot allocation/release (`reduce_slot`), failure-preserving `PauseContinue` (M1), `Resume` admission, `PauseCommit` stop-VM handoff gates, `handle_file_write` access gate | 24 |
-| **V5 Local Service** | `sandproof-controller-service` | Write-once restore activation & reload prohibition (M2), retirement completeness & pin closure (M3), `FullCapture` non-terminal stop protection, `InboxAdmission` lifetime invariance | 19 |
-| **V6 Host Runtime** | `sandbox-runtime` | Snapshot bundle & sparse `Merkle4M` integrity/bounds, `RestoreIntent` & `diff_parent` lineage + single-activation, anti-PID-reuse `(pid, start_time_ticks, boot_id)` stop guard | 23 |
-| **V8 Write Drain** | `sandproof-controller-service` | `DataLease` refcount & `local_routes_dropped` drain gate, `Unload`/renewal revocation, pre-freeze drain barrier wired into `LC-G1` | 9 |
-| **Mode 2 `branchd`** | `sandproof-guest-service`, `sandproof-guest-runtime` | Released-branch unconditional `401`, constant-time header/token/registration & PID-signal isolation, `root_fd` `..` traversal & 40-hop symlink re-anchoring | 14 |
-| **V9 System Composition** | *Cross-crate composition* | Unified Mode 1 (`LC-G1..G4`, M1–M3, V1–V6, V8) + Mode 2 (`branchd`) master theorem (`V9SystemCompositionMaster`) and explicit TCB envelope (`V9EndToEndWithTcbBoundaries`) | 11 |
-| **Total** | **7 production Rust crates** | **135 `own_L3` (`134` pure `eff_L3` + `1` explicit TCB envelope)** | **135** |
+| Layer / Rust Crate | Prod / Total Rust LoC | Extracted Fns / Lean LoC | Hand-Written Lean Files / LoC | Proved Theorems (`L3`) | Key Guarantees Proved |
+|---|---:|---:|---:|---:|---|
+| `sandproof-protocol` (V3) | 3,549 / 5,294 | 33 / 2,199 | 3 / 1,884 | 14 | Monotonic incarnations, `Version(0)`/`Absent` rejection, strict Create/Unload/Destroy/Resume observations, manifest bounds |
+| `sandproof-center-core` (V1) | 4,238 / 5,838 | 37 / 1,828 | 12 / 2,978 | 45 | Lifecycle versioning, replay idempotency, `StateLost` irreversibility, full validity/quota guards, renewal compaction & clock domain |
+| `sandproof-center-store` (V2) | 1,668 / 1,922 | 12 / 293 | 4 / 283 | 10 | `BoundedWriter` framing/overflow, uncertain-CAS write fencing, durable reaffirmation, three-step fence lift |
+| `sandproof-center-service` (V1) | 22,447 / 28,834 | 14 / 701 | 2 / 771 | 14 | Renewal checkpoint routing, fail-closed Create readiness, Unload admission/retry, reconcile & wait-loop dispatch |
+| `sandbox-controller-core` (V4) | 16,087 / 30,713 | 392 / 14,281 | 20 / 10,008 | 78 | Full `&World` state machine (`begin_pause`/`resume`/`kill`/publication/effect/scheduler/terminal/workflow), access gates, cleanup, cross-layer `Promote` |
+| `sandproof-controller-service` (V5/V8) | 45,229 / 89,194 | 88 / 5,404 | 18 / 3,977 | 66 | Write-once restore claims, retirement pin closure, `DataDrain` pre-freeze barrier, 4 `DeltaBoxGuard` no-op proofs, SQLite inbox codec, coordinator flow |
+| `sandbox-runtime` (V6) | 11,400 / 30,951 | 47 / 1,869 | 10 / 1,617 | 42 | Bundle & `Merkle4M` integrity, `RestoreIntent`/`diff_parent` lineage, `TemplateRestorePhase` strict ordering, anti-PID-reuse stop guard, physical retirement plan |
+| `sandproof-guest-service` (Mode 2) | 12,780 / 61,335 | 9 / 184 | 2 / 216 | 10 | Unconditional `401` after branch release (incl. `/health`), constant-time SHA-512 auth, per-branch PID signal isolation |
+| `sandproof-guest-runtime` (Mode 2) | 11,256 / 20,396 | 7 / 164 | 2 / 199 | 5 | `root_fd` `..`/`.` traversal rejection, `pid <= i32::MAX`, 40-hop absolute & relative symlink re-anchoring |
+| `Models + Contracts + Properties` (V9) | — | — | 14 / 7,613 | 36 | `LC-G1..G4`, bounded liveness, extracted-Rust stuttering refinement, `V9SystemCompositionMaster`, 12-boundary TCB envelope & full-lifecycle reachability witness |
+| **Total (9 Crates + Top-Level)** | **128,654 / 274,477** | **639 / 26,923** | **87 / 29,546** | **320 / 320** | **318 pure `eff_L3` + 2 explicit 12-boundary end-to-end theorems · 0 `sorry`** |
 
-### Explicit, Narrowed TCB Envelope
+### Real Production Bugs Caught via Adversarial Verification
 
-CertiBox tracks its remaining trusted computing base explicitly as 14 typed `@[qedup.boundary]` contracts composed in [EndToEndTcbEnvelope.lean](proofs/Properties/EndToEndTcbEnvelope.lean) (visible directly via `qedup bounds`), rather than hidden global axioms:
-- **Host execution primitives (`S-C1..S-C6`, 6 boundaries)**: Linux kernel/KVM, Firecracker VMM freeze/restore/stop primitives, filesystem atomicity, and SHA-256/SHA-512 cryptographic collision resistance (after V6 pure Rust policy, lineage, and anti-PID-reuse checks were proved at L3).
-- **External storage & extension isolation (8 boundaries)**: Redis (`3`), SQLite durability (`1`), and kernel-mode no-op hooks for unverified checkpoint/fork extensions (`4`).
+Auditing both formal specifications and outer Rust call sites uncovered **29 real bugs (7 Critical, 13 High, 9 Medium)**—all fixed in PRs #1307 and #1308 with **73 new regression tests** and zero dummy-argument calls remaining:
 
-Exact commit bindings, pinned `qedup` manifest hashes, and real-machine KVM E2E evidence are maintained in [Proof Coverage](docs/proof-coverage.md#current-status).
+| ID | Layer | Root Cause Caught | Impact Before Fix | Resolution |
+|---|---|---|---|---|
+| **C1** | V2 `center-store` | Default 5s `health_check_ttl` cache silently bypassed post-CAS Redis `INFO persistence` check | Silent loss of committed lifecycle state if Redis AOF failed during CAS | Mandatory uncached post-write persistence check + live Redis regression |
+| **C2** | V1 `center-core` | Renewal compaction deleted prior `Renew` without adjusting `Unload` predecessor end-time | Permanent `DecisionError::Invalid` deadlock after Renew → Unload → Renew | Added `previous_effective_end_at_ms` for `Unload` + exact `↔` proof |
+| **C3–C5** | Mode 2 `branchd` | `nsenter` inherited tenant `LD_PRELOAD`; dropped `root_fd` + no `pidfd`; world-accessible `0o755` control UDS | Full Mode 2 container escape & cross-branch/root takeover | `env_clear()` pre-`setns`, `Arc<OwnedFd>` + `pidfd`, `0o600` UDS + `SO_PEERCRED` |
+| **C6–C7** | V4 `controller-core` | `AbortPrepare` and abort-coverage paths hardcoded `OperationKind::Create`, excluding `Resume` | Permanent `Revoking` deadlock & unkillable live VM on `Resume` failure/timeout | Unified `Create \| Resume` across scheduler/worker/terminal + L3 `WorkflowEffects` |
+| **H1–H2** | V4/V8 Drain | `spawn_data_relay` hardcoded `Phase::Running`; `prepare_unload_drain` skipped re-check in Mode 1 | New `Exec` writes could race with `FreezeVm`, violating `LC-G1` | Wired real runtime phase & unconditional post-unlock re-check |
+| **H11** | V6 `template_create` | Activated template VM (`resume_vm=true`) before writing `restore-intent.json` & `restore-loaded.json` | Crash window left untracked VM / broken Cycle-0 diff lineage | Enforced `TemplateRestorePhase` state machine (L3 proved in `TemplateRestore`) |
+
+### Explicit, Deletion-Verified TCB Envelope
+
+CertiBox tracks every remaining assumption transparently instead of hiding it behind unverified axioms:
+
+1. **Formal External Primitives (12 `@[qedup.boundary]` contracts, 0 Rust code placeholders)**: Defined in `proofs/Contracts/` and composed in [EndToEndTcbEnvelope.lean](proofs/Properties/EndToEndTcbEnvelope.lean). Mechanical deletion testing on `ning` confirmed **12 / 12 load-bearing** (removing any single contract causes Lean 4 compilation failure):
+   - **Mode 1 Host/VMM/FS/Crypto (`S-C1..S-C6`, 6)**: Firecracker freeze/restore/stop, Linux `unlinkat`/signals, filesystem atomicity, SHA-256/SHA-512 collision resistance.
+   - **Mode 2 Kernel Isolation (`2`)**: Linux namespace (`setns`/`pidfd`) isolation and Btrfs COW subvolume isolation.
+   - **Storage Engines (`4`)**: Redis `scripts::CAS`, `store::check_health` AOF durability, `WriterLease` `flock` (`3`), and SQLite `WorldTransaction::commit` WAL ACID (`1`).
+2. **Unverified Async / I/O Glue in Verified Crates**: Tokio task scheduling, lock ordering, SQL/Redis/Firecracker driver wrappers, and the ~39k-LoC DeltaBox extension (proved deterministic `NoOp` in Mode 1 via `DeltaBoxGuard`), guarded by 73+ audit regression tests and live KVM `DK01–DK06` fault injection.
+3. **9 Unverified Outer Shell Crates (39,624 non-test Rust LoC / 23.5% of 168,278 workspace LoC)**: HTTP/gRPC/CLI binaries, node supervision, and streaming transport (`sandproof-node`, `sandproof-server`, `sandproof-host-service`, `sandproof-internal`, `sandproof-center`, `sandproof-api`, `sandproof-data-transport`, `sandproof-stream-codec`, `sandproof-guest-core`).
+4. **Verification & Compiler Toolchain**: `rustc`/LLVM, Charon + Aeneas (plus 4 zero-axiom `proofs/External/` type/map bridges), and the Lean 4.31 kernel.
+
+Exact commit bindings, pinned `qedup` manifests, and real-machine evidence are maintained in [Proof Coverage](docs/proof-coverage.md#current-status).
 
 ---
 
@@ -81,42 +153,52 @@ Exact commit bindings, pinned `qedup` manifest hashes, and real-machine KVM E2E 
 
 | Directory | Role |
 |---|---|
-| `proofs/` | Active `qedup` v1.0 formal verification workspace (`Models/`, `Contracts/`, `Units/`, `Properties/`) covering 7 Rust crates |
-| [Center](crates/center/) | `server` and `service` assemble the control plane, `core` owns lifecycle decisions, and `store` coordinates authoritative Redis state. |
-| [Host](crates/host/) | `server` and `service` wire host services. `controller/{core,service}` handle lifecycle decisions, SQLite persistence and data draining. `node` and `runtime` manage Firecracker, snapshots and restoration. |
-| [Guest](crates/guest/) | `core`, `runtime` and `service` implement the guest daemon, Btrfs/namespace containment and branch authentication. |
-| [Shared](crates/shared/) | `api`, `protocol`, `internal-rpc`, `data-transport` and `stream-codec` provide API types, mTLS RPC and data-plane framing. |
-| `scripts/`, `tools/`, `benchmarks/` | Local/CI checks, `qedup` proof workflows, and KVM/Terminal-Bench acceptance harnesses |
-| `docs/` | Architecture, module contracts, verification design, proof coverage, and testing plans |
-| `SandboxModel/`, `verification/` | Archived legacy Lean models and pre-`qedup` extraction tooling (frozen reference) |
+| [proofs/](proofs/README.md) | Active `qedup` v1.0 four-space verification workspace (`Models/`, `Contracts/`, `Units/`, `Properties/`) covering 9 Rust crates (320/320 `own_L3`) |
+| [crates/center/](crates/center/) | Control plane: `core` (V1 lifecycle & validity), `store` (V2 Redis CAS/AOF/fencing), `service` (V1 dispatch/reconcile), `server` (binary) |
+| [crates/host/](crates/host/) | Host stack: `controller/{core,service}` (V4/V5/V8 state machine, SQLite inbox, `Promote`, write drain, `DeltaBoxGuard`), `runtime` (V6 Firecracker/XFS/Merkle4M/retirement), `node`, `service`, `server` |
+| [crates/guest/](crates/guest/) | Guest & Mode 2 stack: `runtime` (`branch_ns`, `root_fd` containment), `service` (`sandproof-branchd` auth/HTTP/control plane), `core` |
+| [crates/shared/](crates/shared/) | `protocol` (V3 wire/lifecycle invariants), `api`, `internal-rpc`, `data-transport`, `stream-codec` |
+| `scripts/`, `tools/`, `benchmarks/` | Local/CI checks, `qedup` workflows, live KVM `DK01–DK06` fault harness, and `benchmarks/sosp_eval/` evaluation suite |
+| [docs/](docs/README.md) | Architecture, module contracts, verification design, proof coverage, and system acceptance plans |
+| `SandboxModel/`, `verification/` | Archived legacy Lean models and pre-`qedup` tooling (frozen reference) |
 
 ---
 
-## Running Checks & Reproducing Proofs
+## Reproducing Checks, Proofs & Benchmarks
 
-### Core Rust & Documentation Checks
+### 1. Fast Core Rust & Documentation Verification
 ```sh
-# Fast v0.3 verification kernel checks (5 core crates + doc link/anchor validation)
+# 5 core crates (protocol, center-core, center-store, controller-core, controller-service) + doc link/anchor checks
 bash scripts/check-v03-core.sh
 
-# Full Linux functional baseline checks (requires SANDPROOF_REDIS_SERVER)
+# Full Linux functional baseline (requires SANDPROOF_REDIS_SERVER)
 bash scripts/check-function.sh
 ```
 
-### Reproducing Lean 4 / `qedup` Verification
-With the pinned Lean 4.31, Charon, Aeneas, and `qedup` v1.0 toolchain configured (see [Proof Workflow](docs/proof-workflow.md) and [proofs/README.md](proofs/README.md)):
-
+### 2. Reproducing All 320 Lean 4 Kernel Proofs (`qedup` v1.0)
+With pinned Lean 4.31, Charon, Aeneas, and `qedup` v1.0 configured (see [Proof Workflow](docs/proof-workflow.md) and [proofs/README.md](proofs/README.md)):
 ```sh
 qedup sync --json
-qedup verify --full --pin --base origin/integration --json
+qedup verify --full --pin --base origin/integration --jobs 8 --json
 qedup bounds --json
+```
+*(Measured on the `ning` proof host: cold 8-way full verification of all 43 proof units + Tier-0 Rust boundary tests completes in **411 s**; `qedup bounds` completes in **< 1 s**.)*
+
+### 3. Running Live KVM & XFS Microbenchmarks (Linux KVM + XFS host)
+```sh
+# Release XFS FICLONE template staging & 10 GiB sparse Merkle4M verification (set TMPDIR on XFS)
+TMPDIR=/e2/tmp cargo test --release --offline --locked -p sandbox-runtime --lib -- template_create --nocapture
+TMPDIR=/e2/tmp cargo test --release --offline --locked -p sandbox-runtime --lib -- merkle --nocapture
+
+# Live KVM Mode 1 Cold Boot vs. TemplateSnapshotCreate (File Lazy / UFFD Lazy)
+sudo python3 benchmarks/sosp_eval/bench_mode1_template_uffd.py --memory-mib 512 2048 --iterations 3 --dirty-mib 4 --work-parent /e2
 ```
 
 ---
 
 ## Documentation
 
-Detailed engineering and verification documentation is indexed in [docs/README.md](docs/README.md) (primarily in Chinese):
+Full engineering and verification documentation is indexed in [docs/README.md](docs/README.md):
 
 - [Architecture](docs/ARCHITECTURE.md) · [Module Contracts](docs/module-contracts.md) · [Project Blueprint](docs/project-blueprint.md)
 - [Formal Verification Design](docs/formal-verification-design.md) · [Proof Coverage & Pinned Manifests](docs/proof-coverage.md#current-status) · [Proof Workflow](docs/proof-workflow.md)
