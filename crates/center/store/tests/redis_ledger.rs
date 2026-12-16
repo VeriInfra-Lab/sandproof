@@ -39,6 +39,8 @@ mod current_application;
 
 #[path = "redis_ledger/aof.rs"]
 mod aof;
+#[path = "redis_ledger/cas_revision.rs"]
+mod cas_revision;
 #[path = "redis_ledger/fixture_identity.rs"]
 mod fixture_identity;
 #[path = "redis_ledger/lifecycle.rs"]

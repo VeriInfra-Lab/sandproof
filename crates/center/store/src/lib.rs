@@ -36,6 +36,10 @@ use std::{error::Error, fmt};
 
 pub const REDIS_VERSION: &str = "7.2.16";
 
+#[cfg(feature = "redis-tests")]
+#[doc(hidden)]
+pub const CAS_SCRIPT_FOR_TESTS: &str = scripts::CAS;
+
 /// Implement in the center's assembly adapter, not in an I/O-dependent core.
 /// The type must reject unknown/duplicate fields and validate all domain
 /// invariants, identity frontiers, object limits and future cleanup reserves.
