@@ -154,6 +154,13 @@
    - 在 `crates/host/controller/service/src/application/coordinator/{execution,lifecycle_unload,recovery}.rs` 拆出并证明分支冻结动作全分类、未启动中止许可、清理/捕获/回收身份匹配、宿主槽位绑定、效应恢复触发条件以及退休沙箱的资源回收判定。
 5. **V9 总装集成（+5 条子组合 `L3:KernelProved`）**：
    - 将 `V9ControllerWorkflowEffectsSafety`、`V9CenterLifecycleStateSafety`、`V9ControllerLifecycleInboxSafety`、`V9RuntimeTemplateRestoreSafety` 与 `V9ControllerCoordinatorFlowSafety` 全部接入 [SystemCompositionV9.lean](../proofs/Properties/SystemCompositionV9.lean) 主定理 `V9SystemCompositionMaster`；`EndToEndTcbEnvelope.lean` 保持 **12 条经删除反证确认的纯外部原语边界**、**0 条 Rust 代码占位边界**。
+- **`ning` 全量冷态重钉与 `msra` 实机闭环证据（PR #1310，`integration` `e63ce5f0bb0306c2eafcc722fa60126b754c0f25`）**：
+  - **`ning` `slot-1` 冷态全量审计**：PR 候选 `68594967` 8 路冷态 `qedup verify --full --pin --jobs 8`（43/43 证明单元 `checked`、`bad: 0`、`gaps: []`，耗时 411s，清单 `d668ba61e69268918409768834413b9221eeb426c07fb44e9c678db16dbab2f9`）；合入 `integration` `e63ce5f0` 同步重钉 `passed`（清单 `56d48cd95b98c3a6321055a2739048ff69212625cfaba186863cafe0cc79b066`），`qedup bounds` 精确为 **320/320 `own_L3`**（**318/320 `eff_L3`**，跨 9 个 crate 抽取 639 个真实 Rust 函数 / 26,923 行抽取 Lean，手写 87 份 Lean / 29,546 行，0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom` / 0 死绑定 / 0 Rust 占位边界）。
+  - **`msra` 同提交 `e63ce5f0` 实机回归与性能复测**：
+    - `/e2` XFS `--release` 微基准：`template_create` 5/5 通过（2 GiB+2 GiB+4 MiB XFS `FICLONE` 暂存 **10.22 ms**），`merkle` 6/6 通过（10 GiB 稀疏 / 367 MiB 实际分配 `Merkle4M` 校验 **32.21 ms**）；
+    - 审计与安全实机回归：实时 Redis `redis_ledger` **48/48** 通过（含 C1 AOF 缓存绕过修复），Mode 2 `guest-runtime` **128/128** + `guest-service` **514/514**（C3/C4/C5/H13），V4/V5 `controller-core` **223/223** + `promote` **5/5** + `regression_tests` **11/11**；
+    - 强制实机 KVM 崩溃故障组 **`DK01–DK06`**：**6/6 全部 `pass` 且 6/6 `exact_cleanup: passed`**（耗时 560s，执行清单 `4a280c03c10c9bdfb63a822997fa7d1501eda9510531031d23056ea99013acf5`）；
+    - 实机 KVM Mode 1（512 MiB / 2048 MiB，3 轮，4 MiB 脏内存，`/e2` XFS）：全部 `all_passed: true`、0 字节崩溃丢失、0 UFFD 错误（2048 MiB File Lazy 创建 **94.7 ms** P50 vs 冷启动 **3,121.5 ms**，UFFD Lazy 宿主 RSS **9.85 MiB** vs 冷启动 **159.73 MiB**）。
 
 ---
 
