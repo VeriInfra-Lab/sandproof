@@ -1,10 +1,12 @@
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::fs::{Mode, OFlags, open, openat};
+use rustix::fd::AsFd;
+use rustix::fs::{AtFlags, Dir, Mode, OFlags, open, openat, statat};
+use rustix::io::Errno;
 use rustix::process::{Gid, Pid, PidfdFlags, Signal, Uid, pidfd_open, pidfd_send_signal};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::error::Error;
-use std::ffi::OsStr;
+use std::ffi::{CStr, OsStr};
 use std::fmt::{self, Display};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, Write};
@@ -1979,73 +1981,120 @@ fn netns_has_processes_via_proc(expected_dev: u64, expected_ino: u64) -> Option<
     netns_has_processes_via_proc_at(Path::new("/proc"), expected_dev, expected_ino)
 }
 
+fn proc_errno_gone(error: Errno) -> bool {
+    error == Errno::NOENT || error == Errno::SRCH
+}
+
+fn proc_errno_ignored(error: Errno, is_root: bool) -> bool {
+    proc_errno_gone(error) || (is_root && matches!(error, Errno::ACCESS | Errno::PERM))
+}
+
+fn is_ascii_digits(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.iter().all(u8::is_ascii_digit)
+}
+
+fn open_proc_subdir(
+    dir: &impl AsFd,
+    name: &CStr,
+    is_root: bool,
+) -> Result<Option<std::os::fd::OwnedFd>, ()> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    match openat(dir, name, flags, Mode::empty()) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(error) if proc_errno_ignored(error, is_root) => Ok(None),
+        Err(_) => Err(()),
+    }
+}
+
+fn stat_matches_netns(
+    dir: &impl AsFd,
+    name: &CStr,
+    expected_dev: u64,
+    expected_ino: u64,
+    is_root: bool,
+) -> Result<bool, ()> {
+    match statat(dir, name, AtFlags::empty()) {
+        Ok(meta) => Ok(meta.st_dev == expected_dev && meta.st_ino == expected_ino),
+        Err(error) if proc_errno_ignored(error, is_root) => Ok(false),
+        Err(_) => Err(()),
+    }
+}
+
+fn task_holds_netns(
+    task_dir: &impl AsFd,
+    expected_dev: u64,
+    expected_ino: u64,
+    is_root: bool,
+) -> Option<bool> {
+    if stat_matches_netns(task_dir, c"ns/net", expected_dev, expected_ino, is_root).ok()? {
+        return Some(true);
+    }
+    let Some(fd_dir) = open_proc_subdir(task_dir, c"fd", is_root).ok()? else {
+        return Some(false);
+    };
+    let entries = match Dir::read_from(&fd_dir) {
+        Ok(entries) => entries,
+        Err(error) if proc_errno_ignored(error, is_root) => return Some(false),
+        Err(_) => return None,
+    };
+    for descriptor in entries {
+        let Ok(descriptor) = descriptor else {
+            continue;
+        };
+        let fd_name = descriptor.file_name();
+        if !is_ascii_digits(fd_name.to_bytes()) {
+            continue;
+        }
+        if stat_matches_netns(&fd_dir, fd_name, expected_dev, expected_ino, is_root).ok()? {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
 fn netns_has_processes_via_proc_at(
     proc_root: &Path,
     expected_dev: u64,
     expected_ino: u64,
 ) -> Option<bool> {
-    let proc_dir = fs::read_dir(proc_root).ok()?;
+    let proc_dir = open(
+        proc_root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
     let is_root = rustix::process::geteuid().as_raw() == 0;
-    let check_ns_path = |path: &Path| -> Result<bool, ()> {
-        match fs::metadata(path) {
-            Ok(meta) => Ok(meta.dev() == expected_dev && meta.ino() == expected_ino),
-            Err(error) if proc_entry_gone(&error) => Ok(false),
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_root => Ok(false),
-            Err(_) => Err(()),
-        }
-    };
-    for entry in proc_dir {
+    for entry in Dir::read_from(&proc_dir).ok()? {
         let Ok(entry) = entry else {
             continue;
         };
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_digit()) {
+        let pid_name = entry.file_name();
+        if !is_ascii_digits(pid_name.to_bytes()) {
             continue;
         }
-        let tasks = match fs::read_dir(entry.path().join("task")) {
+        let Some(pid_dir) = open_proc_subdir(&proc_dir, pid_name, is_root).ok()? else {
+            continue;
+        };
+        let Some(tasks_dir) = open_proc_subdir(&pid_dir, c"task", is_root).ok()? else {
+            continue;
+        };
+        let tasks = match Dir::read_from(&tasks_dir) {
             Ok(tasks) => tasks,
-            Err(error) if proc_entry_gone(&error) => continue,
-            Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_root => continue,
+            Err(error) if proc_errno_ignored(error, is_root) => continue,
             Err(_) => return None,
         };
         for task in tasks {
             let Ok(task) = task else {
                 continue;
             };
-            let task_name = task.file_name();
-            let Some(tid) = task_name.to_str() else {
-                continue;
-            };
-            if tid.is_empty() || !tid.bytes().all(|byte| byte.is_ascii_digit()) {
+            let tid_name = task.file_name();
+            if !is_ascii_digits(tid_name.to_bytes()) {
                 continue;
             }
-            let descriptors = match fs::read_dir(task.path().join("fd")) {
-                Ok(descriptors) => descriptors,
-                Err(error) if proc_entry_gone(&error) => continue,
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied && is_root => {
-                    continue;
-                }
-                Err(_) => return None,
+            let Some(thread_dir) = open_proc_subdir(&tasks_dir, tid_name, is_root).ok()? else {
+                continue;
             };
-            for descriptor in descriptors {
-                let Ok(descriptor) = descriptor else {
-                    continue;
-                };
-                let fd_name = descriptor.file_name();
-                let Some(fd_str) = fd_name.to_str() else {
-                    continue;
-                };
-                if fd_str.is_empty() || !fd_str.bytes().all(|byte| byte.is_ascii_digit()) {
-                    continue;
-                }
-                if check_ns_path(&descriptor.path()).ok()? {
-                    return Some(true);
-                }
-            }
-            if check_ns_path(&task.path().join("ns/net")).ok()? {
+            if task_holds_netns(&thread_dir, expected_dev, expected_ino, is_root)? {
                 return Some(true);
             }
         }
@@ -3121,6 +3170,19 @@ mod p3_cleanup_tests {
 
         // Once closed, namespace is clear.
         fs::remove_file(task_worker.join("fd/7")).unwrap();
+        assert_eq!(
+            netns_has_processes_via_proc_at(proc_root.path(), dev, ino),
+            Some(false)
+        );
+
+        // Symlinked fd (e.g. bind-mounted /run/netns/<id> target) must also be detected.
+        std::os::unix::fs::symlink(&target_ns, task_worker.join("fd/8")).unwrap();
+        assert_eq!(
+            netns_has_processes_via_proc_at(proc_root.path(), dev, ino),
+            Some(true),
+            "symlinked open netns fd (bind-mount path) must be detected"
+        );
+        fs::remove_file(task_worker.join("fd/8")).unwrap();
         assert_eq!(
             netns_has_processes_via_proc_at(proc_root.path(), dev, ino),
             Some(false)
