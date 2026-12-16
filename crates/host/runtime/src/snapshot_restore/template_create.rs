@@ -98,6 +98,110 @@ pub struct StagedTemplateFiles {
     pub clone_elapsed: Duration,
 }
 
+/// Linear lifecycle phase of `execute_template_restore_flow`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TemplateRestorePhase {
+    Init,
+    IntentPersisted,
+    Staged,
+    LoadedPaused,
+    DiffParentVerified,
+    LoadedPersisted,
+    Activated,
+}
+
+/// Step events driving [`advance_template_restore`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TemplateRestoreEvent {
+    PersistIntent,
+    StageAndLaunch,
+    LoadPaused,
+    VerifyDiffParent,
+    PersistLoaded,
+    Activate,
+}
+
+/// Monotone rank `0..=6` for [`TemplateRestorePhase`].
+pub(crate) fn template_restore_phase_rank(phase: TemplateRestorePhase) -> u8 {
+    match phase {
+        TemplateRestorePhase::Init => 0,
+        TemplateRestorePhase::IntentPersisted => 1,
+        TemplateRestorePhase::Staged => 2,
+        TemplateRestorePhase::LoadedPaused => 3,
+        TemplateRestorePhase::DiffParentVerified => 4,
+        TemplateRestorePhase::LoadedPersisted => 5,
+        TemplateRestorePhase::Activated => 6,
+    }
+}
+
+fn step_template_restore(
+    phase: TemplateRestorePhase,
+    event: TemplateRestoreEvent,
+    message: &'static str,
+) -> Result<TemplateRestorePhase, RuntimeError> {
+    let next = advance_template_restore(phase, event).ok_or(invalid(message))?;
+    if template_restore_phase_rank(next) <= template_restore_phase_rank(phase) {
+        return Err(invalid(message));
+    }
+    Ok(next)
+}
+
+/// Pure validation gate for [`TemplateSnapshotCreate::new`]:
+/// enforces `[1s, 300s]` timeout bounds and forbids `track_dirty_pages` on `Uffd`.
+pub(crate) fn validate_template_spec(
+    timeout_secs: u64,
+    timeout_nanos: u32,
+    track_dirty_pages: bool,
+    is_uffd: bool,
+) -> bool {
+    super::restore_timeout_valid(timeout_secs, timeout_nanos) && !(track_dirty_pages && is_uffd)
+}
+
+/// Pure strict linear transition table for `execute_template_restore_flow`.
+/// Rejects any skipped step, duplicate event, or backward transition.
+pub(crate) fn advance_template_restore(
+    phase: TemplateRestorePhase,
+    event: TemplateRestoreEvent,
+) -> Option<TemplateRestorePhase> {
+    match (phase, event) {
+        (TemplateRestorePhase::Init, TemplateRestoreEvent::PersistIntent) => {
+            Some(TemplateRestorePhase::IntentPersisted)
+        }
+        (TemplateRestorePhase::IntentPersisted, TemplateRestoreEvent::StageAndLaunch) => {
+            Some(TemplateRestorePhase::Staged)
+        }
+        (TemplateRestorePhase::Staged, TemplateRestoreEvent::LoadPaused) => {
+            Some(TemplateRestorePhase::LoadedPaused)
+        }
+        (TemplateRestorePhase::LoadedPaused, TemplateRestoreEvent::VerifyDiffParent) => {
+            Some(TemplateRestorePhase::DiffParentVerified)
+        }
+        (TemplateRestorePhase::DiffParentVerified, TemplateRestoreEvent::PersistLoaded) => {
+            Some(TemplateRestorePhase::LoadedPersisted)
+        }
+        (TemplateRestorePhase::LoadedPersisted, TemplateRestoreEvent::Activate) => {
+            Some(TemplateRestorePhase::Activated)
+        }
+        _ => None,
+    }
+}
+
+/// Pure pre-activation gate enforced strictly before `PATCH /vm {"state":"Resumed"}`.
+#[allow(clippy::fn_params_excessive_bools)]
+pub(crate) fn permits_template_activate(
+    phase: TemplateRestorePhase,
+    loaded_is_paused: bool,
+    diff_parent_ok: bool,
+    loaded_persisted: bool,
+    want_resume: bool,
+) -> bool {
+    matches!(phase, TemplateRestorePhase::LoadedPersisted)
+        && loaded_is_paused
+        && diff_parent_ok
+        && loaded_persisted
+        && want_resume
+}
+
 /// Builder/executor for the `TemplateSnapshotCreate` fast path.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TemplateSnapshotCreate {
@@ -111,17 +215,23 @@ impl TemplateSnapshotCreate {
     /// Returns [`RuntimeError::InvalidConfiguration`] if `timeout` is out of
     /// bounds or `mem_backend` fails validation.
     pub fn new(spec: TemplateSnapshotSpec) -> Result<Self, RuntimeError> {
-        if !super::restore_timeout_valid(spec.timeout.as_secs(), spec.timeout.subsec_nanos()) {
-            return Err(RuntimeError::InvalidConfiguration(
-                "template snapshot load timeout out of range",
-            ));
-        }
-        spec.mem_backend.validate()?;
-        if spec.track_dirty_pages && matches!(spec.mem_backend, MemBackend::Uffd { .. }) {
+        let is_uffd = matches!(spec.mem_backend, MemBackend::Uffd { .. });
+        if !validate_template_spec(
+            spec.timeout.as_secs(),
+            spec.timeout.subsec_nanos(),
+            spec.track_dirty_pages,
+            is_uffd,
+        ) {
+            if !super::restore_timeout_valid(spec.timeout.as_secs(), spec.timeout.subsec_nanos()) {
+                return Err(RuntimeError::InvalidConfiguration(
+                    "template snapshot load timeout out of range",
+                ));
+            }
             return Err(RuntimeError::InvalidConfiguration(
                 "UFFD memory backend does not support dirty-page diff tracking",
             ));
         }
+        spec.mem_backend.validate()?;
         Ok(Self { spec })
     }
 
@@ -481,61 +591,19 @@ struct TemplateRestoreHooks<'a> {
     configure_mmds: &'a mut dyn FnMut() -> Result<(), RuntimeError>,
 }
 
-fn execute_template_restore_flow(
-    creator: &TemplateSnapshotCreate,
-    spec: &TemplateSnapshotSpec,
-    intent: &RestoreIntent,
+fn activate_template_restore(
+    phase: TemplateRestorePhase,
     has_mmds: bool,
+    paused: &LoadedSnapshotObservation,
     hooks: TemplateRestoreHooks<'_>,
 ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-    // Persist restore-intent.json BEFORE VM launch so crash recovery always sees
-    // the exact template binding and track_dirty_pages configuration.
-    (hooks.persist_intent)(intent)?;
-
-    let staged_outcome = (hooks.launch_and_stage)()?;
-
-    if spec.track_dirty_pages {
-        require_snapshot_version(&(hooks.api_call)(
-            "GET",
-            "/version",
-            None,
-            Duration::from_secs(2),
-        )?)?;
-    }
-    let load_request = creator.build_load_request()?;
-    let load_bytes = load_request.to_json_bytes()?;
-    (hooks.api_call)("PUT", "/snapshot/load", Some(&load_bytes), spec.timeout)?;
-
-    (hooks.verify_diff_parent)(&staged_outcome)?;
-    let paused = (hooks.observe_loaded)()?;
-    if paused.state != LoadedSnapshotState::Paused {
-        return Err(invalid(
-            "template snapshot load left candidate in unexpected state",
-        ));
-    }
-
-    // Persist restore-loaded.json and verify diff_parent while still Paused,
-    // strictly before any PATCH /vm {"state":"Resumed"}.
-    let loaded = LoadedRecord {
-        intent_sha256: intent.digest()?,
-        process: paused.process.clone(),
-        diff_parent: staged_outcome.stamp(),
-    };
-    (hooks.persist_loaded)(&loaded)?;
-
-    if let Some(balloon_mib) = spec.balloon_amount_mib {
-        (hooks.patch_balloon)(balloon_mib)?;
-    }
-    if !spec.resume_vm {
-        return Ok(paused);
-    }
     if has_mmds {
         (hooks.configure_mmds)()?;
     }
     let api_call = hooks.api_call;
     let observe_loaded = hooks.observe_loaded;
-    super::activate_same_loaded_candidate(
-        &paused,
+    let activated = super::activate_same_loaded_candidate(
+        paused,
         &paused.process,
         || {
             api_call(
@@ -549,7 +617,111 @@ fn execute_template_restore_flow(
             Ok(())
         },
         observe_loaded,
-    )
+    )?;
+    let final_phase = step_template_restore(
+        phase,
+        TemplateRestoreEvent::Activate,
+        "template snapshot activation transition out of order",
+    )?;
+    if !matches!(final_phase, TemplateRestorePhase::Activated) {
+        return Err(invalid("template restore did not reach Activated phase"));
+    }
+    Ok(activated)
+}
+
+fn execute_template_restore_flow(
+    creator: &TemplateSnapshotCreate,
+    spec: &TemplateSnapshotSpec,
+    intent: &RestoreIntent,
+    has_mmds: bool,
+    hooks: TemplateRestoreHooks<'_>,
+) -> Result<LoadedSnapshotObservation, RuntimeError> {
+    let mut phase = TemplateRestorePhase::Init;
+
+    // Persist restore-intent.json BEFORE VM launch so crash recovery always sees
+    // the exact template binding and track_dirty_pages configuration.
+    (hooks.persist_intent)(intent)?;
+    phase = step_template_restore(
+        phase,
+        TemplateRestoreEvent::PersistIntent,
+        "template restore intent must precede staging",
+    )?;
+
+    let staged_outcome = (hooks.launch_and_stage)()?;
+    phase = step_template_restore(
+        phase,
+        TemplateRestoreEvent::StageAndLaunch,
+        "template restore staging must precede snapshot load",
+    )?;
+
+    if spec.track_dirty_pages {
+        require_snapshot_version(&(hooks.api_call)(
+            "GET",
+            "/version",
+            None,
+            Duration::from_secs(2),
+        )?)?;
+    }
+    let load_request = creator.build_load_request()?;
+    let load_bytes = load_request.to_json_bytes()?;
+    (hooks.api_call)("PUT", "/snapshot/load", Some(&load_bytes), spec.timeout)?;
+    phase = step_template_restore(
+        phase,
+        TemplateRestoreEvent::LoadPaused,
+        "template snapshot load out of order",
+    )?;
+
+    let verify_result = (hooks.verify_diff_parent)(&staged_outcome);
+    let diff_parent_ok = verify_result.is_ok();
+    verify_result?;
+    phase = step_template_restore(
+        phase,
+        TemplateRestoreEvent::VerifyDiffParent,
+        "template diff parent verification out of order",
+    )?;
+
+    let paused = (hooks.observe_loaded)()?;
+    let loaded_is_paused = paused.state == LoadedSnapshotState::Paused;
+    if !loaded_is_paused {
+        return Err(invalid(
+            "template snapshot load left candidate in unexpected state",
+        ));
+    }
+
+    // Persist restore-loaded.json and verify diff_parent while still Paused,
+    // strictly before any PATCH /vm {"state":"Resumed"}.
+    let loaded = LoadedRecord {
+        intent_sha256: intent.digest()?,
+        process: paused.process.clone(),
+        diff_parent: staged_outcome.stamp(),
+    };
+    let persist_result = (hooks.persist_loaded)(&loaded);
+    let loaded_persisted = persist_result.is_ok();
+    persist_result?;
+    phase = step_template_restore(
+        phase,
+        TemplateRestoreEvent::PersistLoaded,
+        "template loaded record persistence out of order",
+    )?;
+
+    if let Some(balloon_mib) = spec.balloon_amount_mib {
+        (hooks.patch_balloon)(balloon_mib)?;
+    }
+    if !spec.resume_vm {
+        return Ok(paused);
+    }
+    if !permits_template_activate(
+        phase,
+        loaded_is_paused,
+        diff_parent_ok,
+        loaded_persisted,
+        spec.resume_vm,
+    ) {
+        return Err(invalid(
+            "template snapshot activation requires persisted paused loaded state",
+        ));
+    }
+    activate_template_restore(phase, has_mmds, &paused, hooks)
 }
 
 impl Runtime {
@@ -1102,5 +1274,119 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn template_restore_phase_rejects_out_of_order_and_requires_loaded_persisted_before_activate() {
+        let phases = [
+            TemplateRestorePhase::Init,
+            TemplateRestorePhase::IntentPersisted,
+            TemplateRestorePhase::Staged,
+            TemplateRestorePhase::LoadedPaused,
+            TemplateRestorePhase::DiffParentVerified,
+            TemplateRestorePhase::LoadedPersisted,
+            TemplateRestorePhase::Activated,
+        ];
+        let events = [
+            TemplateRestoreEvent::PersistIntent,
+            TemplateRestoreEvent::StageAndLaunch,
+            TemplateRestoreEvent::LoadPaused,
+            TemplateRestoreEvent::VerifyDiffParent,
+            TemplateRestoreEvent::PersistLoaded,
+            TemplateRestoreEvent::Activate,
+        ];
+
+        // Exact linear path succeeds and strictly increases phase rank.
+        let mut phase = TemplateRestorePhase::Init;
+        for (step_idx, event) in events.into_iter().enumerate() {
+            let next = advance_template_restore(phase, event)
+                .expect("expected valid linear template restore transition");
+            assert_eq!(
+                template_restore_phase_rank(next),
+                template_restore_phase_rank(phase) + 1
+            );
+            assert_eq!(template_restore_phase_rank(next) as usize, step_idx + 1);
+            phase = next;
+        }
+        assert_eq!(phase, TemplateRestorePhase::Activated);
+
+        // Exhaustively verify every skipped, duplicate, or backward (phase, event) pair fails.
+        for (p_idx, &p) in phases.iter().enumerate() {
+            for (e_idx, &e) in events.iter().enumerate() {
+                if p_idx == e_idx {
+                    assert!(advance_template_restore(p, e).is_some());
+                } else {
+                    assert_eq!(
+                        advance_template_restore(p, e),
+                        None,
+                        "out-of-order transition ({p:?}, {e:?}) must be rejected"
+                    );
+                }
+            }
+        }
+
+        // LoadPaused is forbidden before Staged; Activate is forbidden before LoadedPersisted.
+        assert_eq!(
+            advance_template_restore(TemplateRestorePhase::Init, TemplateRestoreEvent::LoadPaused),
+            None
+        );
+        assert_eq!(
+            advance_template_restore(
+                TemplateRestorePhase::IntentPersisted,
+                TemplateRestoreEvent::LoadPaused
+            ),
+            None
+        );
+        for &early in &phases[..5] {
+            assert_eq!(
+                advance_template_restore(early, TemplateRestoreEvent::Activate),
+                None
+            );
+            assert!(!permits_template_activate(early, true, true, true, true));
+        }
+        assert!(permits_template_activate(
+            TemplateRestorePhase::LoadedPersisted,
+            true,
+            true,
+            true,
+            true
+        ));
+        assert!(!permits_template_activate(
+            TemplateRestorePhase::LoadedPersisted,
+            false,
+            true,
+            true,
+            true
+        ));
+        assert!(!permits_template_activate(
+            TemplateRestorePhase::LoadedPersisted,
+            true,
+            false,
+            true,
+            true
+        ));
+        assert!(!permits_template_restore_with_missing_persisted());
+
+        assert!(validate_template_spec(1, 0, true, false));
+        assert!(validate_template_spec(300, 0, false, true));
+        assert!(!validate_template_spec(0, 999_999_999, true, false));
+        assert!(!validate_template_spec(300, 1, true, false));
+        assert!(!validate_template_spec(10, 0, true, true));
+    }
+
+    fn permits_template_restore_with_missing_persisted() -> bool {
+        permits_template_activate(
+            TemplateRestorePhase::LoadedPersisted,
+            true,
+            true,
+            false,
+            true,
+        ) || permits_template_activate(
+            TemplateRestorePhase::LoadedPersisted,
+            true,
+            true,
+            true,
+            false,
+        )
     }
 }

@@ -45,8 +45,56 @@ pub(super) fn records_per_session(connection: &Connection) -> Result<u64, Journa
 fn reserved_records(connection: &Connection, sessions: u16) -> Result<u64, JournalError> {
     Ok(u64::from(sessions) * records_per_session(connection)?)
 }
+/// Pure `SQLite` `u64 -> i64` non-overflowing conversion guard extracted from
+/// `source_work::codec::sql`.
+#[must_use]
+#[expect(
+    clippy::cast_possible_wrap,
+    clippy::checked_conversions,
+    reason = "explicit bound avoids TryFrom in Aeneas extraction before casting"
+)]
+pub(crate) fn sql_i64(value: u64) -> Option<i64> {
+    if value <= i64::MAX as u64 {
+        Some(value as i64)
+    } else {
+        None
+    }
+}
+
+/// Pure `SQLite` `controller_source_work_records` row-count, contiguous-id,
+/// reserve-bytes, and payload-length integrity check extracted from
+/// `source_work::codec::load_records`.
+#[must_use]
+#[expect(
+    clippy::cast_sign_loss,
+    clippy::too_many_arguments,
+    reason = "max_len is guarded non-negative before casting; arguments mirror the SQL aggregate row"
+)]
+pub(crate) fn source_work_rows_valid(
+    expected_rows_sql: i64,
+    reserve: u64,
+    reserve_sql: i64,
+    max_sql_value_bytes: u64,
+    row_count: i64,
+    min_id: i64,
+    max_id: i64,
+    min_reserve: i64,
+    max_reserve: i64,
+    max_len: i64,
+) -> bool {
+    reserve <= max_sql_value_bytes
+        && reserve <= VALUE_LIMIT
+        && row_count == expected_rows_sql
+        && min_id == 1
+        && max_id == expected_rows_sql
+        && min_reserve == reserve_sql
+        && max_reserve == reserve_sql
+        && max_len >= 0
+        && (max_len as u64) <= reserve
+}
+
 fn sql(value: u64) -> Result<i64, JournalError> {
-    i64::try_from(value).map_err(|_| JournalError::MaintenanceCapacity)
+    sql_i64(value).ok_or(JournalError::MaintenanceCapacity)
 }
 fn schema(connection: &Connection, name: &str, expected: &str) -> Result<(), JournalError> {
     let found: Option<String> = connection
@@ -132,12 +180,23 @@ fn load_records(
     let reserve = config.config.required_bytes(1);
     let rows = reserved_records(connection, config.max_sessions)?;
     let bounds: (i64, i64, i64, i64, i64, i64) = connection.query_row("SELECT count(*),COALESCE(min(id),0),COALESCE(max(id),0),COALESCE(min(reserve_bytes),0),COALESCE(max(reserve_bytes),0),COALESCE(max(length(state_json)),0) FROM controller_source_work_records", [], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?,row.get(3)?,row.get(4)?,row.get(5)?)))?;
-    if reserve > cap.max_sql_value_bytes
-        || reserve > VALUE_LIMIT
-        || (bounds.0, bounds.1, bounds.2, bounds.3, bounds.4)
-            != (sql(rows)?, 1, sql(rows)?, sql(reserve)?, sql(reserve)?)
-        || u64::try_from(bounds.5).map_err(|_| JournalError::CorruptStore)? > reserve
-    {
+    if reserve > cap.max_sql_value_bytes || reserve > VALUE_LIMIT {
+        return Err(JournalError::CorruptStore);
+    }
+    let rows_sql = sql(rows)?;
+    let reserve_sql = sql(reserve)?;
+    if !source_work_rows_valid(
+        rows_sql,
+        reserve,
+        reserve_sql,
+        cap.max_sql_value_bytes,
+        bounds.0,
+        bounds.1,
+        bounds.2,
+        bounds.3,
+        bounds.4,
+        bounds.5,
+    ) {
         return Err(JournalError::CorruptStore);
     }
     let mut statement = connection.prepare(

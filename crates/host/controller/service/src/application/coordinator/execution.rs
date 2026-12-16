@@ -679,30 +679,57 @@ pub(super) fn local_routes_dropped<H: ControllerHost>(
             .is_none_or(DataLease::routes_dropped)
 }
 
-pub(super) fn runtime_resources_reclaimed(world: &core::World, sandbox: core::SandboxId) -> bool {
-    if super::recovery::reclaimed_sandboxes(world).contains(&sandbox) {
+/// Pure workflow resource-reclamation guard for `runtime_resources_reclaimed`:
+/// returns `true` iff either the sandbox is in the reclaimed terminal set,
+/// or it is terminal and `validate_terminal_cleanup` passes,
+/// or it is non-terminal `Phase::Paused` with a `durable_snapshot`, all VMs
+/// reclaimed, and all slots closed and reclaimed.
+pub(crate) fn permits_workflow_resource_reclaimed(
+    in_reclaimed_set: bool,
+    row: Option<&core::SandboxRecord>,
+    terminal_cleanup_ok: Option<bool>,
+    all_vms_reclaimed: bool,
+    all_slots_closed_and_reclaimed: bool,
+) -> bool {
+    if in_reclaimed_set {
         return true;
     }
-    let Some(row) = world.sandbox_record(sandbox) else {
+    let Some(row) = row else {
         return false;
     };
     if row.terminal {
-        // Material/snapshot history survives until its separate settled Retire.
-        // The original terminal check still requires exact reclaimed runtime,
-        // closed native uses, a successful fence and no unresolved effects.
-        return core::maintenance::retirement::validate_terminal_cleanup(world, sandbox).is_ok();
+        return matches!(terminal_cleanup_ok, Some(true));
     }
-    if row.phase != core::Phase::Paused || row.terminal || row.durable_snapshot.is_none() {
-        return false;
-    }
+    matches!(row.phase, core::Phase::Paused)
+        && row.durable_snapshot.is_some()
+        && all_vms_reclaimed
+        && all_slots_closed_and_reclaimed
+}
+
+pub(super) fn runtime_resources_reclaimed(world: &core::World, sandbox: core::SandboxId) -> bool {
+    let in_reclaimed_set = super::recovery::reclaimed_sandboxes(world).contains(&sandbox);
+    let row = world.sandbox_record(sandbox);
+    let terminal_cleanup_ok = row.and_then(|record| {
+        record.terminal.then(|| {
+            core::maintenance::retirement::validate_terminal_cleanup(world, sandbox).is_ok()
+        })
+    });
     let resources = world.resource_index(sandbox);
-    resources.vms.iter().all(|vm| {
+    let all_vms_reclaimed = resources.vms.iter().all(|vm| {
         world
             .vm_record(*vm)
             .is_some_and(|v| v.status == core::VmStatus::Reclaimed)
-    }) && resources.slots.iter().all(|slot| {
+    });
+    let all_slots_closed_and_reclaimed = resources.slots.iter().all(|slot| {
         world
             .slot_record(*slot)
             .is_some_and(|s| s.reclaimed && !s.active)
-    })
+    });
+    permits_workflow_resource_reclaimed(
+        in_reclaimed_set,
+        row,
+        terminal_cleanup_ok,
+        all_vms_reclaimed,
+        all_slots_closed_and_reclaimed,
+    )
 }

@@ -262,31 +262,11 @@ pub(crate) fn abort_dispatch_command_allowed(command: &Command) -> bool {
     )
 }
 
-#[must_use]
-pub fn dispatch_allowed_during_abort(world: &World, command: &Command) -> bool {
+pub(crate) fn prepare_abort_dispatch_allowed(world: &World, command: &Command) -> bool {
     if !abort_dispatch_command_allowed(command) {
         return false;
     }
     let sandbox = command.sandbox();
-    if crate::capture::drain::terminal_capture_drain_allowed(world, command) {
-        return true;
-    }
-    if terminal_restore_prepare_fence_allowed(world, command) {
-        return true;
-    }
-    if crate::terminal::only_uncertain_activation_for_abort(world, sandbox) {
-        let terminal_fence = current_terminal_fence(world, command);
-        let mut index = 0;
-        let mut found = false;
-        while index < world.effect_ids().len() && !found {
-            let id = &world.effect_ids()[index];
-            found = crate::terminal::activation_in_current_abort(world, id)
-                && (crate::terminal::activation_stop_current(world, id).as_ref() == Some(command)
-                    || terminal_fence);
-            index += 1;
-        }
-        return found;
-    }
     if !only_uncertain_prepare_for_abort(world, sandbox) {
         return false;
     }
@@ -322,6 +302,34 @@ pub fn dispatch_allowed_during_abort(world: &World, command: &Command) -> bool {
         }
         _ => false,
     }
+}
+
+#[must_use]
+pub fn dispatch_allowed_during_abort(world: &World, command: &Command) -> bool {
+    if !abort_dispatch_command_allowed(command) {
+        return false;
+    }
+    let sandbox = command.sandbox();
+    if crate::capture::drain::terminal_capture_drain_allowed(world, command) {
+        return true;
+    }
+    if terminal_restore_prepare_fence_allowed(world, command) {
+        return true;
+    }
+    if crate::terminal::only_uncertain_activation_for_abort(world, sandbox) {
+        let terminal_fence = current_terminal_fence(world, command);
+        let mut index = 0;
+        let mut found = false;
+        while index < world.effect_ids().len() && !found {
+            let id = &world.effect_ids()[index];
+            found = crate::terminal::activation_in_current_abort(world, id)
+                && (crate::terminal::activation_stop_current(world, id).as_ref() == Some(command)
+                    || terminal_fence);
+            index += 1;
+        }
+        return found;
+    }
+    prepare_abort_dispatch_allowed(world, command)
 }
 
 /// Rust implementation of Lean's `Controller.handleReserveStartup`.
