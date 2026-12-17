@@ -214,6 +214,7 @@ mod tests {
     };
     use sandproof_protocol::WorkAction;
 
+    #[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
     fn worker_job(gate_c: bool) -> CaptureWorkerJob {
         let mut source = source();
         let mut template = TemplateBinding {
@@ -258,7 +259,7 @@ mod tests {
             template.startup = Some(TemplateStartup {
                 user: "ubuntu".into(),
                 workdir: "/home/ubuntu".into(),
-                env_vars: Default::default(),
+                env_vars: std::collections::BTreeMap::default(),
                 argv: vec![],
             });
             source.limits.max_disk_bytes = template.rootfs.size_bytes;
@@ -292,8 +293,8 @@ mod tests {
             chroot_base: "/protected/layout/v".into(),
             kernel: template.kernel.path.clone(),
             rootfs: template.rootfs.path.clone(),
-            vm_uid: 3100185,
-            vm_gid: 3100185,
+            vm_uid: 3_100_185,
+            vm_gid: 3_100_185,
             vcpu_count: template.resources.cpu_count,
             memory_mib: template.resources.memory_mib,
             host_resources: None,
@@ -333,7 +334,7 @@ mod tests {
             layout_parent: "/protected/layout".into(),
             layout_binding: digest(b"layout"),
             material_project: MaterialProjectSettings {
-                project_id: 3477978,
+                project_id: 3_477_978,
                 hard_bytes: 64 * 1024 * 1024 * 1024,
                 hard_inodes: 8192,
                 chattr: ProjectTool {

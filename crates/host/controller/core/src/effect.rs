@@ -1023,6 +1023,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
     fn h4_continuation_activate_vm_while_frozen_accepts_failure_and_rejects_premature_success() {
         use super::{EffectInput, command_result_present};
         use crate::capture::{

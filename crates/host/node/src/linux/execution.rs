@@ -957,6 +957,7 @@ mod hot_checkpoint_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
     fn eager_envd_and_delayed_donor_keep_the_original_activate() {
         let envd = TcpListener::bind("127.0.0.1:0").unwrap();
         let envd_address = envd.local_addr().unwrap();

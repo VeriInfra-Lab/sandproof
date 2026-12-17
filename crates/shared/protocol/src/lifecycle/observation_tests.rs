@@ -140,6 +140,7 @@ fn continued_unload_observation_keeps_original_create_and_exact_current_incarnat
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn h12_create_observation_enforces_all_six_guards() {
     let original = create();
     let mut renew_current = original.clone();

@@ -505,6 +505,7 @@ fn process_exit_preserves_original_stage() {
 #[cfg(target_os = "linux")]
 #[test]
 #[ignore = "requires a dedicated nearly-full local volume registered for this run"]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn actual_enospc_releases_exact_child_after_reopen() {
     let limited = std::env::var_os("SANDPROOF_CHECKPOINT_ENOSPC_ROOT")
         .expect("set the dedicated volume root from the registered run");
@@ -1086,6 +1087,7 @@ pub(crate) fn save_intent_for_plan(
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn capture_cleanup_reopens_exact_local_failure_and_original_guest_release() {
     use sandproof_protocol::checkpoint::host::SaveGuestCleanup;
     let (fixture, mut journal) = Fixture::new(1);
@@ -1372,6 +1374,7 @@ fn raw_stream_handoff_keeps_reader_across_failed_delivery() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn retired_ancestor_remains_pinned_until_last_physical_successor_retires() {
     let (fixture, mut journal) = Fixture::new(4);
     let a = plan("a", 1);
@@ -1752,19 +1755,19 @@ fn historical_fork_confirmed_corruption_is_durable_without_retirement() {
             serde_json::to_vec(&receipt.carrier).unwrap(),
             serde_json::to_vec(&carrier).unwrap()
         );
-        let reply = HistoricalPrepareReply {
+        let corrupt_reply = HistoricalPrepareReply {
             original: call.clone(),
             result: HistoricalPrepareResult::MaterialCorrupt { receipt },
         };
-        let encoded = serde_json::to_vec(&reply).unwrap();
+        let encoded = serde_json::to_vec(&corrupt_reply).unwrap();
         assert_eq!(
             serde_json::from_slice::<HistoricalPrepareReply>(&encoded).unwrap(),
-            reply
+            corrupt_reply
         );
-        assert!(reply.matches(&call));
+        assert!(corrupt_reply.matches(&call));
         let mut changed = call.clone();
         changed.original_prepare = digest(b"another prepare");
-        assert!(!reply.matches(&changed));
+        assert!(!corrupt_reply.matches(&changed));
         assert!(
             journal
                 .checkpoint_fork_corruption(&fixture.material, &binding, &changed)
@@ -1881,6 +1884,7 @@ fn historical_fork_unavailable_or_previously_dispatched_keeps_responsibility() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn preparation_reopens_unknown_and_records_only_monotonic_ordered_evidence() {
     use crate::capture::SourceProcessIdentity;
 
@@ -2125,6 +2129,7 @@ fn known_material_library_upgrades_in_place_and_fails_closed_on_missing_installe
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn restore_fence_pins_only_confirmed_original_material_and_survives_reopen() {
     use super::RestoreFenceStatus;
 
@@ -2345,6 +2350,7 @@ fn restore_resume_requires_exact_open_fenced_reader_and_no_preparation() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn restore_refusal_survives_lost_sqlite_ack_and_only_original_steps_can_dispatch() {
     let (fixture, mut journal) = Fixture::new(1);
     let saved = fixture.save(&mut journal, &plan("checkpoint-a", 1));
@@ -2485,6 +2491,7 @@ fn restore_refusal_survives_lost_sqlite_ack_and_only_original_steps_can_dispatch
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn branch_restore_fence_recovers_lost_commit_without_fencing_sibling() {
     use super::{RestoreBranchScope, RestoreFenceStatus};
     use crate::application::branching::{BranchAccessSelector, BranchBatchIdentity};
@@ -2644,7 +2651,7 @@ fn restore_sdk_assignment_recovers_exact_old_row_and_never_mints_on_read() {
         .unwrap()
         .unwrap();
     assert_eq!(original_assignment.port(), first);
-    assert!(original_assignment.credential() == original_token);
+    assert_eq!(original_assignment.credential(), original_token);
     // Discard the reply to the first claim and re-open the exact database.
     drop(journal);
     let mut journal = fixture.reopen();
@@ -2653,12 +2660,12 @@ fn restore_sdk_assignment_recovers_exact_old_row_and_never_mints_on_read() {
         .unwrap()
         .unwrap();
     assert_eq!(reused.port(), first);
-    assert!(reused.credential() == original_token);
+    assert_eq!(reused.credential(), original_token);
     let same = journal
         .checkpoint_restore_sdk(root, &binding, Some((first, "2".repeat(64))))
         .unwrap()
         .unwrap();
-    assert!(same.credential() == original_token);
+    assert_eq!(same.credential(), original_token);
     assert!(matches!(
         journal.checkpoint_restore_sdk(root, &binding, Some((foreign, "2".repeat(64)))),
         Err(JournalError::Conflict)
@@ -2703,6 +2710,7 @@ fn restored_sdk_branch_scope(
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
     use crate::application::branching::BranchRelayPort;
     use sandproof_protocol::checkpoint::{
@@ -2797,7 +2805,7 @@ fn restored_sdk_readback_binds_listener_and_both_target_roles_after_reopen() {
         } else {
             let observed_assignment = read_lifecycle(&journal).unwrap();
             assert_eq!(observed_assignment.port(), port);
-            assert!(observed_assignment.credential() == credential);
+            assert_eq!(observed_assignment.credential(), credential);
             let foreign = sandproof_protocol::lifecycle::LifecycleAccessIdentity {
                 incarnation: (parent.incarnation.get() + 1).try_into().unwrap(),
                 ..parent.clone()
@@ -2874,6 +2882,7 @@ pub(crate) fn material_version(
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn historical_workspace_selects_only_its_verified_runtime_after_reopen() {
     let (fixture, mut journal) = Fixture::new(4);
     let mut old = plan("old-b", 1);
@@ -2995,6 +3004,7 @@ fn historical_workspace_selects_only_its_verified_runtime_after_reopen() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn whole_root_rejects_unregistered_identity_order_and_wrong_parent_version() {
     let (fixture, mut journal) = Fixture::new(4);
     let old = plan("old-b", 1);
@@ -3323,6 +3333,7 @@ fn adopted_capture_allows_retirement_after_original_material_removal() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn dependency_cutoff_waits_for_writers_readers_and_shared_versions() {
     let (fixture, mut journal) = Fixture::new(4);
     let a = plan("a", 1);
@@ -3472,6 +3483,7 @@ fn save_exit_requires_original_backing_and_reopens_after_unknown_commit() {
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn save_exit_release_commit(durable: bool) {
     use crate::controller::bounded_tests;
     use crate::{HostSaveBacking, NeverCrash, capture::SourceProcessIdentity};

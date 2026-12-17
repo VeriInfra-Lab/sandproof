@@ -1453,6 +1453,7 @@ mod tests {
         assert!(handle_retire_activation(&stopped, activation, wrong_stop).is_err());
     }
 
+    #[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
     fn resumed_world_at_stage(stage: &str) -> (World, EffectId) {
         let sandbox = SandboxId(1);
         let create_key = OperationKey {

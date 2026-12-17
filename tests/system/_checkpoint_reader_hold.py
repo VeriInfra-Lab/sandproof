@@ -1,4 +1,10 @@
 """Bounded PIDFD hold for the private Gate B delete-shared service child."""
+import runpy as _runpy
+from pathlib import Path as _GuardPath
+_require_assertions = _runpy.run_path(
+    str(_GuardPath(__file__).with_name("_assertions_required.py"))
+)["require_assertions"]
+_require_assertions()
 from contextlib import ExitStack, contextmanager
 import fcntl
 import hashlib

@@ -79,7 +79,7 @@ mod tests {
     fn reconnect_observes_the_current_socket_and_rejects_stale_identity() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("fanout.vsock");
-        let old_listener = UnixListener::bind(&path).unwrap();
+        let _old_listener = UnixListener::bind(&path).unwrap();
         let metadata = fs::symlink_metadata(&path).unwrap();
         let old = CheckpointSocket::observe(path.clone(), metadata.uid(), metadata.gid()).unwrap();
         let pid = std::process::id();

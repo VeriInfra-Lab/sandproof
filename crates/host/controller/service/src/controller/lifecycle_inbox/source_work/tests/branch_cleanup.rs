@@ -526,6 +526,7 @@ fn selected_branch_migrates_and_closes_its_effective_listener_only() {
     }
 }
 
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn selected_branch_resume_and_close(append_close: bool) {
     use crate::{
         HostCheckpointMaterialLimits,

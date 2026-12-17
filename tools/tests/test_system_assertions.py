@@ -20,6 +20,10 @@ ROOT = Path(__file__).resolve().parents[2]
 SYSTEM = ROOT / "tests/system"
 GUARD = SYSTEM / "_assertions_required.py"
 GUESTS = {"buildkit_export_guest.py", "ext4_population_guest.py", "umoci_unpack_guest.py"}
+# Byte-pinned guest workload verified by exact SHA-256 against sealed Gate A/B
+# fixture manifests (tools/tests/fixtures/gate-{a-recycle-v2,b-memcg}-tools.json).
+# It is checked by AST below to contain zero assert statements.
+SEALED_ASSERT_FREE_GUESTS = {"_training_checkpoint_worker.py"}
 C02_ACTIONS = (
     "processes_in_uid_range", "durable_rows", "wait_for_destroyed", "assert_no_exact_resources",
     "run_probe", "preflight", "prepare", "kill_one", "cleanup", "unchanged",
@@ -185,7 +189,7 @@ class SystemAssertionsTests(unittest.TestCase):
             with self.subTest(script=path.name):
                 tree = ast.parse(path.read_text())
                 body = body_without_docstring(tree.body)
-                if path == GUARD:
+                if path == GUARD or path.name in SEALED_ASSERT_FREE_GUESTS:
                     self.assertFalse(any(isinstance(node, ast.Assert) for node in ast.walk(tree)))
                     continue
                 if path.name == "sdk_c02_acceptance.py":
@@ -212,7 +216,7 @@ class SystemAssertionsTests(unittest.TestCase):
 
     def test_optimized_cli_refuses_every_script_before_sdk_or_platform_tools(self):
         scripts = [path for path in sorted(SYSTEM.glob("*.py"))
-                   if path.name != "sdk_c02_acceptance.py"]
+                   if path.name not in {"sdk_c02_acceptance.py", *SEALED_ASSERT_FREE_GUESTS}]
         cases = [(mode, path) for mode in MODES for path in scripts]
         completed = 0
         for (mode, path), future in bounded_results(isolated_cli_probe, cases):
@@ -227,7 +231,7 @@ class SystemAssertionsTests(unittest.TestCase):
 
     def test_optimized_importlib_refuses_including_reusable_resource_audits(self):
         scripts = [str(path) for path in sorted(SYSTEM.glob("*.py"))
-                   if path.name not in {GUARD.name, "sdk_c02_acceptance.py"}]
+                   if path.name not in {GUARD.name, "sdk_c02_acceptance.py", *SEALED_ASSERT_FREE_GUESTS}]
         code = f'''
 import importlib.util
 for path in {scripts!r}:

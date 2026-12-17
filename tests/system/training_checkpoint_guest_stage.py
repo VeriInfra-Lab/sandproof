@@ -1,4 +1,10 @@
 """Stage a disposable training checkpoint guest disk; does not boot it."""
+import runpy as _runpy
+from pathlib import Path as _GuardPath
+_require_assertions = _runpy.run_path(
+    str(_GuardPath(__file__).with_name("_assertions_required.py"))
+)["require_assertions"]
+_require_assertions()
 import argparse
 import hashlib
 import json
@@ -84,7 +90,8 @@ def stage(args):
         payload.add(args.sdk_site, arcname='deps', filter=omit_cache)
         payload.add(ROOT / 'tools/__init__.py', arcname='tools/__init__.py')
         payload.add(modules, arcname='tools/hot_fanout', filter=omit_cache)
-        for name in ('training_checkpoint_guest_probe.py', 'training_checkpoint_guest_fixture.py',
+        for name in ('_assertions_required.py', 'training_checkpoint_guest_probe.py',
+                     'training_checkpoint_guest_fixture.py',
                      '_training_checkpoint_workload.py', '_training_checkpoint_worker.py'):
             payload.add(ROOT / 'tests/system' / name, arcname='tests/system/' + name)
     runtime = cold_runtime(secrets.token_hex(16)) if mode == 'cold-only-v2' else RUNTIME
