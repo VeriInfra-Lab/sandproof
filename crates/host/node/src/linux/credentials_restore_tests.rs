@@ -1,4 +1,4 @@
-//! The real SQLite Resume claim feeds the node's original credential decision.
+//! The real `SQLite` Resume claim feeds the node's original credential decision.
 use super::{GuestSecret, HotFanoutTemplate, launch_secret, launch_targets};
 use sandbox_controller_core as core;
 use sandproof_controller_service::{

@@ -465,6 +465,7 @@ fn resume_rejects_incompatible_draining_node_and_insufficient_free_compute() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn observed_resume_rejects_pending_unload_as_stale_and_renew_mismatch_as_conflict() {
     let (pending, mut obs, _) = continued_resume();
     obs.readiness = CurrentResumeReadiness::Observed {

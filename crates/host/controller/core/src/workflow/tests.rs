@@ -401,6 +401,7 @@ fn drive_paused(clean_gen1: bool) -> (World, HostBinding) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn c6_resume_abort_prepare_recovers_definitive_failure_and_pre_dispatch_deadline() {
     // Subcase A: Resume -> ReserveStartup -> DispatchPrepare -> definitive failure -> AbortPrepare -> Destroyed
     {

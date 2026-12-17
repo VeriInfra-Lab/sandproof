@@ -306,6 +306,7 @@ fn zero_is_a_real_removed_sample_and_new_optional_fields_are_not_missing_default
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn unload_unloaded_and_resume_survive_sdk_renewal_compaction() {
     use sandproof_protocol::lifecycle::{
         ContentDigest, CurrentReadyFacts, CurrentResumeReadiness, ResumeObservation,

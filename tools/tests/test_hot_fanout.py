@@ -478,7 +478,7 @@ class HotFanoutTests(unittest.TestCase):
             with zipfile.ZipFile(archive_path) as zf:
                 main_src = zf.read("__main__.py").decode()
             self.assertIn("branchd_socket=BRANCHD_SOCKET", main_src)
-            self.assertIn("sandproof-branchd --control-socket /run/sandproof-branchd.sock",
+            self.assertIn("sandproof-branchd --bind-host 0.0.0.0 --control-socket /run/sandproof-branchd.sock",
                           start_script("/run/sandproof-branchd.sock"))
         finally:
             stop.set()

@@ -170,9 +170,8 @@ fn h1_admit_pausing_revokes_data_and_spawn_data_relay_rejects_pausing_immediatel
     clock
         .0
         .store(i64::MAX / 2, std::sync::atomic::Ordering::SeqCst);
-    let spawn_err = match app.spawn_data_relay(&synthetic_permit, false) {
-        Ok(_) => panic!("spawn_data_relay must fail on Pausing sandbox"),
-        Err(err) => err,
+    let Err(spawn_err) = app.spawn_data_relay(&synthetic_permit, false) else {
+        panic!("spawn_data_relay must fail on Pausing sandbox");
     };
     assert_eq!(
         spawn_err,
@@ -238,6 +237,7 @@ fn h2_mode1_prepare_unload_drain_fails_closed_when_phase_mutates_across_host_che
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn h3_observe_or_dispatch_branch_freeze_checks_host_drain_when_lease_unknown() {
     let dir = tempfile::tempdir().unwrap();
     let state = running_state();
@@ -394,9 +394,8 @@ fn h3_data_permit_and_data_target_reject_once_unload_or_destroy_recorded() {
     };
     app.record_lifecycle_intent(&unload, &context).unwrap();
 
-    let err = match app.data_permit(&secret, DataKind::Exec) {
-        Ok(_) => panic!("H3: data_permit must fail once Unload is recorded"),
-        Err(err) => err,
+    let Err(err) = app.data_permit(&secret, DataKind::Exec) else {
+        panic!("H3: data_permit must fail once Unload is recorded");
     };
     assert_eq!(
         err,
@@ -407,6 +406,7 @@ fn h3_data_permit_and_data_target_reject_once_unload_or_destroy_recorded() {
 
 #[cfg(unix)]
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn h8_reclaimed_slot_release_propagates_save_backing_and_confirms_save_exit() {
     use crate::controller::checkpoint_material::{
         digest,
@@ -636,6 +636,7 @@ impl crate::HostEvidence for FullTestEvidence {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn m5_kill_sandbox_refuses_host_slot_releasing_race() {
     let dir = tempfile::tempdir().unwrap();
     let state = running_state();
@@ -888,6 +889,7 @@ fn h9_branch_pins_routes_dropped_allows_unknown_lease_when_revoked_and_unpinned(
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn c6_c7_matches_current_stop_and_abort_prepare_accept_resume() {
     let dir = tempfile::tempdir().unwrap();
     let journal = fixture::open(&dir.path().join("db"));

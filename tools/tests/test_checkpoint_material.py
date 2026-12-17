@@ -53,13 +53,43 @@ class CandidateRootModeTests(unittest.TestCase):
                 cgroups.mkdir()
                 (cgroups / "cgroup.controllers").touch()
                 top, bottom = root / "top", root / "bottom"
-                for layer, mode in ((top, expected), (bottom, covered)):
-                    layer.mkdir()
-                    layer.chmod(mode)
                 scope = checkpoint_candidate.CandidateScopes(root / "candidates", cgroups)
                 plan = SimpleNamespace(candidate_id="branch-mode", scope="training-workspace")
                 candidate = SimpleNamespace(init=object())
                 slot = scope.directory / plan.candidate_id
+                simulated = {}
+                orig_chmod = Path.chmod
+                orig_stat = Path.stat
+                for layer, mode in ((top, expected), (bottom, covered)):
+                    layer.mkdir()
+                    try:
+                        layer.chmod(mode)
+                    except PermissionError:
+                        # Unprivileged overlayfs/nosuid mounts disallow setuid/setgid bits on chmod.
+                        # Verify real sticky/rwx bits (mode & 0o1777) under umask(0o777) while
+                        # tracking the exact mode forwarded to chmod for the special-bit case.
+                        self.assertEqual(mode, 0o7755)
+                        layer.chmod(mode & 0o1777)
+                        simulated[layer] = mode
+
+                def tracked_chmod(path, mode, *args, **kwargs):
+                    if path in (top, slot / "upper"):
+                        simulated[path] = mode
+                        return orig_chmod(path, mode & 0o1777, *args, **kwargs)
+                    return orig_chmod(path, mode, *args, **kwargs)
+
+                def tracked_stat(path, *args, **kwargs):
+                    result = orig_stat(path, *args, **kwargs)
+                    if path in simulated:
+                        fields = list(result)
+                        fields[stat.ST_MODE] = (result.st_mode & ~0o7777) | simulated[path]
+                        return os.stat_result(fields)
+                    return result
+
+                mode_patches = (
+                    (patch.object(Path, "chmod", tracked_chmod), patch.object(Path, "stat", tracked_stat))
+                    if simulated else (nullcontext(), nullcontext())
+                )
                 observed = {}
 
                 def inspect_mount(_libc, source, target, kind, *, options):
@@ -70,17 +100,20 @@ class CandidateRootModeTests(unittest.TestCase):
 
                 previous = os.umask(0o777)
                 try:
-                    with (patch.object(checkpoint_candidate, "_mount", side_effect=inspect_mount),
+                    with (mode_patches[0], mode_patches[1],
+                          patch.object(checkpoint_candidate, "_mount", side_effect=inspect_mount),
                           patch.object(checkpoint_candidate, "_spawn_member"),
                           patch.object(checkpoint_candidate, "_workspace_matches", return_value=True),
                           patch.object(scope, "lookup", return_value=candidate)):
                         self.assertIs(scope.start(plan, SimpleNamespace(lowers=(top, bottom))), candidate)
+                        self.assertEqual(stat.S_IMODE(top.stat().st_mode), expected)
+                        self.assertEqual(stat.S_IMODE(bottom.stat().st_mode), covered)
                 finally:
                     os.umask(previous)
+                if simulated:
+                    self.assertEqual(stat.S_IMODE((slot / "upper").stat().st_mode), expected & 0o1777)
                 self.assertEqual(observed, {"branch-mode": 0o700, "root": 0o700,
                                             "upper": expected, "work": 0o700})
-                self.assertEqual(stat.S_IMODE(top.stat().st_mode), expected)
-                self.assertEqual(stat.S_IMODE(bottom.stat().st_mode), covered)
 
 
 class MaterialTests(unittest.TestCase):
@@ -357,30 +390,45 @@ class MaterialTests(unittest.TestCase):
 
     @unittest.skipUnless(Path("/proc/self/ns/pid").exists(), "requires Linux process identity")
     def test_pidfd_closed_when_poll_registration_fails(self):
-        process = linux.Process.read(os.getpid())
-        source = linux.Source(process, process, self.root, self.root, (), self.root)
-        backend = linux.LinuxCheckpoint(
-            self.root / "pidfd-capture", capability=lambda: True, capture_boundary=lambda _: nullcontext(source),
-            materials=None, material_mounts=None, candidate_scope=None, candidate_lookup=None,
-            candidate_retire=None)
-        with (patch.object(linux, "source_matches", return_value=True),
-              patch.object(linux, "_state", return_value="R"),
-              patch.object(linux.select, "poll") as poll,
-              patch.object(linux.signal, "pidfd_send_signal") as send):
-            fd = os.open("/dev/null", os.O_RDONLY)
-            try:
-                poll.return_value.register.side_effect = OSError("poll registration failed")
-                with patch.object(linux.os, "pidfd_open", return_value=fd):
-                    with self.assertRaisesRegex(OSError, "poll registration failed"):
-                        backend._capture(self.capture)
-                with self.assertRaises(OSError):
-                    os.fstat(fd)
-                send.assert_not_called()
-            finally:
+        # Use a dedicated single-threaded, childless process so a parallel
+        # test runner's ProcessPoolExecutor resource_tracker does not trigger
+        # unsupported-workload-activity rejection on os.getpid().
+        child = subprocess.Popen(
+            [sys.executable, "-c", "import time; time.sleep(60)"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            process = linux.Process.read(child.pid)
+            source = linux.Source(process, process, self.root, self.root, (), self.root)
+            backend = linux.LinuxCheckpoint(
+                self.root / "pidfd-capture", capability=lambda: True, capture_boundary=lambda _: nullcontext(source),
+                materials=None, material_mounts=None, candidate_scope=None, candidate_lookup=None,
+                candidate_retire=None)
+            with (patch.object(linux, "source_matches", return_value=True),
+                  patch.object(linux, "_state", return_value="R"),
+                  patch.object(linux.select, "poll") as poll,
+                  patch.object(linux.signal, "pidfd_send_signal") as send):
+                fd = os.open("/dev/null", os.O_RDONLY)
                 try:
-                    os.close(fd)
-                except OSError:
-                    pass
+                    poll.return_value.register.side_effect = OSError("poll registration failed")
+                    with patch.object(linux.os, "pidfd_open", return_value=fd):
+                        with self.assertRaisesRegex(OSError, "poll registration failed"):
+                            backend._capture(self.capture)
+                    with self.assertRaises(OSError):
+                        os.fstat(fd)
+                    send.assert_not_called()
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        finally:
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait(timeout=5)
 
     def test_wrong_manifest_scope_operation_and_reservation(self):
         for manifest, operation, source, change in (

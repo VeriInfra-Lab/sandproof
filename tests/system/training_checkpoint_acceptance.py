@@ -3,6 +3,12 @@
 A supervisor owning the deployment and fault controls supplies raw evidence.
 This reader does not contact a service or modify a lease.
 """
+import runpy as _runpy
+from pathlib import Path as _GuardPath
+_require_assertions = _runpy.run_path(
+    str(_GuardPath(__file__).with_name("_assertions_required.py"))
+)["require_assertions"]
+_require_assertions()
 import argparse
 from dataclasses import asdict, dataclass
 import errno

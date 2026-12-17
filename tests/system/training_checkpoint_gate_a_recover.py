@@ -1,4 +1,10 @@
 """Archive and, only with --settle, retire a failed isolated Gate A Create."""
+import runpy as _runpy
+from pathlib import Path as _GuardPath
+_require_assertions = _runpy.run_path(
+    str(_GuardPath(__file__).with_name("_assertions_required.py"))
+)["require_assertions"]
+_require_assertions()
 import argparse
 from contextlib import ExitStack, closing, contextmanager
 import fcntl

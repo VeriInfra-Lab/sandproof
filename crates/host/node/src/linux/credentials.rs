@@ -1177,7 +1177,7 @@ mod hot_fanout_tests {
         template.resources.memory_mib = 2048;
         template.resources.host_memory_bytes = 3072 * 1024 * 1024;
         template.startup = Some(sandproof_controller_service::templates::TemplateStartup {
-            env_vars: Default::default(),
+            env_vars: BTreeMap::default(),
             user: "ubuntu".into(),
             workdir: "/home/ubuntu".into(),
             argv: Vec::new(),
@@ -1186,6 +1186,7 @@ mod hot_fanout_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
     fn ordinary_restore_guest_revisions_keep_distinct_exact_boot_pins() {
         let mut template = restore_boot_descriptor();
         let pin_for = |template: &TemplateBinding| HotFanoutTemplate {
@@ -1412,6 +1413,7 @@ mod hot_fanout_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
     fn persistent_unload_requires_the_original_gate_c_approval_for_hot_parents() {
         let mut gate_c = descriptor();
         gate_c.template_id = MEMCG_WHOLE_ROOT_TEMPLATE.into();
@@ -1428,7 +1430,7 @@ mod hot_fanout_tests {
             host_memory_bytes: 3072 * 1024 * 1024,
         };
         gate_c.startup = Some(sandproof_controller_service::templates::TemplateStartup {
-            env_vars: Default::default(),
+            env_vars: BTreeMap::default(),
             user: "ubuntu".into(),
             workdir: "/home/ubuntu".into(),
             argv: Vec::new(),
@@ -1626,7 +1628,7 @@ mod hot_fanout_tests {
                 host_memory_bytes: 3072 * 1024 * 1024,
             };
             template.startup = Some(sandproof_controller_service::templates::TemplateStartup {
-                env_vars: Default::default(),
+                env_vars: BTreeMap::default(),
                 user: "ubuntu".into(),
                 workdir: "/home/ubuntu".into(),
                 argv: Vec::new(),
@@ -1660,13 +1662,14 @@ mod hot_fanout_tests {
             .unwrap();
             assert_eq!(original_pin.unwrap().checkpoint_id, checkpoint.as_str());
             assert_eq!(
-                original_pin.filter(|pin| writer.matches(pin)).is_some(),
+                original_pin.is_some_and(|pin| writer.matches(pin)),
                 expected
             );
         }
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
     fn memcg_legacy_mmio_requires_the_registered_stable_revision_and_assets() {
         let mut template = descriptor();
         template.template_id = "workcheckpoint".into();
@@ -1779,14 +1782,14 @@ mod hot_fanout_tests {
         changed.revision = MEMCG_WHOLE_ROOT_DEFAULTS_REVISION.into();
         assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_err());
         changed.startup = Some(sandproof_controller_service::templates::TemplateStartup {
-            env_vars: Default::default(),
+            env_vars: BTreeMap::default(),
             user: "ubuntu".into(),
             workdir: "/home/ubuntu".into(),
             argv: Vec::new(),
         });
         assert!(approved_hot_template(Some(&fixed_pin(&changed)), Some(&changed)).is_ok());
         let startup = changed.startup.as_ref().unwrap();
-        let payload = crate::startup::init_payload("fixture", &Default::default(), Some(startup));
+        let payload = crate::startup::init_payload("fixture", &BTreeMap::default(), Some(startup));
         assert_eq!(payload["defaultUser"], "ubuntu");
         assert_eq!(payload["defaultWorkdir"], "/home/ubuntu");
         let mut wrong = changed.clone();
@@ -1906,15 +1909,15 @@ mod hot_fanout_tests {
                 assert!(approved_hot_template(Some(&pin_for(&repeated)), Some(&repeated)).is_err());
             }
         }
-        let mut v6_with_v7_assets = changed.clone();
-        v6_with_v7_assets
+        let mut mismatched_v6_rootfs = changed.clone();
+        mismatched_v6_rootfs
             .rootfs
             .sha256
             .clone_from(&v7.rootfs.sha256);
         assert!(
             approved_hot_template(
-                Some(&fixed_pin(&v6_with_v7_assets)),
-                Some(&v6_with_v7_assets)
+                Some(&fixed_pin(&mismatched_v6_rootfs)),
+                Some(&mismatched_v6_rootfs)
             )
             .is_err()
         );

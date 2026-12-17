@@ -6,9 +6,11 @@
 use std::net::Ipv4Addr;
 
 use sandbox_controller_core::{
-    Actor, AuxiliaryReject, CreateRequest, Endpoint, FilePolicyRef, FsId, Ipv4Cidr, NetSlotId,
-    NetworkPolicy, OperationId, PLATFORM_DENY_IPV4, PolicyDigest, Protocol, SandboxId, TenantId,
-    VmId, World, handle_create, handle_egress, platform_protected_ipv4,
+    Actor, AuxiliaryReject, Command, ControllerInput, CreateRequest, EffectId, EffectInput,
+    EffectOutcome, Endpoint, FilePolicyRef, FsId, Ipv4Cidr, NetSlotId, NetworkPolicy, OperationId,
+    OperationKey, PLATFORM_DENY_IPV4, PolicyDigest, Protocol, PublicationInput, ResultDigest,
+    SandboxId, SchedulerInput, TenantId, VmId, World, handle_controller, handle_create,
+    handle_egress, platform_protected_ipv4,
 };
 
 const SID: SandboxId = SandboxId(2);
@@ -332,6 +334,7 @@ fn created_world(policy: NetworkPolicy) -> World {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn policy_does_not_bypass_egress_authority_or_change_first_rejection() {
     let world = created_world(policy(false, vec![range(0x0101_0101, 32)], vec![]));
     let before = world.clone();
@@ -371,10 +374,6 @@ fn policy_does_not_bypass_egress_authority_or_change_first_rejection() {
     assert_eq!(world, before);
 
     // Also verify CapabilityDenied precedes DestinationDenied when Running with mismatched vm/slot.
-    use sandbox_controller_core::{
-        Command, ControllerInput, EffectId, EffectInput, EffectOutcome, OperationKey,
-        PublicationInput, ResultDigest, SchedulerInput, handle_controller,
-    };
     let finish_cmd = |w: World, cmd: Command| {
         let id = EffectId::initial(cmd);
         let w = handle_controller(

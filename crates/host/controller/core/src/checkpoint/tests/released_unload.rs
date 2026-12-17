@@ -284,6 +284,7 @@ fn released_execution_closure_cannot_discharge_an_old_unknown_or_a_new_generatio
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn m5_released_execution_accepts_prior_retried_attempts_and_obsolete_committed_capture() {
     use crate::maintenance::released_execution::{ReleasedExecution, valid_basis};
     let finish_effect = |world: &World, id: EffectId| {

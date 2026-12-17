@@ -1026,12 +1026,13 @@ mod tests {
         let bad_timeout = TemplateSnapshotSpec::for_fast_create(
             "/var/lib/sandproof/templates/python-3.12",
             2048,
-            Duration::from_secs(300) + Duration::from_nanos(1),
+            Duration::new(300, 1),
         );
         assert!(TemplateSnapshotCreate::new(bad_timeout).is_err());
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
     fn template_snapshot_create_persists_intent_and_loaded_before_resume_and_sends_paused_load() {
         use std::cell::{Cell, RefCell};
         let temp = tempfile::tempdir().unwrap();
