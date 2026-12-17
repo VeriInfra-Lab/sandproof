@@ -3,15 +3,15 @@
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
 <a id="current-status"></a>
-## 当前总览与最小验证内核基线（2026-12-14 · `main` `1bf5aa9d` / `v1.0-certibox-verified`）
+## 当前总览与最小验证内核基线（2026-12-17 · `main` `4fb8a537` / `v1.1-certibox-verified`）
 
 本节是全仓证明适用状态与核心验证边界的**唯一当前总览**；下文所有历史章节均绑定各自记录的源码提交与输入，不得外推至最新 `main`。
 
-目录迁移（PR #1303，`integration` `f9a94eec`）将 18 个 Rust crate 移入 `crates/{center,host,guest,shared}/`。`ning` `slot-1` 已对迁移后的 `f9a94eec` 完成冷态 `qedup verify --full --pin`，确认 **135/135 `own_L3`**（**134/134 `eff_L3`**、`gaps: []`、0 `sorry`/0 `admit`/0 `native_decide`/0 未登记 `axiom`）在新目录布局下全部 `checked` 通过并重钉清单 `ab4173915ecb0c0a203442b370761a6708f1c1b997dc7a303eed079af5c9d55c`；历史冻结 `verification/*inputs.sha256` 清单仍按各自登记的提交和原路径回放。
+PR #1318 已将 `integration` `e06116dc7613f57b20950a4e0a9e43adf028c6fa` 以合并提交晋升至 `main`（`4fb8a5373339842ca45cdfcd37d40420a2fc25f1`，tag **`v1.1-certibox-verified`**，双父指针 `1bf5aa9d` / `e06116dc`，与 `e06116dc` 文件树差异 0 行）。`ning` `slot-1` 已对 `e06116dc` 完成 `qedup verify --pin --jobs 8`（`status: passed`、`gaps: []`），重钉清单 **`0ef9d14fafeeeddc637f2655612f8be39df99b02b804584732f2949722a0ad9a`**；`qedup bounds` 为 **320/320 `own_L3`**（**318/320 `eff_L3`**，跨 9 个 crate 抽取 639 个真实 Rust 函数 / 26,923 行抽取 Lean，手写 87 份 Lean / 29,546 行，0 `sorry`/0 `admit`/0 `native_decide`/0 未登记 `axiom`/0 死绑定 `have _h`/0 条 Rust 占位边界），显式保留 **12 条经删除反证确认承重的纯外部原语 TCB 边界**；历史冻结 `verification/*inputs.sha256` 清单仍按各自登记的提交和原路径回放。
 
-### 1. 基线快照（`main` `1bf5aa9d` / `v1.0-certibox-verified` · `integration` `f9a94eec`）
+### 1. 基线快照（`main` `4fb8a537` / `v1.1-certibox-verified` · `integration` `e06116dc`）
 
-- **工程实测状态**：PR #1300 已将 CertiBox v1.0（含 Stage 2 135/135 `own_L3` 证明与 PR #1292 性能优化）晋升至 `main`（`1bf5aa9d`，tag `v1.0-certibox-verified`），通过 5/5 必需检查（`pr-title`、`pr-policy`、`harbor-inputs`、`sdk-contract`，以及 `msra` 受控 KVM `E2E / terminal-bench-ci`：DK01–DK06 6/6 且 `exact_cleanup: passed`，`polyglot-c-py` / `db-wal-recovery` 2/2 全部通过，官方 Go envd 门禁；未运行实验性 `rust_envd_acceptance`）。此后 `integration` 合入了 PR #1301（E2E supervisor 空阻塞态 fail-closed 自愈）与 PR #1303（`crates/{center,host,guest,shared}/` 工作区重构，`f9a94eec`）。
+- **工程实测状态**：PR #1318 已将 CertiBox v1.1（含 PR #1301–#1317：目录重构、Stage A–C 320/320 `own_L3` 证明、29 项全仓对抗审计修复、跨层 `Promote` 与真实抽取状态机滞步精化、PR #1313 Redis Lua `CAS` 严格 ASCII `+1`、PR #1315 0-diff 反向合入 `1bf5aa9d`、PR #1317 `dirfd`+`statat` netns `/proc` 扫描优化与 CI 稳定性修复，以及改版双语首页）晋升至 `main`（`4fb8a537`，tag `v1.1-certibox-verified`），通过 **5/5 必选门禁**：`pr-title`、`pr-policy`、`harbor-inputs`、`sdk-contract`，以及 `msra` 受控真机 KVM `E2E / terminal-bench-ci`（Run ID `050028ae83afb9acf94522c2a981c8cb8051754b0687448aa04e8e4ba14edddd`：`DK01–DK06` **6/6 `pass` 且 6/6 `exact_cleanup: passed`**，执行清单 `6eb399377d1ee39d8572950258484f6ebc588d1be976cc71e1b9165d1d57cae7`；Harbor `polyglot-c-py` / `db-wal-recovery` **2/2 `passed`**，受控预打包 CI 变体，非全量题集/付费模型验收；官方 Go envd 门禁）。上一里程碑基线为 `v1.0-certibox-verified`（`1bf5aa9d`，PR #1300，135/135 `own_L3`）。
 - **历史 Lean 资产洁净度**：全仓共有 816 份 `.lean` 与 964 份 `.lean.in`（6,422 条定理/引理），**0 `sorry`、0 `admit` 策略、0 活跃自定义 `axiom`**（仅 13 份未导入的 Aeneas `*_Template.lean` 保留原始模板占位）。历史 Open PR 的 18 个零 `sorry` 叶子证明分支（664 份唯一文件）已完整归档至远端分支 `archive/proof-vault-20261208`。
 - **历史 `.sha256` 清单漂移现状**：47 份顶层 `verification/*inputs.sha256` 中仅 **3 份匹配当前 `main`**（`acceptance-inputs`、`data-drain-inputs`、`first-chain-inputs`），**44 份因后续产品/DeltaBox 改动与宽工作区闭包而漂移**（其中 6 份零生产 Rust 漂移，9 份仅 1–2 个生产 `.rs` 变化；3 份清单仍引用已删除的 `controller-service/src/controller/internal_inbox/{validation.rs,tests/validation.rs}`）。在重新验收前，旧定理只适用于各自原登记提交，不自动背书当前 `main`。
 - **DeltaBox 与未验证外壳**：DeltaBox 整根检查点 / 热分支 / 历史 Fork 路径（约 3.9 万行 Rust）属于**已实测、未形式化验证的扩展层**，不宣称已在 Lean 证明。
@@ -161,6 +161,12 @@
     - 审计与安全实机回归：实时 Redis `redis_ledger` **48/48** 通过（含 C1 AOF 缓存绕过修复），Mode 2 `guest-runtime` **128/128** + `guest-service` **514/514**（C3/C4/C5/H13），V4/V5 `controller-core` **223/223** + `promote` **5/5** + `regression_tests` **11/11**；
     - 强制实机 KVM 崩溃故障组 **`DK01–DK06`**：**6/6 全部 `pass` 且 6/6 `exact_cleanup: passed`**（耗时 560s，执行清单 `4a280c03c10c9bdfb63a822997fa7d1501eda9510531031d23056ea99013acf5`）；
     - 实机 KVM Mode 1（512 MiB / 2048 MiB，3 轮，4 MiB 脏内存，`/e2` XFS）：全部 `all_passed: true`、0 字节崩溃丢失、0 UFFD 错误（2048 MiB File Lazy 创建 **94.7 ms** P50 vs 冷启动 **3,121.5 ms**，UFFD Lazy 宿主 RSS **9.85 MiB** vs 冷启动 **159.73 MiB**）。
+
+#### `v1.1-certibox-verified` 晋升收口（PR #1313 / #1315 / #1317 / #1318 · `main` `4fb8a537`）
+
+- **PR #1313（`2f80fa1d`，Redis Lua `CAS` 严格 ASCII `+1` 语义对齐）**：在 `crates/center/store/src/scripts.rs` 中用纯 ASCII 十进制逐位加 1（禁用 `tonumber`）强制首次创建 `revision == '1'` 与更新 `next == expected + 1`，与 `RedisCasAtomicContract` 100% 对齐，新增 3 组实时 Redis 回归用例（含跨 $2^{53}$ 进位与 `u64::MAX` 溢出）；`ning` 重钉清单 `349a201f1cdab6c432f30170c2303c0bf291eafcbe1243de20f776dcd07011ae`，`msra` 预演 `DK01–DK06` 6/6 `pass`（550s，清单 `cb2ade1b86c578a822f7ae97cb6141d1cce2878457d14824eac194d7c540921e`）及 `redis_ledger` 51/51、`/e2` XFS `sandbox-runtime --lib` 288/288、Mode 2 642/642、V4/V5 239/239 全绿。
+- **PR #1315（`dee21388`）与 PR #1317（`e06116dc`）**：PR #1315 以 0 行文件差异反向合入 `main` `1bf5aa9d`；PR #1317 将 `crates/host/runtime/src/linux.rs` 的 `netns_has_processes_via_proc_at` 优化为零 `unsafe` 的 `openat` + `Dir::read_from` + `statat` 零堆分配扫描（保留全部 M3 语义并补符号链接 FD 断言）、将 `scripts/check-distributed-contract.sh` 中 `center-service` Redis 测试收紧为 `--test-threads=1`（不放宽 200ms 阈值），并对齐 `crates/host/node/src/storage_envelope/tests.rs` `CLAIM_RECORD_NAMES.len() == 16`（`sandproof-node --lib` 216/216 通过）。
+- **PR #1318（`main` `4fb8a5373339842ca45cdfcd37d40420a2fc25f1`，tag `v1.1-certibox-verified`）**：5/5 必选门禁全绿合入 `main`（`msra` `E2E / terminal-bench-ci` Run ID `050028ae83afb9acf94522c2a981c8cb8051754b0687448aa04e8e4ba14edddd`，`DK01–DK06` 6/6 `pass` / `exact_cleanup: passed`，`execution_manifest_sha256: 6eb399377d1ee39d8572950258484f6ebc588d1be976cc71e1b9165d1d57cae7`，Harbor 2/2 `passed`）；`ning` 全部 4 槽位同步至 `e06116dc` 并重钉清单 `0ef9d14fafeeeddc637f2655612f8be39df99b02b804584732f2949722a0ad9a`（**320/320 `own_L3`**、**318/320 `eff_L3`**、`gaps: []`）。
 
 ---
 

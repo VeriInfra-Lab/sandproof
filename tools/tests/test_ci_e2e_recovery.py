@@ -159,5 +159,96 @@ class PreparationRecoveryTest(unittest.TestCase):
         self.assertEqual(e2e.file_digest(self.state_file), self.approval['original']['state_sha256'])
 
 
+class PullsPollingTest(unittest.TestCase):
+    def test_promotion_branch_refs_validates_and_sorts(self):
+        sha_a, sha_b = 'a' * 40, 'b' * 40
+        lines = f'{sha_b}\trefs/heads/promotion/{sha_b}\n{sha_a}\trefs/heads/promotion/{sha_a}'
+        client = Mock()
+        with patch.object(e2e, 'git', return_value='') as query:
+            self.assertEqual(e2e.promotion_branch_refs(source_client=client, proxy=None), ())
+        self.assertEqual(query.call_args.args, ('ls-remote', '--heads', e2e.REPO, 'refs/heads/promotion/*'))
+        with patch.object(e2e, 'git', return_value=lines):
+            self.assertEqual(
+                e2e.promotion_branch_refs(source_client=client, proxy='http://127.0.0.1:7897'),
+                ((f'promotion/{sha_a}', sha_a), (f'promotion/{sha_b}', sha_b)),
+            )
+        for bad in (
+            f'{sha_a}\trefs/heads/promotion/{sha_a}\n{sha_b}\trefs/heads/promotion/{sha_a}',
+            f'{sha_a}\trefs/heads/feature/x',
+            f'not-a-sha\trefs/heads/promotion/{sha_a}',
+        ):
+            with patch.object(e2e, 'git', return_value=bad), self.assertRaises(ValueError):
+                e2e.promotion_branch_refs(source_client=client, proxy=None)
+
+    def test_pulls_cache_gates_and_revalidates_and_backs_off(self):
+        now = [100.0]
+        fetch = Mock(return_value=[{'number': 1}])
+        cache = e2e.PullsCache(fetch, interval=90, clock=lambda: now[0])
+        sig1 = ('a' * 40, 'b' * 40, ())
+        sig2 = ('c' * 40, 'b' * 40, ())
+
+        # Idle (integration == main): zero REST calls.
+        self.assertEqual(cache.get(('b' * 40, 'b' * 40, ()), active=False), ([], True))
+        fetch.assert_not_called()
+
+        # First active poll fetches; subsequent polls within interval hit cache.
+        self.assertEqual(cache.get(sig1, active=True), ([{'number': 1}], True))
+        now[0] += 30
+        self.assertEqual(cache.get(sig1, active=True), ([{'number': 1}], False))
+        self.assertEqual(fetch.call_count, 1)
+
+        # Force refresh right before admission re-fetches immediately.
+        fetch.return_value = [{'number': 2}]
+        self.assertEqual(cache.get(sig1, active=True, force=True), ([{'number': 2}], True))
+        self.assertEqual(fetch.call_count, 2)
+
+        # Ref signature change invalidates cache immediately.
+        fetch.return_value = []
+        now[0] += 5
+        self.assertEqual(cache.get(sig2, active=True), ([], True))
+        self.assertEqual(fetch.call_count, 3)
+
+        # Interval expiry refreshes.
+        now[0] += 90
+        self.assertEqual(cache.get(sig2, active=True), ([], True))
+        self.assertEqual(fetch.call_count, 4)
+
+        # Rate-limit 403 activates backoff without calling fetch again until reset.
+        now[0] += 90
+        fetch.side_effect = e2e.APIError(403, retry_after=120)
+        with self.assertRaises(e2e.APIError):
+            cache.get(sig2, active=True)
+        self.assertEqual(fetch.call_count, 5)
+        now[0] += 30
+        self.assertEqual(cache.get(sig2, active=True), ([], False))
+        with self.assertRaises(e2e.APIError):
+            cache.get(sig2, active=True, force=True)
+        self.assertEqual(fetch.call_count, 5)
+
+        # Once backoff elapses, fetching resumes cleanly.
+        now[0] += 91
+        fetch.side_effect = None
+        fetch.return_value = [{'number': 3}]
+        self.assertEqual(cache.get(sig2, active=True), ([{'number': 3}], True))
+        self.assertEqual(fetch.call_count, 6)
+
+    def test_transport_reads_ratelimit_reset_header(self):
+        import urllib.error
+        from email.message import Message
+        from tools import ci_github_app as auth
+
+        headers = Message()
+        headers['X-RateLimit-Remaining'] = '0'
+        headers['X-RateLimit-Reset'] = '2000'
+        err = urllib.error.HTTPError('https://api.github.com/x', 403, 'rate limit', headers, None)
+        transport = auth.Transport(None)
+        with (patch.object(transport.opener, 'open', side_effect=err),
+              patch.object(auth.time, 'time', return_value=1400.0),
+              self.assertRaises(auth.APIError) as ctx):
+            transport('GET', '/repos/VeriInfra-Lab/sandproof/pulls', None)
+        self.assertEqual(ctx.exception.status, 403)
+        self.assertEqual(ctx.exception.retry_after, 602)
+
+
 if __name__ == '__main__':
     unittest.main()
