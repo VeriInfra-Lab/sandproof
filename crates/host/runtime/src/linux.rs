@@ -3212,8 +3212,8 @@ mod p3_cleanup_tests {
         assert!(proc_entry_gone(&io::Error::from(io::ErrorKind::NotFound)));
 
         // ESRCH on cmdline read -> exited (Ok(false)).
-        assert_eq!(
-            verify_cmdline_or_recheck(
+        assert!(
+            !verify_cmdline_or_recheck(
                 &rec,
                 77,
                 b'S',
@@ -3222,19 +3222,17 @@ mod p3_cleanup_tests {
                     rustix::io::Errno::SRCH.raw_os_error(),
                 )),
             )
-            .unwrap(),
-            false
+            .unwrap()
         );
 
         // Empty cmdline during exit race -> re-verifies read_proc and sees exit -> Ok(false).
-        assert_eq!(
-            verify_cmdline_or_recheck(&rec, 77, b'S', |_| Ok(None), |_| Ok(Vec::new())).unwrap(),
-            false
+        assert!(
+            !verify_cmdline_or_recheck(&rec, 77, b'S', |_| Ok(None), |_| Ok(Vec::new())).unwrap()
         );
 
         // Empty cmdline when read_proc re-verify sees zombie -> Ok(false).
-        assert_eq!(
-            verify_cmdline_or_recheck(
+        assert!(
+            !verify_cmdline_or_recheck(
                 &rec,
                 77,
                 b'S',
@@ -3246,8 +3244,7 @@ mod p3_cleanup_tests {
                 },
                 |_| Ok(Vec::new()),
             )
-            .unwrap(),
-            false
+            .unwrap()
         );
 
         // Live non-zombie process with wrong cmdline -> IdentityMismatch error.

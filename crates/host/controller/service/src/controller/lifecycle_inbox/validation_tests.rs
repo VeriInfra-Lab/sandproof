@@ -923,6 +923,7 @@ fn registered_wholecheckpoint_revision_is_charged_to_sql_capacity_atomically() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn no_prepare_receipt_requires_confirmed_destroy_and_open_checkpoint_history() {
     use sandproof_protocol::{
         checkpoint::{
@@ -931,18 +932,23 @@ fn no_prepare_receipt_requires_confirmed_destroy_and_open_checkpoint_history() {
         },
         lifecycle::{ContentDigest, LifecycleAccessIdentity},
     };
+    use std::os::unix::fs::DirBuilderExt as _;
 
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("db");
-    let materials = dir.path().join("materials");
-    std::fs::create_dir(&materials).unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("db");
+    let materials = root.join("materials");
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&materials)
+        .unwrap();
     let mut journal = fixture::initialize(&path);
     let (create, admission, _) = inputs();
     journal
         .configure_checkpoint_materials(
             &materials,
             crate::HostCheckpointMaterialLimits {
-                max_bytes: 1048576,
+                max_bytes: 1_048_576,
                 max_checkpoints: 4,
             },
         )

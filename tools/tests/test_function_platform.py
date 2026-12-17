@@ -62,8 +62,21 @@ class SelectionTests(unittest.TestCase):
 
     def test_declared_groups_exist_in_the_real_suite(self):
         suite = unittest.TestLoader().discover(str(entry.ROOT / 'tools/tests'))
-        groups = {'.'.join(test.id().split('.')[:2]) for test in entry.leaves(suite)}
+        ids = {test.id() for test in entry.leaves(suite)}
+        groups = {'.'.join(test_id.split('.')[:2]) for test_id in ids}
         self.assertEqual(set(entry.LINUX_GROUPS) - groups, set())
+        self.assertEqual(set(entry.PRIVILEGED_GROUPS) - groups, set())
+        self.assertEqual(set(entry.FROZEN_STAGE1_PROTOCOL_TESTS) - ids, set())
+
+    def test_privileged_groups_are_reported_not_run_unless_host_has_root_and_tools(self):
+        group = 'test_btrfs_delta.BtrfsDeltaRealLoopbackTests'
+        ids = ['test_docs.DocTests.test_links', f'{group}.test_real_btrfs']
+        for available, expected_selected in ((False, [ids[0]]), (True, ids)):
+            suite = unittest.TestSuite([self.case(name) for name in ids])
+            with patch.object(entry, 'privileged_group_available', return_value=available):
+                selected, excluded = entry.partition(suite, 'linux')
+            self.assertEqual([test.id() for test in selected], expected_selected)
+            self.assertEqual(excluded, {} if available else {group: 1})
 
     def test_explicit_supported_interpreter_is_respected(self):
         root = Path(__file__).resolve().parents[2]

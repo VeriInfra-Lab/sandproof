@@ -153,8 +153,8 @@ fn restore_branch_source_resolves_only_its_original_native_selector_and_sdk_port
         access(&parent, &key, &planned[0].sandbox).selector
     );
     assert_eq!(route.port().nonzero(), planned[0].port);
-    assert!(route.token() == original[0].token());
-    assert!(route.token() != original[1].token());
+    assert_eq!(route.token(), original[0].token());
+    assert_ne!(route.token(), original[1].token());
     let mut foreign = parent.clone();
     foreign.session = "foreign-session".try_into().unwrap();
     assert!(
@@ -202,6 +202,7 @@ fn restore_branch_source_resolves_only_its_original_native_selector_and_sdk_port
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
 fn next_save_reads_only_the_selected_restored_branch_on_the_original_carrier() {
     use crate::HostCheckpointMaterialLimits;
     use crate::controller::checkpoint_material::{
@@ -215,8 +216,7 @@ fn next_save_reads_only_the_selected_restored_branch_on_the_original_carrier() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap().join("materials");
     std::fs::create_dir(&root).unwrap();
-    use std::os::unix::fs::PermissionsExt as _;
-    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&root, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
     let path = directory.path().join("db");
     let (mut journal, parent, context) = running(&path);
     journal
@@ -367,7 +367,7 @@ fn next_save_reads_only_the_selected_restored_branch_on_the_original_carrier() {
     );
     let assignment = read(&journal, &route.execution).unwrap();
     assert_eq!(assignment.port(), port);
-    assert!(assignment.credential() == "c".repeat(64));
+    assert_eq!(assignment.credential(), "c".repeat(64));
 
     let roster = observe_roster(&mut journal).unwrap();
     assert_eq!(roster.members()[0].target, targets[0]);
@@ -983,7 +983,6 @@ fn pending_checkpoint_retirement_blocks_unload_until_original_cleanup() {
     use crate::controller::checkpoint_material::{
         CheckpointMaterialBinding, CheckpointMaterialWork,
     };
-    use crate::{CheckpointMaterialCutoff, CheckpointMaterialRetirement};
     let directory = tempfile::tempdir().unwrap();
     let db = directory.path().join("db");
     let (mut journal, parent, context) = running(&db);

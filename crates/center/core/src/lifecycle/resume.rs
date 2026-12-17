@@ -532,12 +532,13 @@ mod tests {
             memory_bytes: 1024,
             disk_bytes: 4096,
         };
-        let draining = Some(ResumeNodeSnapshot {
+        let draining_snap = ResumeNodeSnapshot {
             mode: NodeMode::Draining,
             healthy_until_ms: 500,
             protocol_version: INTERNAL_PROTOCOL_VERSION,
             free,
-        });
+        };
+        let draining = Some(draining_snap);
         assert!(resume_node_reachable(
             draining,
             499,
@@ -552,7 +553,7 @@ mod tests {
 
         let bad_proto = Some(ResumeNodeSnapshot {
             protocol_version: INTERNAL_PROTOCOL_VERSION + 1,
-            ..draining.unwrap()
+            ..draining_snap
         });
         assert!(!resume_node_reachable(
             bad_proto,
@@ -562,7 +563,7 @@ mod tests {
 
         let offline = Some(ResumeNodeSnapshot {
             mode: NodeMode::Unreachable,
-            ..draining.unwrap()
+            ..draining_snap
         });
         assert!(!resume_node_reachable(
             offline,
@@ -575,7 +576,7 @@ mod tests {
                 memory_bytes: 512,
                 ..free
             },
-            ..draining.unwrap()
+            ..draining_snap
         });
         assert!(!resume_node_fits_free(low_mem, required));
     }

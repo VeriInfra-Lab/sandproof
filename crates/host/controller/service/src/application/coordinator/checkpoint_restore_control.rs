@@ -691,7 +691,7 @@ mod tests {
     #[test]
     fn drain_observer_preserves_an_original_busy_clear_and_failed_result() {
         let (observed, results) = mpsc::channel();
-        let observer = move |check, result| {
+        let record_event = move |check, result| {
             observed.send((check, result)).unwrap();
         };
         for (check, result) in [
@@ -703,7 +703,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                observe_restore_drain(Some(&observer), check, result),
+                observe_restore_drain(Some(&record_event), check, result),
                 result
             );
             assert_eq!(observe_restore_drain(None, check, result), result);

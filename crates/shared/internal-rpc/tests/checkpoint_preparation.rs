@@ -753,10 +753,10 @@ async fn registered_tls_preparation_reads_original_after_ambiguous_write() {
     assert!(foreign.checkpoint_restore_phase(&rollback).await.is_err());
     assert!(state.lock().unwrap().source_resumed.is_none());
     assert!(client.checkpoint_restore_phase(&rollback).await.is_err());
-    let mut stale = rollback.clone();
-    stale.dispatch.adoption = digest(44);
+    let mut wrong_adoption = rollback.clone();
+    wrong_adoption.dispatch.adoption = digest(44);
     assert!(matches!(
-        client.checkpoint_restore_phase(&stale).await,
+        client.checkpoint_restore_phase(&wrong_adoption).await,
         Err(TransportError::Rejected)
     ));
     let recovered = client

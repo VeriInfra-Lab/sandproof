@@ -1160,6 +1160,7 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
         },
         lifecycle::{ContentDigest, LifecycleAccessIdentity},
     };
+    use std::os::unix::fs::DirBuilderExt as _;
 
     for phase in ["fenced", "unissued", "dispatched", "prepared", "rollback"] {
         let issued = matches!(phase, "dispatched" | "prepared" | "rollback");
@@ -1167,9 +1168,13 @@ fn fenced_restore_closes_only_the_original_reader_after_native_retirement() {
         let prepared = (phase == "prepared").then(|| ContentDigest::from_sha256([42; 32]));
         let expect_retirement = phase == "fenced" || settle_dispatched;
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("db");
-        let material = dir.path().join("materials");
-        std::fs::create_dir(&material).unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("db");
+        let material = root.join("materials");
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&material)
+            .unwrap();
         let mut journal = fixture::initialize(&path);
         journal
             .configure_checkpoint_materials(

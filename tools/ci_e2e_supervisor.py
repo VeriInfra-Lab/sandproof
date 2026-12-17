@@ -178,6 +178,70 @@ def promotion_heads(*, source_client, proxy):
     return {name.removeprefix('refs/heads/'): sha for name, sha in refs.items()}
 
 
+PULLS_POLL_INTERVAL_SECONDS = 90
+
+
+def promotion_branch_refs(*, source_client, proxy):
+    output = git('ls-remote', '--heads', REPO, 'refs/heads/promotion/*',
+                 source_client=source_client, proxy=proxy)
+    refs = {}
+    for line in output.splitlines():
+        fields = line.split()
+        if (len(fields) != 2 or not fields[1].startswith('refs/heads/promotion/')
+                or re.fullmatch('[0-9a-f]{40}', fields[0]) is None):
+            raise ValueError('promotion branch ref identity unknown')
+        short = fields[1].removeprefix('refs/heads/')
+        if short in refs:
+            raise ValueError('promotion branch ref identity unknown')
+        refs[short] = fields[0]
+    return tuple(sorted(refs.items()))
+
+
+class PullsCache:
+    """Bound unauthenticated /pulls polling under GitHub's 60 req/hr IP quota.
+
+    The E2E GitHub App intentionally omits ``pull_requests: read``, and
+    unauthenticated conditional ``304 Not Modified`` responses still consume
+    rate-limit quota. Gate REST calls on authenticated git ref changes and a
+    bounded interval, and re-fetch freshly before admitting a promotion.
+    """
+    def __init__(self, fetch, *, interval=PULLS_POLL_INTERVAL_SECONDS, clock=time.monotonic):
+        self._fetch = fetch
+        self.interval = interval
+        self.clock = clock
+        self.signature = None
+        self.pulls = None
+        self.fetched_at = None
+        self.blocked_until = 0.0
+
+    def get(self, signature, *, active, force=False):
+        if not active:
+            self.signature = signature
+            self.pulls = []
+            self.fetched_at = self.clock()
+            return [], True
+        now = self.clock()
+        if now < self.blocked_until:
+            if not force and self.pulls is not None and signature == self.signature:
+                return self.pulls, False
+            raise APIError(429, max(1, int(self.blocked_until - now) + 1))
+        stale = (force or self.pulls is None or signature != self.signature
+                 or self.fetched_at is None or (now - self.fetched_at) >= self.interval)
+        if not stale:
+            return self.pulls, False
+        try:
+            rows = self._fetch()
+        except APIError as error:
+            if error.status in (403, 429) and error.retry_after > 0:
+                self.blocked_until = now + error.retry_after
+            raise
+        self.signature = signature
+        self.pulls = rows
+        self.fetched_at = now
+        self.blocked_until = 0.0
+        return rows, True
+
+
 def select_promotion(refs, floor, pulls, ancestor, ready):
     """Run KVM only for the exact integrated source of a live main promotion."""
     if (set(refs) != {'integration', 'main'}
@@ -1359,6 +1423,8 @@ def main():
         print(json.dumps({'phase': supervisor.state['phase'], 'candidate': supervisor.state['candidate']}))
         return 0
     observed_refs = None
+    pulls_transport = Transport(config.get('proxy'))
+    pulls_cache = PullsCache(lambda: pulls_transport('GET', PREFIX + 'pulls?state=open&base=main&per_page=100', None))
     auto_heal = config.get('auto_heal_empty_blocked') is True
     while True:
         try:
@@ -1383,11 +1449,14 @@ def main():
                         git('fetch', '--no-tags', 'origin', 'refs/heads/integration',
                             'refs/heads/main', cwd=repository, source_client=source_client, proxy=config.get('proxy'))
                         observed_refs = heads
-                    pulls = Transport(config.get('proxy'))('GET', PREFIX + 'pulls?state=open&base=main&per_page=100', None)
-                    proposal = select_promotion(heads, config['promotion_floor'], pulls,
-                        lambda parent, child: is_ancestor(parent, child, cwd=repository),
-                        lambda sha, pull, base: checks.ordinary_receipts(
-                            sha, config['ordinary_check_app_id'], pull=pull, base=base) is not None)
+                    promo_refs = promotion_branch_refs(source_client=source_client, proxy=config.get('proxy'))
+                    signature = (heads['integration'], heads['main'], promo_refs)
+                    active = heads['integration'] != heads['main']
+                    pulls, pulls_fresh = pulls_cache.get(signature, active=active)
+                    ancestor = lambda parent, child: is_ancestor(parent, child, cwd=repository)
+                    ready = lambda sha, pull, base: checks.ordinary_receipts(
+                        sha, config['ordinary_check_app_id'], pull=pull, base=base) is not None
+                    proposal = select_promotion(heads, config['promotion_floor'], pulls, ancestor, ready)
                     if proposal is None:
                         time.sleep(15)
                         continue
@@ -1395,6 +1464,16 @@ def main():
                     if auto_heal and is_healed_failure(supervisor.root, candidate, base):
                         time.sleep(15)
                         continue
+                    if not pulls_fresh:
+                        pulls, _ = pulls_cache.get(signature, active=active, force=True)
+                        proposal = select_promotion(heads, config['promotion_floor'], pulls, ancestor, ready)
+                        if proposal is None:
+                            time.sleep(15)
+                            continue
+                        source, target, candidate, base = proposal
+                        if auto_heal and is_healed_failure(supervisor.root, candidate, base):
+                            time.sleep(15)
+                            continue
                     observed_promotion = (source, target, candidate)
                 else:
                     candidate, base = args.candidate, args.base
@@ -1422,6 +1501,10 @@ def main():
                 break
         except (APIError, subprocess.SubprocessError, OSError, ValueError) as error:
             print('E2E observation pending: ' + type(error).__name__, flush=True)
+            if (isinstance(error, APIError) and error.retry_after > 15
+                    and (not supervisor.state or supervisor.state['phase'] == 'done')):
+                time.sleep(min(300, error.retry_after))
+                continue
         time.sleep(15)
     print(json.dumps({k: supervisor.state.get(k) for k in ('candidate', 'phase', 'reason', 'result')}))
     return 0 if supervisor.state['phase'] == 'done' and supervisor.state['result']['passed'] else 1

@@ -492,6 +492,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines, reason = "single end-to-end test scenario")]
     fn drive_checkpoint_preparation_releases_lock_during_guest_io() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap().join("materials");
@@ -636,7 +637,7 @@ mod tests {
                 app_ref.drive_checkpoint_preparation(
                     request_ref,
                     |_, _, _| Ok(()),
-                    |_, _, io| {
+                    |(), _, io| {
                         entered_tx.send(()).unwrap();
                         release_rx
                             .recv_timeout(Duration::from_secs(10))
@@ -660,7 +661,7 @@ mod tests {
                 app.drive_checkpoint_preparation(
                     &request,
                     |_, _, _| Ok(()),
-                    |_, _, _| unreachable!("should not run concurrently"),
+                    |(), _, _| unreachable!("should not run concurrently"),
                 ),
                 Ok(CheckpointPreparationStatus::Unknown(vec![None]))
             );
@@ -673,7 +674,7 @@ mod tests {
                 app.drive_checkpoint_preparation(
                     &observe_request,
                     |_, _, _| Ok(()),
-                    |_, _, _| unreachable!("should not run concurrently"),
+                    |(), _, _| unreachable!("should not run concurrently"),
                 ),
                 Err(ApplicationError::Busy)
             );
