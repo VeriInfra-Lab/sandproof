@@ -14,7 +14,7 @@ with zero custom axioms:
 2. **Restore intent, diff-parent lineage & single-activation gate** (`RestoreLineage`, 9 theorems):
    rejects mismatched restore intent, foreign `diff_parent` / backing memory, auto-resume load
    flags, or cross-mode `Diff`/`Full` capture reinterpretation.
-3. **Anti-PID-reuse exact stop identity gate** (`StopIdentity`, 5 theorems):
+3. **Anti-PID-reuse exact stop identity gate** (`StopIdentity`, 6 theorems):
    rejects invalid `(pid, start_time_ticks, boot_id)`, host reboot, reused PID, zombie/dead
    tasks, or `--id` command-line mismatch before signaling.
 -/
@@ -47,6 +47,7 @@ open Proofs.Units.SandboxRuntime.StopIdentity
     "unit:sandbox_runtime::restore_lineage#permits_capture_request_kind_guards",
     "unit:sandbox_runtime::stop_identity#valid_process_identity_fields_iff",
     "unit:sandbox_runtime::stop_identity#valid_boot_id_byte_spec",
+    "unit:sandbox_runtime::stop_identity#valid_boot_id_bytes_iff",
     "unit:sandbox_runtime::stop_identity#accepts_stop_source_identity_iff",
     "unit:sandbox_runtime::stop_identity#classify_verified_process_no_pid_reuse_kill",
     "unit:sandbox_runtime::stop_identity#classify_verified_process_signal_iff"
@@ -76,6 +77,7 @@ def V9HostRuntimeSafety : Prop :=
   -- V6-c: Anti-PID-reuse (pid, start_time_ticks, boot_id) stop identity guards
   (ValidProcessIdentityFieldsIff ∧
    ValidBootIdByteSpec ∧
+   ValidBootIdBytesIff ∧
    AcceptsStopSourceIdentityIff ∧
    ClassifyVerifiedProcessNoPidReuseKill ∧
    ClassifyVerifiedProcessSignalIff)
@@ -102,6 +104,7 @@ theorem v9_host_runtime_safety_ok : V9HostRuntimeSafety :=
     permits_capture_request_kind_guards_ok⟩,
    ⟨valid_process_identity_fields_iff_ok,
     valid_boot_id_byte_spec_ok,
+    valid_boot_id_bytes_iff_ok,
     accepts_stop_source_identity_iff_ok,
     classify_verified_process_no_pid_reuse_kill_ok,
     classify_verified_process_signal_iff_ok⟩⟩

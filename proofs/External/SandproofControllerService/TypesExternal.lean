@@ -3,6 +3,7 @@
 -- so multi-crate V9 composition modules can import all 4 crates in one Lean environment.
 import Aeneas
 import Extracted.SandproofCenterCore.TypesExternal
+import Extracted.SandboxControllerCore.Types
 open Aeneas Aeneas.Std Result ControlFlow Error
 set_option linter.dupNamespace false
 set_option linter.hashCommand false
@@ -46,8 +47,12 @@ inductive CaptureHandoffEligibilityTag where
 structure sandbox_controller_core.capture.CaptureHandoff where
   commit_val : CaptureHandoffCommitTag
   eligibility_val : CaptureHandoffEligibilityTag
-  unload_source : Bool
-  deriving DecidableEq
+  capture_work : Bool := true
+  unload_source : Bool := false
+  original_continuation :
+    Option Extracted.SandboxControllerCore.capture.continuation.OriginalContinuation := none
+  terminal_drain :
+    Option Extracted.SandboxControllerCore.capture.drain.CaptureDrainCoverage := none
 
 @[rust_type "sandproof_protocol::SandboxId"]
 structure sandproof_protocol.SandboxId where

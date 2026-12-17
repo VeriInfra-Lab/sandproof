@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from tools.workspace_paths import source_path
 from tools.check_revocation_contract import ROOT, check, digest
 
 
@@ -20,7 +21,7 @@ class RevocationContractAdmissionTests(unittest.TestCase):
         for name in self.environment["inputs"]:
             destination = self.root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, destination)
+            shutil.copyfile(source_path(ROOT, name), destination)
         version = self.environment["tokio"]["version"]
         registry = self.cargo / f"registry/src/test-registry/tokio-{version}"
         for name in self.environment["tokio"]["reviewed_sources"]:

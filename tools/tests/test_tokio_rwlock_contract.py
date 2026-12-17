@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import unittest
 
+from tools.workspace_paths import source_path
 from tools.check_tokio_rwlock_contract import ROOT, SCOPE, check_bindings
 
 
@@ -20,7 +21,7 @@ class TokioRwLockContractTests(unittest.TestCase):
         for name in names:
             target = self.root / name
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, target)
+            shutil.copyfile(source_path(ROOT, name), target)
 
     def test_original_bindings_are_complete(self):
         self.assertEqual(check_bindings(self.root, self.env)['scope'], SCOPE)

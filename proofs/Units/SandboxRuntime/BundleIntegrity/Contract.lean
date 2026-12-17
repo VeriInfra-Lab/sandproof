@@ -32,26 +32,27 @@ def AcceptsSealedFileIff : Prop :=
   ∀ (facts : SnapshotFileFacts) (expected_owner : Std.U32) (max_length : Std.U64),
     accepts_sealed_file facts expected_owner max_length = ok true ↔
       (accepts facts expected_owner max_length = ok true ∧
-       (facts.mode &&& 511#u32) = 256#u32)
+       (facts.mode &&& 4095#u32) = 256#u32)
 
-/-- Private trusted directories must be directories owned exclusively by `expected_owner`
-with zero group/other permissions (`mode & 0o077 == 0`); non-private non-root writable dirs
-are rejected. -/
+/-- Trusted directories must be directories owned by root or `expected_owner`,
+reject group/other write bits unless root-owned with sticky bit (`0o1000`), and
+when `private` require exact `expected_owner` with zero group/other permissions (`0o077`). -/
 @[qedup.spec id := "accepts_trusted_directory_guards", root := "sandbox_runtime::snapshot_policy::accepts_trusted_directory"]
 def AcceptsTrustedDirectoryGuards : Prop :=
   ∀ (is_dir : Bool) (uid mode expected_owner : Std.U32) (priv : Bool),
-    (accepts_trusted_directory is_dir uid mode expected_owner priv = ok true →
-      is_dir = true ∧ (uid = 0#u32 ∨ uid = expected_owner)) ∧
-    (priv = true →
-      accepts_trusted_directory is_dir uid mode expected_owner true = ok true →
-        uid = expected_owner ∧ (mode &&& 63#u32) = 0#u32)
+    accepts_trusted_directory is_dir uid mode expected_owner priv = ok true ↔
+      (is_dir = true ∧
+       (uid = 0#u32 ∨ uid = expected_owner) ∧
+       ((mode &&& 18#u32) = 0#u32 ∨ (uid = 0#u32 ∧ (mode &&& 512#u32) ≠ 0#u32)) ∧
+       (priv = true → uid = expected_owner ∧ (mode &&& 63#u32) = 0#u32))
 
-/-- Sealed capture bundle directories must belong to `expected_owner` with exact `0500` mode. -/
+/-- Sealed capture bundle directories must belong to `expected_owner` with exact `0500` mode
+and no setuid/setgid/sticky bits (`mode & 0o7777 == 0o500`). -/
 @[qedup.spec id := "accepts_sealed_bundle_dir_iff", root := "sandbox_runtime::snapshot_policy::accepts_sealed_bundle_dir"]
 def AcceptsSealedBundleDirIff : Prop :=
   ∀ (uid mode expected_owner : Std.U32),
     accepts_sealed_bundle_dir uid mode expected_owner = ok true ↔
-      (uid = expected_owner ∧ (mode &&& 511#u32) = 320#u32)
+      (uid = expected_owner ∧ (mode &&& 4095#u32) = 320#u32)
 
 /-- Publishing a full snapshot bundle requires a non-empty bounded manifest, exact measurement
 agreement, and all three artifacts (`State`, `Memory`, `Disk`). -/
@@ -84,13 +85,18 @@ def AcceptsLiveHandoffHeaderIff : Prop :=
     accepts_live_handoff_header key_m dir_m man_m dig_m = ok true ↔
       (key_m = true ∧ dir_m = true ∧ man_m = true ∧ dig_m = true)
 
-/-- An open started before a verification failure (`failed_at > start`) can never install a
-stale measurement into the LRU bundle cache. -/
+/-- An open started before a verification failure or evicted failure epoch floor
+(`failed_at > start`) can never install a stale measurement into the LRU bundle cache;
+only `failed_at ≤ start` or an absent barrier (`none`) is permitted. -/
 @[qedup.spec id := "cache_epoch_permits_install_blocks_stale", root := "sandbox_runtime::snapshot_policy::cache_epoch_permits_install"]
 def CacheEpochPermitsInstallBlocksStale : Prop :=
-  ∀ (start_ep failed_ep : Std.U64),
-    start_ep.val < failed_ep.val →
-    cache_epoch_permits_install (some start_ep) (some failed_ep) = ok false
+  ∀ (start_ep latest_failed : Option Std.U64),
+    (cache_epoch_permits_install start_ep latest_failed = ok true ↔
+      match start_ep, latest_failed with
+      | some s, some f => f.val ≤ s.val
+      | _, _ => true) ∧
+    (∀ (s f : Std.U64), s.val < f.val →
+      cache_epoch_permits_install (some s) (some f) = ok false)
 
 /-- `merkle_chunk_span` returns strictly in-bounds, non-empty 4 MiB spans `(offset, len)` with
 `offset + len ≤ file_len`, `0 < len ≤ 4194304`, and no `u64` multiplication overflow. -/

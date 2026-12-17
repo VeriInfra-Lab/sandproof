@@ -37,8 +37,8 @@ def PinDrainedIff : Prop :=
       (revoked = true ∧ receiver_count = 0#usize ∧ strong_count = 1#usize ∧ unknown = false)
 
 /-- Access-ending lifecycle operations (`Unload` / `Destroy`) revoke the target sandbox on
-current commit and conservatively broadcast `All` on `CommitUncertain`; non-access-ending
-operations never spuriously revoke data leases. -/
+current commit, broadcast `All` on `CommitUncertain`, and return `None` on non-current commits,
+`none` sandbox, or `Rejected`; non-access-ending operations never spuriously revoke data leases. -/
 @[qedup.spec id := "decide_data_revocation_guards", root := "sandproof_controller_service::application::coordinator::lifecycle_intent::decide_data_revocation"]
 def DecideDataRevocationGuards : Prop :=
   (∀ (outcome : RecordCommitOutcome),
@@ -47,16 +47,31 @@ def DecideDataRevocationGuards : Prop :=
     decide_data_revocation LifecycleOpAccessEffect.EndsAccess
       (RecordCommitOutcome.Committed true (some sid)) = ok (DataRevocation.Sandbox sid)) ∧
   (decide_data_revocation LifecycleOpAccessEffect.EndsAccess
-    RecordCommitOutcome.CommitUncertain = ok DataRevocation.All)
+    (RecordCommitOutcome.Committed true none) = ok DataRevocation.None) ∧
+  (∀ (sid : Option sandbox_controller_core.ids.SandboxId),
+    decide_data_revocation LifecycleOpAccessEffect.EndsAccess
+      (RecordCommitOutcome.Committed false sid) = ok DataRevocation.None) ∧
+  (decide_data_revocation LifecycleOpAccessEffect.EndsAccess
+    RecordCommitOutcome.CommitUncertain = ok DataRevocation.All) ∧
+  (decide_data_revocation LifecycleOpAccessEffect.EndsAccess
+    RecordCommitOutcome.Rejected = ok DataRevocation.None)
 
-/-- A shortening `Renew` at or past `now_ms` triggers immediate data-lease revocation both on
-committed current shortening and conservatively on `CommitUncertain` of a live current sandbox. -/
+/-- Full bidirectional characterization of `renew_requires_revocation` (both `ok true` and
+`ok false`): immediate data-lease revocation triggers iff either the committed current renewal's
+effective end is at or past `now_ms`, OR `CommitUncertain` occurs on a pre-existing live current
+shortening-to-expired lease. -/
 @[qedup.spec id := "renew_requires_revocation_guards", root := "sandproof_controller_service::application::coordinator::lifecycle_intent::renew_requires_revocation"]
 def RenewRequiresRevocationGuards : Prop :=
-  ∀ (eff_end now_ms : Std.I64) (uncertain before_cur before_term short_exp : Bool),
-    (eff_end.val ≤ now_ms.val →
-      renew_requires_revocation true eff_end now_ms uncertain before_cur before_term short_exp = ok true) ∧
-    (renew_requires_revocation false eff_end now_ms true true false true = ok true)
+  ∀ (committed_current : Bool) (eff_end now_ms : Std.I64)
+    (uncertain before_cur before_term short_exp : Bool),
+    (renew_requires_revocation committed_current eff_end now_ms
+        uncertain before_cur before_term short_exp = ok true ↔
+      ((committed_current = true ∧ eff_end.val ≤ now_ms.val) ∨
+       (uncertain = true ∧ before_cur = true ∧ before_term = false ∧ short_exp = true))) ∧
+    (renew_requires_revocation committed_current eff_end now_ms
+        uncertain before_cur before_term short_exp = ok false ↔
+      ¬((committed_current = true ∧ eff_end.val ≤ now_ms.val) ∨
+        (uncertain = true ∧ before_cur = true ∧ before_term = false ∧ short_exp = true)))
 
 /-- **Pre-Freeze Drain Gate (`Unload` → `FreezeVm`)**:
 When `phase = Phase.Pausing`, `decide_pre_freeze_drain` permits `ProceedToFreeze` iff

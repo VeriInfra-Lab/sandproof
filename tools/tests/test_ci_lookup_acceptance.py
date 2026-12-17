@@ -317,7 +317,11 @@ raise SystemExit({terminal})
 
         with patch('subprocess.run', side_effect=AssertionError('readback must not run Lean or Cargo')):
             self.assertIsNone(validate())
-            with patch.dict(view, contract_type_source_sha256=digest(model)):
+            relocated = project/'crates/host/controller/service/src/controller/lifecycle_inbox/model.rs'
+            relocated.parent.mkdir(parents=True)
+            model.rename(relocated)
+            self.assertIsNone(validate())
+            with patch.dict(view, contract_type_source_sha256=digest(relocated)):
                 with self.assertRaisesRegex(ValueError, 'evidence changed'):
                     validate()
             llbc['candidate'].write_text('changed original\n')

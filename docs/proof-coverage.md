@@ -3,13 +3,15 @@
 [文档目录](README.md) · [验证设计](formal-verification-design.md) · [本地状态机](state-machine.md) · [证明流程](proof-workflow.md)
 
 <a id="current-status"></a>
-## 当前总览与最小验证内核基线（2026-12-08 · `main` `ad1fa8c7` / `v0.2-deltabox-functional`）
+## 当前总览与最小验证内核基线（2026-12-14 · `main` `1bf5aa9d` / `v1.0-certibox-verified`）
 
-本节是全仓证明适用状态与 v0.3 冻结期验证边界的**唯一当前总览**；下文所有历史章节均绑定各自记录的源码提交与输入，不得外推至最新 `main`。
+本节是全仓证明适用状态与核心验证边界的**唯一当前总览**；下文所有历史章节均绑定各自记录的源码提交与输入，不得外推至最新 `main`。
 
-### 1. 基线快照（`main` `ad1fa8c7` / `integration` `fbc35657`）
+目录迁移（PR #1303，`integration` `f9a94eec`）将 18 个 Rust crate 移入 `crates/{center,host,guest,shared}/`。`ning` `slot-1` 已对迁移后的 `f9a94eec` 完成冷态 `qedup verify --full --pin`，确认 **135/135 `own_L3`**（**134/134 `eff_L3`**、`gaps: []`、0 `sorry`/0 `admit`/0 `native_decide`/0 未登记 `axiom`）在新目录布局下全部 `checked` 通过并重钉清单 `ab4173915ecb0c0a203442b370761a6708f1c1b997dc7a303eed079af5c9d55c`；历史冻结 `verification/*inputs.sha256` 清单仍按各自登记的提交和原路径回放。
 
-- **工程实测状态**：PR #1256 已通过 5/5 必需检查（`pr-title`、`pr-policy`、`harbor-inputs`、`sdk-contract`，以及 `msra` 受控 E2E `r18`：DK01–DK06 6/6 与 `polyglot-c-py` / `db-wal-recovery` 2/2 全部通过，官方 Go envd 门禁；未运行实验性 `rust_envd_acceptance`）。
+### 1. 基线快照（`main` `1bf5aa9d` / `v1.0-certibox-verified` · `integration` `f9a94eec`）
+
+- **工程实测状态**：PR #1300 已将 CertiBox v1.0（含 Stage 2 135/135 `own_L3` 证明与 PR #1292 性能优化）晋升至 `main`（`1bf5aa9d`，tag `v1.0-certibox-verified`），通过 5/5 必需检查（`pr-title`、`pr-policy`、`harbor-inputs`、`sdk-contract`，以及 `msra` 受控 KVM `E2E / terminal-bench-ci`：DK01–DK06 6/6 且 `exact_cleanup: passed`，`polyglot-c-py` / `db-wal-recovery` 2/2 全部通过，官方 Go envd 门禁；未运行实验性 `rust_envd_acceptance`）。此后 `integration` 合入了 PR #1301（E2E supervisor 空阻塞态 fail-closed 自愈）与 PR #1303（`crates/{center,host,guest,shared}/` 工作区重构，`f9a94eec`）。
 - **历史 Lean 资产洁净度**：全仓共有 816 份 `.lean` 与 964 份 `.lean.in`（6,422 条定理/引理），**0 `sorry`、0 `admit` 策略、0 活跃自定义 `axiom`**（仅 13 份未导入的 Aeneas `*_Template.lean` 保留原始模板占位）。历史 Open PR 的 18 个零 `sorry` 叶子证明分支（664 份唯一文件）已完整归档至远端分支 `archive/proof-vault-20261208`。
 - **历史 `.sha256` 清单漂移现状**：47 份顶层 `verification/*inputs.sha256` 中仅 **3 份匹配当前 `main`**（`acceptance-inputs`、`data-drain-inputs`、`first-chain-inputs`），**44 份因后续产品/DeltaBox 改动与宽工作区闭包而漂移**（其中 6 份零生产 Rust 漂移，9 份仅 1–2 个生产 `.rs` 变化；3 份清单仍引用已删除的 `controller-service/src/controller/internal_inbox/{validation.rs,tests/validation.rs}`）。在重新验收前，旧定理只适用于各自原登记提交，不自动背书当前 `main`。
 - **DeltaBox 与未验证外壳**：DeltaBox 整根检查点 / 热分支 / 历史 Fork 路径（约 3.9 万行 Rust）属于**已实测、未形式化验证的扩展层**，不宣称已在 Lean 证明。
@@ -21,15 +23,15 @@
 | 模块 | 当前 `main` 真实证明状态 | v0.3（8 周）收敛定位 |
 |---|---|---|
 | **V0** 底座与边界（#632） | 已有大量底座与边界合同（多份绑定历史提交，存在宽清单漂移） | `status:deferred`（仅按需支持内核调用） |
-| **V1** `sandbox-center-core`（#633） | **Wave 3 核心已收口（20 条 `L3:KernelProved`）**：`next_lifecycle_version`（3 条，W0-1 `#1264`）、`Leaf` 重放幂等/冲突/`running_incarnation`/`StateLost` 占优/`Unload` 相位投影/`normalized_renewal_end` 防溢出夹紧（6 条，W3-1 `#1273`）、`Transitions` unload/resume/terminal 观测与 `StateLost` 不可逆守卫（7 条，W3-2 `#1274`）、`ValidityProof` 容量边界/高水位防溢出/分配前置与单调编号预留（4 条，W3-3 `#1275`） | **核心 P0（已收口并接入 V9 总装）**：0 公理 `proofs/External/SandproofCenterCore/` |
-| **V2** `sandbox-center-store`（#634） | **Wave 3 核心已收口（10 条 `L3:KernelProved`）**：`Ledger` `BoundedWriter` 防溢出/帧长边界/编码前置/写围栏拒绝/CAS 未知响应必升围栏/普通错误不清围栏（6 条，W3-4 `#1276`）、`Authority` attach/commit 门禁/重放必耐久 `ReaffirmOnly`/`recover` 三步全过才解围栏（4 条，W3-5 `#1277`）；已登记 `RedisBoundary` 外部契约 | **核心 P0（已收口并接入 V9 总装）**：0 外部依赖纯 Lean 抽取 |
-| **V3** 协议与收件（#635） | 资产最厚（3,400+ 定理 + 金库 `#1229`/`#1148`/`#1128`）；W0-1 已回收金库 `#991` 单调血统模型至 `proofs/Models/RestoreLineage.lean`，W2-4（#1272）已收口 `InboxAdmission` 3 条 `L3:KernelProved` 性质并接入 V9 | **核心 P0（已收口并接入 V9 总装）** |
-| **V4** `controller-core`（#636） | **Wave 1 核心已收口（22 条 `L3:KernelProved`）**：`reduce_slot`（8 条，W0-1/W1-3）、`PauseContinue` 失败保活与 M1 对照（4 条，W1-1 `#1265`）、`Resume` 准入与 `begin_resume`（5 条，W1-2 `#1266`）、`PauseCommit` `CaptureHandoff`/`commit_snapshot`/`stop_vm` 停机许可守卫（5 条，W1-4 `#1268`） | **头号 P0（已收口并接入 V9 总装）**：剩余 `validate_terminal_cleanup`（Aeneas `Iterator::find` 限制）后续按需跟进 |
-| **V5** `controller-service`（#637） | **Wave 2 核心已收口（19 条 `L3:KernelProved`）**：`RestoreClaim` 写一次激活屏障 / 重载禁令 / 退役互斥（6 条，W2-1 `#1269`）、`Retirement` release 完备性 / witness 写一次 / Settled 不可变 / M3 pin 闭包门禁 / `SuccessorAdopted`（6 条，W2-2 `#1270`）、`FullCapture` 非终态停机保护 / CaptureEnd 后禁令 / unloaded 门禁（4 条，W2-3 `#1271`）、`InboxAdmission` Resume 永不续期 lifetime / 过期拒绝（3 条，W2-4 `#1272`）；已登记 `DeltaBoxNoOp`（4 处）与 `SqliteBoundary` 契约 | **核心 P0（已收口并接入 V9 总装）**：6 处纯决策保行为微拆分（含 Wave 4 `closure.rs` 调用点短路顺序修正）+ 0 公理 `proofs/External/SandproofControllerService/` |
-| **V6** 宿主与执行（#638） | **Stage 2 P0-1 已收口（+24 条 `L3:KernelProved`，接入 V9 总装）**：`BundleIntegrity`（9 条：symlink/hardlink/owner/mode/长度/manifest/live handoff/TOCTOU/cache epoch 与 4 MiB 稀疏 Merkle chunk 不溢出）、`RestoreLineage`（9 条：`RestoreIntent`/diff_parent 血统/paused-only 加载/单次激活/`Full`↔`Diff` 捕获隔离）、`StopIdentity`（5 条：`(pid, start_time_ticks, boot_id)` 防 PID 复用停机守卫）、`HostRuntimeSafety`（1 条总装）；`proofs/Contracts/HostExecution/ScContracts.lean` 中 `S-C2`/`S-C4` 重言式占位壳已收紧为非重言式内核/FS/加密原语契约 | **核心 P0（Rust 决策层已 L3 证明，0 外部公理；Linux/Firecracker/FS/SHA-256 原语保留为收紧后的显式 TCB 边界 + KVM 实测）** |
-| **V7 / V8** 公开 API / 数据网关（#639/#640） | **Stage 2 P0-2 并发写入排空与 `Unload` 前置门禁已收口（+11 条 `L3:KernelProved`，接入 `PauseContinueSafety` / `LC-G1`）**：`DataDrain`（9 条：`DataLease` 引用计数/`local_routes_dropped`/Pin 排空/卸载撤销判定/续期撤销守卫/Freeze 前置排空门禁/分支访问拒绝）、`AccessGate`（2 条：`controller-core` `handle_file_write` 仅允许 `Running` 且活跃写入拒绝非 `Running`）；V7 HTTP 壳与全异步传输仍延后 | **V8 排空门禁已收口并接入 `LC-G1`；V7 HTTP 壳与全异步网关保持延后** |
-| **Mode 2** `sandproof-branchd` 隔离 | **Stage 2 P1 已收口（+15 条 `L3:KernelProved`，接入 `SystemCompositionV9` 总装）**：`BranchdAuth`（9 条：已销毁/注销分支全路由无条件 401 + `close=true`、Protected/`/init` Token 门禁、单 header + 语法 + 常量时间摘要门禁、`branch_id`/`keeper_pid` 校验、跨分支 PID 信号隔离）、`BranchPath`（5 条：深度 0 `..` 越权拦截、深度步进无溢出、symlink 40 跳环路拒绝与绝对链接重锚定至分支根、路径长度/NUL 与 `/proc/<pid>/root` 三段校验）、`Mode2BranchdIsolationSafety`（1 条总装） | **P1 加分项已收口（Mode 2 纯 Rust 鉴权与路径隔离决策层 0 外部公理 L3 证明；Btrfs/namespace syscall 仍依赖内核与实测）** |
-| **V9** 系统组合（#641） | **Wave 4 + Stage 2 总装已收口（全仓 `qedup` 共 **135/135 `own_L3`**，**134/134 纯控制面/运行时/隔离 `eff_L3`**）**：`PauseContinueSafety`（`LC-G1` + M1 + V8 `DataDrain`/`AccessGate`）、`ResumeLineageSafety`（`LC-G2` + M2）、`MaterialRetentionSafety`（`LC-G3` + M3 + `LC-G4` `#1122`）、`HostRuntimeSafety`（V6 三段守卫）、`Mode2BranchdIsolationSafety`（Mode 2 `branchd` 隔离）、`SystemCompositionV9`（Mode 1 + Mode 2 统一主定理 `V9SystemCompositionMaster`，`eff_L3`，0 未解边界）、`EndToEndTcbEnvelope`（端到端 TCB 包络，显式暴露 14 条收紧后的外部边界契约） | **已收口（Mode 1 崩溃恢复不丢数据 + Mode 2 多分支隔离核心决策层 L3 完整证明；端到端运行以 14 条显式 TCB 契约 + `msra` KVM E2E 验收为前提）** |
+| **V1** `sandbox-center-core` & `center-service`（#633） | **Wave 3 + Stage A/B/C + Wave 1 规约收紧已收口（59 条 `L3:KernelProved`）**：`CenterCore` 45 条（`next_lifecycle_version` 3 + `Leaf` 6 + `Transitions` 8 + `ValidityProof` 14 + **`LifecycleState` 14**）+ `CenterService/LifecycleDispatch` 14 条 | **核心 P0（已收口并接入 V9 总装）**：`CenterCore` 0 公理外部定义、`CenterService` 0 外部依赖 |
+| **V2** `sandbox-center-store`（#634） | **Wave 3 核心已收口（10 条 `L3:KernelProved`）**：`Ledger` `BoundedWriter` 防溢出/帧长边界/编码前置/写围栏拒绝/CAS 全响应分类/围栏迁移（6 条）、`Authority` attach/commit 门禁/重放必耐久 `ReaffirmOnly`/`recover` 三步全过才解围栏（4 条）；已登记 `RedisBoundary` 外部契约（符号已对齐真实 `scripts::CAS`/`store::check_health`/`writer::WriterLease`） | **核心 P0（已收口并接入 V9 总装）**：0 外部依赖纯 Lean 抽取 |
+| **V3** 协议与收件（#635） | **W2-4 + Stage B + Wave 1/2 已收口（20 条 `L3:KernelProved` + 血统模型 3 条）**：`Models/RestoreLineage.lean`（含真实抽取 `SandproofProtocol` 衔接）+ `InboxAdmission`（6 条）+ `Protocol/Lifecycle`（14 条，含 `Create`/`Unload`/`Destroy`/`Request` 双向收紧规约） | **核心 P0（已收口并接入 V9 总装）**：0 公理（仅 `proofs/External/SandproofProtocol/FunsExternal.lean` 复用 `SandboxControllerCore.FunsExternal` 去重） |
+| **V4** `controller-core`（#636） | **Wave 1 + Stage 2 + Stage A/B/C + Wave 2 `Promote` 已收口（78 条 `L3:KernelProved`）**：`reduce_slot`/`Maintenance`（8 条）、`PauseContinue`（4 条）、`Resume`（5 条）、`PauseCommit`（5 条）、`AccessGate`（5 条，覆盖 `FileWrite`/`Exec`/`Ingress`/`Egress`）、`TerminalCleanup`（9 条）、`StateMachine`（15 条，含 `handle_publish_destroyed`）、`Promote`（7 条）+ **`WorkflowEffects` 20 条**（`effect`/`scheduler`/`terminal`/`worker`/`workflow` 余部全覆盖，含 C7 `Create`/`Resume` 中止覆盖与 H6 `pause_step`） | **头号 P0（主状态机、效应/调度/终止/工作流与跨层 `Promote` 全部收口并接入 V9 总装）** |
+| **V5** `controller-service`（#637） | **Wave 2 + Stage 2 + Stage A/C + Wave 1 收紧已收口（66 条 `L3:KernelProved`）**：`RestoreClaim`（8 条）、`Retirement`（7 条）、`FullCapture`（5 条）、`InboxAdmission`（6 条）、`DataDrain`（9 条）、`DeltaBoxGuard`（9 条）+ **`LifecycleInbox` 14 条**（配置边界/保留槽位/SQLite 行与编解码/本地退役/全量捕获预留/访问与检查点路由）+ **`CoordinatorFlow` 8 条**（分支冻结、未启动中止、清理/捕获/槽位/恢复/回收身份守卫）；仅保留 `SqliteBoundary`（`WorldTransaction::commit`）外部契约 | **核心 P0（已收口并接入 V9 总装）**：0 `.manual` Rust 占位 + 0 公理 `proofs/External/SandproofControllerService/`（`CaptureHandoff` 完整 6 字段对齐） |
+| **V6** 宿主与执行（#638） | **Stage 2 P0-1 + Stage B/C + Wave 1 收紧已收口（43 条 `L3:KernelProved`，接入 V9 总装）**：`BundleIntegrity`（9 条）、`RestoreLineage`（9 条）、`StopIdentity`（6 条）、`RetirementPlan`（12 条）、**`TemplateRestore`（6 条，H11 模板快照恢复严格单调状态机）** + `HostRuntimeSafety`（1 条总装） | **核心 P0（Rust 决策、模板恢复定序与物理退役校验层已全部 L3 证明，0 外部公理；Linux/Firecracker/FS/SHA-256 原语保留为显式承重 TCB 边界 + KVM 实测）** |
+| **V7 / V8** 公开 API / 数据网关（#639/#640） | **Stage 2 P0-2 + Wave 1 收紧并发写入排空与 `Unload` 前置门禁已收口（14 条 `L3:KernelProved`，接入 `PauseContinueSafety` / `LC-G1`）**：`DataDrain`（9 条）+ `AccessGate`（5 条，覆盖 `FileWrite`/`Exec`/`Ingress`/`Egress`）；V7 HTTP 壳与全异步传输仍延后 | **V8 排空门禁已收口并接入 `LC-G1`；V7 HTTP 壳与全异步网关保持延后** |
+| **Mode 2** `sandproof-branchd` 隔离 | **Stage 2 P1 + PR #1307 安全止血与收紧已收口（16 条 `L3:KernelProved`，接入 `SystemCompositionV9` 总装）**：`BranchdAuth`（10 条，含 `Health` 活跃态）+ `BranchPath`（5 条，含相对符号链接与 `.`/`..`/`pid <= i32::MAX` 校验）+ `Mode2BranchdIsolationSafety`（1 条总装） | **P1 已收口（Mode 2 纯 Rust 鉴权与路径隔离决策层 0 外部公理 L3 证明，外层 C3/C4/C5/H13 已修复并补 12 项回归单测；Btrfs/namespace syscall 保留为显式承重 TCB 边界）** |
+| **V9** 系统组合与精化（#641） | **Wave 4 + Stage 2 + Stage A/B/C + 对抗审计止血/真精化闭环已收口（全仓 `qedup` 跨 9 个 crate 共 320/320 `own_L3`，318/320 纯核心与精化 `eff_L3`）**：`LifecycleKernel`（`LC-G1..G4` + 2 条有界活性定理）、`RestoreLineage`（含真实抽取 `SandproofProtocol` 衔接）、`Promote`（7 条跨层晋升零丢失定理）、`PauseContinueSafety`、`ResumeLineageSafety`、`MaterialRetentionSafety`、`HostRuntimeSafety`、`Mode2BranchdIsolationSafety`、`SystemRefinement`（3 条纯 `eff_L3` 真实抽取函数滞步精化，0 死绑定）、`SystemCompositionV9`（13 条纯 `eff_L3` 子组合与 `V9SystemCompositionMaster`，覆盖全部 Stage A/B/C 单元、0 未解边界）、`EndToEndTcbEnvelope`（2 条：`V9EndToEndWithTcbBoundaries` 端到端精化轨迹包络 + `V9EndToEndReachabilityWitness` 闭环全生命周期可达性见证，显式暴露 **12 条经删除反证确认的纯外部 OS/VMM/DB/加密原语**，0 条 Rust 占位边界） | **已收口（跨 9 个 crate 的控制面/运行时核心决策层、跨层 `Promote` 与真实抽取状态机滞步精化已 L3 完整证明；端到端运行以 12 条承重外部原语契约 + 实机回归为前提）** |
 
 #### W0-1（#1264）`qedup` v1.0 四空间首批落地记录（`ning` 实测冷启动 L3 通过）
 
@@ -80,7 +82,85 @@
   - 保行为微拆分 `sandbox-guest-service/src/branchd/{registry,http_plane}.rs` 与 `sandbox-guest-runtime/src/branch_ns.rs`（保留 `subtle::ConstantTimeEq`，0 外部公理；`clippy -D warnings` 0 警告；`branch_ns` 3/3、`branchd` 5/5 单测通过）；
   - 2 组新单元 + 1 份组合性质：`GuestService/BranchdAuth`（9 条）、`GuestRuntime/BranchPath`（5 条）、`Mode2BranchdIsolationSafety`（1 条，已接入 `SystemCompositionV9` 形成“Mode 1 崩溃恢复不丢数据 + Mode 2 多分支隔离”统一 `L3:KernelProved` 主定理）；
   - **最终全量冷态审计结论**：`ning` `slot-1` 对干净提交 `6500aa97f89bbcd9a7cf56329242861d226e2d49`（PR #1293 合入 `integration` `a485716741a8cb9bf67da1e4feabc4cdf437795e`）执行 `check-v03-core.sh`（5 核 crate 全绿）、`sandbox-runtime`/`sandproof-guest-runtime`/`sandproof-guest-service` clippy 与定向单测全绿、以及冷态 `qedup verify --full --pin --base origin/integration`：**全部单元 `checked` 通过、`gaps: []`、`bad units: []`**，冷态钉住清单 `031d6f6d9a96309b21593e000a92cf34736b3868e479bccc5341c3b427fd160c`（合入 `integration` `a4857167` 钉住清单 `e62ca232ad5e2b4aaa980ff23519b4389beb00839c360a463bd574ab7f95938d`）；`qedup bounds` 为 **135/135 `own_L3`**（**134/134 `eff_L3`**，0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`）。上述结果证明的是跨 7 个 Rust crate 的纯控制面、宿主校验、并发写排空与 `branchd` 隔离决策层；Linux 内核、Firecracker、Btrfs/namespace syscall、SHA-256/SHA-512 密码原语与 Redis/SQLite 存储仍作为 14 条显式 TCB 边界契约与 KVM E2E 验收前提。
-  - **实机 KVM 故障组回归**：`msra` 上对 `ba361097b1eb8b8fffd0f736f0186364a7c6e4c0`（PR #1297 接入 5000ms 默认 Redis 超时后）执行 `center_host_faults.py`：**DK01–DK06 6/6 全部 `pass` 且 `exact_cleanup: passed`**（`execution_manifest_sha256: b6ae34b62c3620007edfabd1e664b8e276f7e5ef4f2735c951d9e61dfea46589`）。
+  - **实机 KVM 故障组回归**：`msra` 上对 `ba361097b1eb8b8fffd0f736f0186364a7c6e4c0`（PR #1297 接入 5000ms 默认 Redis 超时后）执行 `center_host_faults.py`：**DK01–DK06 6/6 全部 `pass` 且 `exact_cleanup: passed`**（`execution_manifest_sha256: b6ae34b62c3620007edfabd1e664b8e276f7e5ef4f2735c951d9e61dfea46589`）；PR #1300 晋升 `main`（`1bf5aa9d` / `v1.0-certibox-verified`）时 `msra` `E2E / terminal-bench-ci` 同样 6/6 + 2/2 全部通过。
+
+#### 目录重构后冷态全量重钉与 `sandproof-node` Clippy 修复（PR #1303 · `integration` `f9a94eec`）
+
+- **冷态全量重钉（`f9a94eecc7924d4e975970955b0acfee50869b8a`）**：`ning` `slot-1`（`qedup` `b5d5e1e`）对合入 PR #1303 后的 `integration` HEAD 执行 `qedup sync` + `qedup verify --full --pin --base origin/main`：自动发现新路径 `crates/{center,host,guest,shared}/` 下的 7 个被抽 crate（`units: 667`、`props: 135`、`boundaries: 16`、`diags: []`、`gaps: []`），全量冷态审计 `passed`，重钉清单 `ab4173915ecb0c0a203442b370761a6708f1c1b997dc7a303eed079af5c9d55c`；`qedup bounds` 保持 **135/135 `own_L3`**（**134/134 `eff_L3`**，0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`）。
+- **`sandproof-node --lib` Clippy 特性门禁修复（PR #1304，`integration` `e78a66ad`）**：将纯 2 字段 `RestoreSdkAssignment` 移入 `crates/host/controller/service/src/application/host.rs`（`host-artifacts` 门禁下零新增 SQLite 依赖）并移除 `WorkRecovery::observe_checkpoint_lifecycle_activation` 上多余的 `#[cfg(feature = "durable")]`，同时更新 `proofs/Properties/Mode2BranchdIsolationSafety.lean` 注释中的 crate 路径；不修改任何已抽取的纯验证函数。`ning` 上 `cargo fmt --all -- --check`、`clippy --offline --locked -p sandproof-node --lib -- -D warnings`、`clippy --workspace --lib --offline --locked -- -D warnings` 与 `scripts/check-v03-core.sh` 全部通过；合入后 `e78a66ad` 在 `ning` `slot-1` 上通过 `qedup verify --pin --base origin/main`（清单 `243f6bf0e005f4f954b42fddf65f74347960feea4d4e1dca8925aad643e88e37`）。
+
+#### Stage A：TCB 瘦身与端到端状态机精化闭环（**168/168 `own_L3`**，**167/167 `eff_L3`**，0 条 Rust 占位边界）
+
+在 `integration` `e78a66ad` 之上分 4 路并行推进，消除全部 6 条 Rust 代码占位边界并补齐从真实抽取 Rust 函数到抽象 `LifecycleKernel` 的状态机滞步精化证明（+33 条 `L3:KernelProved`，0 `sorry` / 0 `admit` / 0 `native_decide` / 0 新增外部公理）：
+
+1. **消灭全部 4 条 `.manual` `DeltaBoxNoOp` 边界（+9 条 `L3:KernelProved`）**：
+   - 新增纯决策模块 `crates/host/controller/service/src/controller/deltabox_guard.rs` 并无副作用接入 `recording.rs`、`window.rs`、`native_retirement.rs`、`bounded.rs` 全部 4 处 DeltaBox 回调点；
+   - 新增 `proofs/Units/ControllerService/DeltaBoxGuard/`，证明 Mode 1 内核态（DeltaBox 扩展未注册/无活跃句柄）下 4 处回调确定性返回 `NoOp`，且活跃 DeltaBox 保护不被静默绕过；彻底删除 `proofs/Contracts/ControllerService/DeltaBoxNoOp.lean`。
+2. **消灭 2 条 `.unmodeled` `CenterCore/Validity.lean` 边界（+10 条 `L3:KernelProved`）**：
+   - 在 `crates/center/core/src/{validation,decision}.rs` 保行为拆出节点/租户条目校验、整机状态门禁、平台/租户配额强制、候选节点就绪/可用资格与空选错误分类纯函数；
+   - 扩展 `proofs/Units/CenterCore/ValidityProof/` 至 14 条 `L3:KernelProved` 性质；彻底删除旧 `.unmodeled` 文件 `proofs/Contracts/CenterCore/Validity.lean`。
+3. **补齐 V4 `validate_terminal_cleanup` 最后缺口 + Mode 2 显式内核原语透明化（+9 条 `L3:KernelProved` + 2 条外部原语契约）**：
+   - 在 `crates/host/controller/core/src/maintenance/retirement.rs` 保行为拆出终态记录清理、终态围栏关闭、`QuiescenceCertificate` 静默证书核验并开放 `terminal_ledger`，新增 `proofs/Units/ControllerCore/TerminalCleanup/`（9 条 `L3:KernelProved`）；
+   - 新增 `proofs/Contracts/HostExecution/Mode2Contracts.lean` 显式登记 Mode 2 的 2 条 Linux namespace 与 Btrfs COW 子卷外部内核原语。
+4. **端到端状态机滞步精化与多步轨迹安全（+5 条 `L3:KernelProved`：`SystemRefinement` 3 条 + `SystemCompositionV9` 2 条子组合）**：
+   - 新增独立目录模块 `proofs/Properties/SystemRefinement/Contract.lean`：组合跨 crate 真实抽取 Rust 类型定义 `ConcreteWorld`、抽象投影 `abstractState : ConcreteWorld → KernelState`、跨模块不变式 `ConcreteInv`、由真实抽取 Rust 守卫驱动的 `ConcreteCoreStep`（含 `crashRestartRecovery` 滞步）与多步闭包 `ConcreteCoreStar`，证明 `v9_refinement_abstraction_sound`、`v9_refinement_core_step_simulates_kernel` 与 `v9_refinement_core_trace_safety`（全部纯 `eff_L3`、0 未解边界）；
+   - 升级 `proofs/Properties/EndToEndTcbEnvelope.lean`：将 `ConcreteTcbStep` / `ConcreteTcbStar` 与 Mode 2 跨分支隔离定理绑定至**仅剩 12 条纯外部 OS/VMM/DB/加密原语**（Mode 1 10 条 + Mode 2 2 条，0 条 Rust 占位边界）。
+- **验证与回归证据（`ning` `slot-1`）**：`cargo fmt --all -- --check`、`clippy --workspace --lib --offline --locked -- -D warnings`（全 18 crate 0 错 0 警告）、`clippy -p sandproof-node --lib -- -D warnings`、`umask 077 && bash scripts/check-v03-core.sh`（5 核 crate 全绿，含 `controller-core` 211/211、`controller-service` 488/488、`protocol` 21/21、文档 179/179）以及 `qedup sync` + `qedup verify --full --pin` + `qedup bounds` 全部通过（PR #1305 合入 `integration` `8183b71f`，冷态钉住清单 `7d7a7506...`，合入钉住清单 `c127eb92...`：**168/168 `own_L3`**、**167/167 `eff_L3`**、12 条纯外部原语边界、0 缺口）。
+
+#### Stage B：扩充至 9 个被验 Crate（协议 / Center 路由 / V4 主状态机 / V6 物理退役，**226/226 `own_L3`**，**225/225 `eff_L3`**）
+
+在 `integration` `8183b71f` 之上分 4 路并行收编未验证 Rust 协议、编排、主状态机与物理退役胶水层，所有新增单元与 2 个新接入 crate 均 **0 外部公理**（+58 条 `L3:KernelProved`：54 条单元定理 + 4 条 V9 子组合，0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom`）：
+
+1. **V3 `sandproof-protocol` 生命周期协议不变式（新增第 8 个被验 crate，+14 条 `L3:KernelProved`）**：
+   - 在 `crates/shared/protocol/src/lifecycle/*.rs` 保行为拆出纯协议字段校验逻辑并新增 `proofs/Units/Protocol/Lifecycle/`，证明代次单调递增不回绕、保留槽位 `1..=4096`、`expected_accepted_version`、生命周期请求与已接纳意向严格错序门禁、`Cleaned Destroy` 终态与窗口关闭确认、`Unload`/`Resume`/`Renew`/`Create` 观测血统与 SDK 续期防回退，以及快照清单文件索引/驱动器上限/累计字节数防溢出。
+2. **Center 编排与路由层 `sandproof-center-service`（新增第 9 个被验 crate，+14 条 `L3:KernelProved`）**：
+   - 新增纯策略模块 `crates/center/service/src/lifecycle_policy.rs` 并接入 `lifecycle.rs` 与 `lifecycle_dispatch.rs`，新增 `proofs/Units/CenterService/LifecycleDispatch/`，证明续期检查点路由、Create 观测 fail-closed 就绪与终结、Unload 准入与重试重放/边界、查询投影与后台任务挂起、Reconcile 路由/卸载与终态观测确认、以及运行/终态 Wait 轮询步进决策。
+3. **V4 `sandbox-controller-core` 主状态机、发布门禁与调度器（+14 条 `L3:KernelProved`）**：
+   - 直接对真实 `&World` 状态机函数（`transition.rs` 零改动，`publication.rs`、`scheduler.rs` 微拆）在 `proofs/Units/ControllerCore/StateMachine/` 证明授权、效应溯源、取代就绪、`begin_pause`/`begin_kill`/`handle_kill`、`handle_publish_running`/`handle_publish_paused`/`publish_destroyed` 闭包门禁与终态关闭、`handle_publish_failure`、非当前 VM/槽位守卫以及 Abort 阶段仅放行 Abort 类调度命令。
+4. **V6 `sandbox-runtime` 物理退役清单与出生身份防复用（+12 条 `L3:KernelProved`）**：
+   - 在 `crates/host/runtime/src/retirement.rs` 保行为拆出纯退役校验逻辑，新增 `proofs/Units/SandboxRuntime/RetirementPlan/`，证明 claim-dir 身份、文件出生 `(dev,ino,nlink,digest)` 防复用、退役清单完备性、路径/UID/namespace 物理清空、观测全过门禁、已释放保存底座许可与读上限/长度转换防溢出，将 `S-C5` 收紧至纯 Linux `unlinkat` 内核原语。
+5. **V9 总装集成（+4 条子组合 `L3:KernelProved`）**：
+   - 将上述 4 组子组合（`V9ProtocolLifecycleSafety`、`V9CenterServiceDispatchSafety`、`V9ControllerStateMachineSafety`、`V9RuntimeRetirementSafety`）全部接入 `proofs/Properties/SystemCompositionV9.lean` 主定理 `V9SystemCompositionMaster`；外部 TCB 维持**仅 12 条纯外部 OS/VMM/DB/加密原语**，0 条 Rust 代码占位边界。
+
+#### 对抗审计止血、规约收紧、跨层 `Promote` 与端到端真精化闭环（PR #1307 / PR #1308 / PR #1309 · **253/253 `own_L3`**，**251/253 `eff_L3`**）
+
+基于全仓对抗审计（69 份 `.lean` + 9 个被验 crate 生产代码与外围调用点），按 Mode 2 安全修复、Mode 1 缺陷修复与规约收紧、以及跨层 `Promote` 与真精化闭环三个阶段全量收敛（均合入 `integration`，暂不晋升 `main`）：
+
+1. **Wave 1 — Mode 2 Guest 安全止血（PR #1307，`integration` `e86068c5`，+12 回归单测）**：
+   - 修复 **C3**（`nsenter` 强制 `env_clear()` 并仅在命名空间降权后注入租户环境变量，封死 `LD_PRELOAD` 逃逸）、**C4**（`ContainedRoot` 永久持有 `Arc<OwnedFd>` + `pidfd`/`start_time_ticks` 绑定，拒 `/` 与 `/proc/self/*`）、**C5**（控制面 UDS `0o700`/`0o600` + `SO_PEERCRED uid == 0` + 并发/超时限制 + 生产禁用 `keeper_pid: None` 与非 loopback）、**H13**（FIFO/OOM/栈递归上限、缺 `/etc/passwd` fail-closed、`SendSignal` 进程组与注销流中止）与 **M9-Guest**；
+   - 清除 `handle_init` / `requeue_symlink_target` 哑参并收紧 `BranchdAuth` 与 `BranchPath` 规约。
+2. **Wave 1 — Mode 1 全量缺陷修复、零哑参化与规约双向收紧（PR #1308，`integration` `1541ca35`，+53 回归单测，240/240 `own_L3`）**：
+   - 修复 **C1**（`center-store` 写后 AOF 健康检查绕过默认 5s TTL 缓存）、**C2**（`center-core` `Unload` 兼容 SDK 续期压缩）、**C6/C7**（`controller-core` `Resume` `PrepareVm`/启动未决态放开 `AbortPrepare` 与终止路径）、**H1–H12** 与 **M1–M9**；
+   - 清零全仓硬编码哑参调用（`recover_lifts_fence`、`encode_preconditions`、`spawn_data_relay`、`prepare_unload_drain`、`release_current_slot`、`retirement.rs`、`merkle.rs`、`snapshot_restore.rs` 等）；
+   - 修复 `proofs/External/SandproofControllerService/TypesExternal.lean` 中 `CaptureHandoff` 截断，并将单向/放松规约收紧为精确 `↔` 或完备枚举分类。
+3. **Wave 2 — 跨层 `Promote` 纯核心 + 真实抽取状态机精化 + 12/12 删除反证 + 全生命周期可达性见证（PR #1309，`integration` `a09b0889`，**253/253 `own_L3`**，**251/253 `eff_L3`**，+8 回归单测）**：
+   - **跨层 `Promote`（+7 条 `L3:KernelProved` + 1 条 `V9PromoteSafety`）**：新增 `crates/host/controller/core/src/promote.rs` 纯状态机（`Idle | WinnerPinned | Mode1Applying | Mode1Committed | Settled`），由 `promote_journal.rs`（SQLite `WorldTransaction`）与 `coordinator/promote.rs` 驱动，证明提交定序、崩溃前后零丢失（`WinnerRecoverableBeforeOrAfterCrash`）与幂等恢复，附 8 项单元与崩溃重开回归测试；
+   - **顶层抽象模型重构（`LifecycleKernel` +3 条、`RestoreLineage` +1 条）**：改为多 VM 列表 `activeVms : List Nat` + 数据摘要状态，封堵 `settleMaterial`/`resumeActivated` 漏洞，补齐显式 `Destroy`/`Cancel`/`Crash`/`Recover`/`Promote`、`LC_G4_DestroyAbsorbingAndMonotone` 与 2 条单步有界活性定理（`LC_Liveness_PausingExitsInOneStep`、`LC_Liveness_PausedCanResume`），并衔接 `Models/RestoreLineage` 至真实抽取 `SandproofProtocol` 类型；
+   - **真实抽取状态机滞步精化（`SystemRefinement/Contract.lean`）**：所有状态步直接调用真实 Aeneas 抽取 Rust 转移函数并用 `store_put_value_unique` 证明状态一致，补齐显式丢内存 `crash` + 读持久化 `recover`、`Promote`、`Destroy`/`Settled` 与 worker 效应滞步（**0 处 `have _h` 死绑定**）；
+   - **TCB 符号修正、12/12 机械删除反证与闭环可达性见证（`EndToEndTcbEnvelope.lean`）**：修正 3 处不存在的 Rust 符号名（`scripts::CAS`、`writer::WriterLease`、`WorldTransaction::commit`），清零死假设、`(x, x)` 自应用与 `P → P` 重言式，经 `ning` 机械脚本验证删除 12 条外部契约中的任意一条 Lean 4 均编译失败（12/12 承重）；并证明端到端可达性见证定理 `V9EndToEndReachabilityWitness`（真实经 `ConcreteTcbStar` 走通 `Running → Pausing → Paused → Resuming → Running → Pausing → Crash → Recover → Promote → Destroy → Settled`）。
+
+#### Stage C：控制面余部、生命周期校验、收件箱编解码、模板恢复定序与协调流收口（**320/320 `own_L3`**，**318/320 `eff_L3`**，12 条纯外部边界）
+
+在 `integration` `a09b0889` 之上分 4 路并行收编控制面与宿主运行时剩余关键纯决策模块，所有新增 5 组单元（+62 条 `L3:KernelProved` 单元定理 + 5 条 V9 子组合 = **+67 条 `L3:KernelProved`**）均为精确 `↔` 或完备枚举规约，**0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom` / 0 `have _h` 死绑定 / 0 硬编码哑参 / 0 新增外部公理**：
+
+1. **V4 `sandbox-controller-core` 剩余状态机全收口（`ControllerCore/WorkflowEffects`，+20 条 `L3:KernelProved`）**：
+   - 保行为微拆 `crates/host/controller/core/src/{effect,scheduler,terminal,workflow}.rs`（`worker.rs` 零改动直接抽取），覆盖效应派发/超时、调度器 `AbortPrepare` 与可停机 VM 状态、C7 `Create`/`Resume` 统一中止与停机覆盖、worker 单调围栏/撤销/补偿判定，以及 `vm_reclaimed`/`slot_reclaimed`/`vm_needs_stop` 与 H6 `pause_step` 全分支合同。
+2. **V1 `sandproof-center-core` 生命周期与续期核心校验（`CenterCore/LifecycleState`，+14 条 `L3:KernelProved`）**：
+   - 保行为微拆 `crates/center/core/src/lifecycle/{validation,renewal,resume,unloaded}.rs`，覆盖前驱有效截止时间压缩兼容、卸载观测生命周期与时钟域、续期跟进/Create 记录与拒绝会话/版本链/续期检查点校验、续期确认决策、恢复节点可达与容量适配，以及卸载捕获步进与历史续期事实匹配。
+3. **V5 `sandproof-controller-service` 生命周期收件箱与 SQLite 行编解码（`ControllerService/LifecycleInbox`，+14 条 `L3:KernelProved`）**：
+   - 保行为微拆 `crates/host/controller/service/src/controller/lifecycle_inbox/{access,codec,model,native_retirement,readiness/snapshot,source_work/{codec,full}}.rs`，覆盖配置上下界、保留槽位决策、会话冲突、`sql_i64` 边界、源工作与收件箱行合法性、计费字节、本地退役就绪与回执、全量捕获预留与卸载清理匹配、延续后就绪以及本地访问与检查点路由分类。
+4. **V6 `sandbox-runtime` 模板快照恢复定序与 V5 协调流纯守卫（`SandboxRuntime/TemplateRestore` +6 条、`ControllerService/CoordinatorFlow` +8 条，共 +14 条 `L3:KernelProved`）**：
+   - 在 `crates/host/runtime/src/snapshot_restore/template_create.rs` 中将 H11 模板恢复流程抽象为显式纯状态机 `TemplateRestorePhase`（`Initial → IntentPersisted → PausedLoaded → LoadedPersisted → Activated`），形式化证明严格单调推进、未落盘 `restore-intent.json` 绝不加载、未落盘 `restore-loaded.json` 绝不激活；
+   - 在 `crates/host/controller/service/src/application/coordinator/{execution,lifecycle_unload,recovery}.rs` 拆出并证明分支冻结动作全分类、未启动中止许可、清理/捕获/回收身份匹配、宿主槽位绑定、效应恢复触发条件以及退休沙箱的资源回收判定。
+5. **V9 总装集成（+5 条子组合 `L3:KernelProved`）**：
+   - 将 `V9ControllerWorkflowEffectsSafety`、`V9CenterLifecycleStateSafety`、`V9ControllerLifecycleInboxSafety`、`V9RuntimeTemplateRestoreSafety` 与 `V9ControllerCoordinatorFlowSafety` 全部接入 [SystemCompositionV9.lean](../proofs/Properties/SystemCompositionV9.lean) 主定理 `V9SystemCompositionMaster`；`EndToEndTcbEnvelope.lean` 保持 **12 条经删除反证确认的纯外部原语边界**、**0 条 Rust 代码占位边界**。
+- **`ning` 全量冷态重钉与 `msra` 实机闭环证据（PR #1310，`integration` `e63ce5f0bb0306c2eafcc722fa60126b754c0f25`）**：
+  - **`ning` `slot-1` 冷态全量审计**：PR 候选 `68594967` 8 路冷态 `qedup verify --full --pin --jobs 8`（43/43 证明单元 `checked`、`bad: 0`、`gaps: []`，耗时 411s，清单 `d668ba61e69268918409768834413b9221eeb426c07fb44e9c678db16dbab2f9`）；合入 `integration` `e63ce5f0` 同步重钉 `passed`（清单 `56d48cd95b98c3a6321055a2739048ff69212625cfaba186863cafe0cc79b066`），`qedup bounds` 精确为 **320/320 `own_L3`**（**318/320 `eff_L3`**，跨 9 个 crate 抽取 639 个真实 Rust 函数 / 26,923 行抽取 Lean，手写 87 份 Lean / 29,546 行，0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom` / 0 死绑定 / 0 Rust 占位边界）。
+  - **`msra` 同提交 `e63ce5f0` 实机回归与性能复测**：
+    - `/e2` XFS `--release` 微基准：`template_create` 5/5 通过（2 GiB+2 GiB+4 MiB XFS `FICLONE` 暂存 **10.22 ms**），`merkle` 6/6 通过（10 GiB 稀疏 / 367 MiB 实际分配 `Merkle4M` 校验 **32.21 ms**）；
+    - 审计与安全实机回归：实时 Redis `redis_ledger` **48/48** 通过（含 C1 AOF 缓存绕过修复），Mode 2 `guest-runtime` **128/128** + `guest-service` **514/514**（C3/C4/C5/H13），V4/V5 `controller-core` **223/223** + `promote` **5/5** + `regression_tests` **11/11**；
+    - 强制实机 KVM 崩溃故障组 **`DK01–DK06`**：**6/6 全部 `pass` 且 6/6 `exact_cleanup: passed`**（耗时 560s，执行清单 `4a280c03c10c9bdfb63a822997fa7d1501eda9510531031d23056ea99013acf5`）；
+    - 实机 KVM Mode 1（512 MiB / 2048 MiB，3 轮，4 MiB 脏内存，`/e2` XFS）：全部 `all_passed: true`、0 字节崩溃丢失、0 UFFD 错误（2048 MiB File Lazy 创建 **94.7 ms** P50 vs 冷启动 **3,121.5 ms**，UFFD Lazy 宿主 RSS **9.85 MiB** vs 冷启动 **159.73 MiB**）。
 
 ---
 

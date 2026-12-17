@@ -2,7 +2,7 @@
 
 ### A4/A6/B4 StandardRecord 的逐符号 IO 接线
 
-本条只细化[已登记的薄参数与结果接线](dependencies.md#逐符号可信适配登记)、[A6 JSON 与标准派生](dependencies.md#a6-json-与标准派生的最小合同)及[原 SQLite A4/B2/B4 条件](dependencies.md#a4b2b4-sqlite-提交回执与缓存发布接口)。实际调用者是 [`recording::StandardRecord`](../../controller-service/src/controller/lifecycle_inbox/recording.rs)，下一跳分别为 [`StandardConfigRead`](../../controller-service/src/controller/checkpoint/config.rs) 和 [`StandardInboxSave`](../../controller-service/src/controller/lifecycle_inbox/codec.rs)。以下每项单独采用源绑定条件，不把整个 StandardRecord、RecordEffects 字典或收件函数设为可信，也不称这些转调已获机器精化。
+本条只细化[已登记的薄参数与结果接线](dependencies.md#逐符号可信适配登记)、[A6 JSON 与标准派生](dependencies.md#a6-json-与标准派生的最小合同)及[原 SQLite A4/B2/B4 条件](dependencies.md#a4b2b4-sqlite-提交回执与缓存发布接口)。实际调用者是 [`recording::StandardRecord`](../../crates/host/controller/service/src/controller/lifecycle_inbox/recording.rs)，下一跳分别为 [`StandardConfigRead`](../../crates/host/controller/service/src/controller/checkpoint/config.rs) 和 [`StandardInboxSave`](../../crates/host/controller/service/src/controller/lifecycle_inbox/codec.rs)。以下每项单独采用源绑定条件，不把整个 StandardRecord、RecordEffects 字典或收件函数设为可信，也不称这些转调已获机器精化。
 
 | 原 StandardRecord 方法 | 可以依赖的具体机械保证 | 调用者责任及限制 |
 |---|---|---|
@@ -29,13 +29,13 @@
 
 ### A6/B4 原始来源行的显式编解码与薄入口
 
-[`capture::OriginalRowCodec<E>`](../../controller-service/src/controller/capture.rs) 的两个 `&mut self` 方法分别接收原完整切片，返回原 `WorkAction<EffectId>`、`WorkReceipt<E>` 或原 `serde_json::Error`。标准 `JsonOriginalRowCodec` 的方法只直接转调对应具体类型的原 `from_slice`；这两个标准方法的类型、完整参数、原字典和结果接线按既有 A6/B4 采用，不证明解析器内部，不假设解码出的动作、回执或 evidence 满足业务资格。
+[`capture::OriginalRowCodec<E>`](../../crates/host/controller/service/src/controller/capture.rs) 的两个 `&mut self` 方法分别接收原完整切片，返回原 `WorkAction<EffectId>`、`WorkReceipt<E>` 或原 `serde_json::Error`。标准 `JsonOriginalRowCodec` 的方法只直接转调对应具体类型的原 `from_slice`；这两个标准方法的类型、完整参数、原字典和结果接线按既有 A6/B4 采用，不证明解析器内部，不假设解码出的动作、回执或 evidence 满足业务资格。
 
 `original_source` 的可信薄范围仅为：保留原 transaction、namespace、World、sandbox 四个参数，构造原标准 codec，交给同一个真实 `original_source_using`，如实返回其结果。实际 using、`accept_original_source_row`、`agree`、闭包中的来源/身份/阶段检查、action 之后才可能 receipt 的顺序及最终两个观察的比较，必须由真实 Rust 抽取和对应证明覆盖；不把整个 handler 或 decode 后的业务判断纳入可信范围。Codec 的完整后态随原可变借用和 FnMut 捕获状态传递，不能每行重置，也不能用请求/封套 codec 替代这里的具体类型。
 
 ### B4 原 `accept_original_rows` 的 lazy 驱动
 
-只采用 [`capture::accept_original_rows<I,F>`](../../controller-service/src/controller/capture.rs) 这一机械驱动：用给定原 Iterator 和 FnMut，先调用一次 `next`；None 返回 Ok 和当前完整业务 state，不调用 callback；Some item 原样交给 callback，包括 item 本身为 RowErr 的情况。每次先采用 callback 返回的完整 state' 和 F 后态，再判断其业务 Result；Err 保留原错误并停止，不再 next；Ok 才以更新后的 I/state/F 继续。Iterator、callback 的外层失败和非返回按原 Result bind 保留。
+只采用 [`capture::accept_original_rows<I,F>`](../../crates/host/controller/service/src/controller/capture.rs) 这一机械驱动：用给定原 Iterator 和 FnMut，先调用一次 `next`；None 返回 Ok 和当前完整业务 state，不调用 callback；Some item 原样交给 callback，包括 item 本身为 RowErr 的情况。每次先采用 callback 返回的完整 state' 和 F 后态，再判断其业务 Result；Err 保留原错误并停止，不再 next；Ok 才以更新后的 I/state/F 继续。Iterator、callback 的外层失败和非返回按原 Result bind 保留。
 
 这不是先收集全部行再处理，也不允许首错后继续 SQL 或回调。MappedRows 的 SQL RowErr 可以跳过列 mapper，但仍作为 Some Err 到达原 outer handler。驱动不判断来源是否可接受，不默认 next/回调成功，不假设遍历有限、最终返回或数据库在 Err 后未变；真实 handler 的首错和逐行状态性质由其业务证明提供。已有原 `Std.loop` 的条件方程只证明所写模型的步骤，不使这个 Rust 驱动的 B4 符合性变成机器精化。
 
@@ -43,7 +43,7 @@
 
 ### A4/A6/B4 来源查询的 SQLite 薄接口
 
-本使用点限 [`original_source_using`](../../controller-service/src/controller/capture.rs) 的原 SQL、一个 Str 参数和两列完整 BLOB。共享表示复用原 Error、Connection、Statement、MappedRows F、Row、FromSqlError；实际 ValueRef/Value/ToSqlOutput 和 Transaction 保持原类型，不建立第二个连接、World 或 SQL 解释器。Statement 保留同次 prepare 来源、原行元数据和完整有序 raw 绑定输入；issued Row/MappedRows 同时保留原行及同次 Statement。
+本使用点限 [`original_source_using`](../../crates/host/controller/service/src/controller/capture.rs) 的原 SQL、一个 Str 参数和两列完整 BLOB。共享表示复用原 Error、Connection、Statement、MappedRows F、Row、FromSqlError；实际 ValueRef/Value/ToSqlOutput 和 Transaction 保持原类型，不建立第二个连接、World 或 SQL 解释器。Statement 保留同次 prepare 来源、原行元数据和完整有序 raw 绑定输入；issued Row/MappedRows 同时保留原行及同次 Statement。
 
 | 原 API | 保证与必须保留的结果 |
 |---|---|
@@ -59,13 +59,13 @@
 
 ### A6 有限格式化与已证模块的链接
 
-[`identity`](../../controller-service/src/controller/identity.rs) 在本来源切片只采用原四种格式：`{prefix}-{namespace}-{number}`、`tenant-{number}`、`op-{namespace}-{sandbox}-{operation}`、`sb-{namespace}-{sandbox}`。原 `Arguments::new`、Display 引用转调、str/有界整数 Display 和 `alloc::fmt::format` 按固定 A6 来源接线，保持全部原参数、分隔符、十进制输出、回调顺序和 formatter 后态；前项失败不调用后项，保留库的错误、失败和非返回。只覆盖这些实际有限程序，不推广任意 format/Display，也不承诺分配成功或称标准库源码已机器证明。选用哪个前缀、完整身份如何构造和是否合规则仍是自有业务。
+[`identity`](../../crates/host/controller/service/src/controller/identity.rs) 在本来源切片只采用原四种格式：`{prefix}-{namespace}-{number}`、`tenant-{number}`、`op-{namespace}-{sandbox}-{operation}`、`sb-{namespace}-{sandbox}`。原 `Arguments::new`、Display 引用转调、str/有界整数 Display 和 `alloc::fmt::format` 按固定 A6 来源接线，保持全部原参数、分隔符、十进制输出、回调顺序和 formatter 后态；前项失败不调用后项，保留库的错误、失败和非返回。只覆盖这些实际有限程序，不推广任意 format/Display，也不承诺分配成功或称标准库源码已机器证明。选用哪个前缀、完整身份如何构造和是否合规则仍是自有业务。
 
-`sandproof_protocol::valid_identifier` 是[已有真实函数对应](../../SandboxModel/Foundations/Identifiers.lean)及[原源码](../../sandbox-protocol/src/lib.rs)的模块复用，不新增“标识符总合法”的可信条件；本次调用仍须核对原函数、闭包和完整输入的实际链接。纯 `Option::ok_or` 仅按原标签作 Some→Ok、None→给定 Err 的有限值适配，不选择业务错误或假设 Some；本处只涉及三处实际普通无载荷错误值，错误参数按原调用顺序求值，资源型泛型 E 须另行登记。精确对齐采用 `lift(pure ok_or) = fixed Std ok_or` 的一般等式，不新增 Some 前提。已有模块链接、有限适配符合性和整个实际来源业务证明分别记录，适用版本、结果及剩余连接统一见[覆盖记录](../proof-coverage.md)、[#635](https://github.com/VeriInfra-Lab/sandproof/issues/635)与[#637](https://github.com/VeriInfra-Lab/sandproof/issues/637)。
+`sandproof_protocol::valid_identifier` 是[已有真实函数对应](../../SandboxModel/Foundations/Identifiers.lean)及[原源码](../../crates/shared/protocol/src/lib.rs)的模块复用，不新增“标识符总合法”的可信条件；本次调用仍须核对原函数、闭包和完整输入的实际链接。纯 `Option::ok_or` 仅按原标签作 Some→Ok、None→给定 Err 的有限值适配，不选择业务错误或假设 Some；本处只涉及三处实际普通无载荷错误值，错误参数按原调用顺序求值，资源型泛型 E 须另行登记。精确对齐采用 `lift(pure ok_or) = fixed Std ok_or` 的一般等式，不新增 Some 前提。已有模块链接、有限适配符合性和整个实际来源业务证明分别记录，适用版本、结果及剩余连接统一见[覆盖记录](../proof-coverage.md)、[#635](https://github.com/VeriInfra-Lab/sandproof/issues/635)与[#637](https://github.com/VeriInfra-Lab/sandproof/issues/637)。
 
 ### A6/B4 原 Create 选项编码的单句转调
 
-[`host_contract::serialize_create_options`](../../controller-service/src/host_contract.rs)
+[`host_contract::serialize_create_options`](../../crates/host/controller/service/src/host_contract.rs)
 接收调用方交给它的同一个完整 `CreateOptions`，调用一次固定
 `serde_json::to_vec`，原样返回全部字节或原错误。这里只采用已有 A6 的具体派生
 和 B4 的参数与结果转交。模板、环境变量和 metadata 的顺序、编码错误映射、

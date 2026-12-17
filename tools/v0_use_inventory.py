@@ -176,17 +176,19 @@ def write_json(path, data):
 
 
 def sources(root):
+    def native_source(name):
+        return (name.startswith(("crates/", "sandbox-", "controller-"))
+                and name.endswith((".rs", "/Cargo.toml")))
+
     untracked = subprocess.check_output(
         ["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=root).decode().split("\0")
-    if any(n and n.split("/", 1)[0].startswith(("sandbox-", "controller-"))
-           and (n.endswith(".rs") or n.endswith("/Cargo.toml")) for n in untracked):
+    if any(native_source(name) for name in untracked):
         raise ValueError("untracked native source cannot satisfy a frozen census")
     names = subprocess.check_output(
         ["git", "ls-files", "-z"], cwd=root).decode().split("\0")
     return {name: sha(root / name) for name in sorted(names) if name and (
         name in {"Cargo.toml", "Cargo.lock", "rust-toolchain.toml"}
-        or (name.split("/", 1)[0].startswith(("sandbox-", "controller-"))
-            and (name.endswith(".rs") or name.endswith("/Cargo.toml"))))}
+        or native_source(name))}
 
 
 def function_allocation(line):

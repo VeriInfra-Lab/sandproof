@@ -1,6 +1,6 @@
 //! Call-through roots for the original process-local drain read methods.
 //! No copied business implementation and no mutation/drop extraction.
-#[path = "../../../controller-service/src/application/data_drain.rs"]
+#[path = "../../../crates/host/controller/service/src/application/data_drain.rs"]
 pub mod data_drain;
 
 pub fn read_drained(lease: &data_drain::DataLease) -> bool {

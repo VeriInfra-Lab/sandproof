@@ -1,5 +1,5 @@
 //! Extract the actual synchronous production predicate.
-#[path = "../../../controller-service/src/application/branching/observation_guard.rs"]
+#[path = "../../../crates/host/controller/service/src/application/branching/observation_guard.rs"]
 mod observation_guard;
 
 pub fn route_matches(request: bool, center: bool, kind: bool, parent: bool, port: bool) -> bool {

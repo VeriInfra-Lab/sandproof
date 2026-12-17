@@ -729,7 +729,7 @@ class Registration(OriginalReadPlanFixture):
     def test_coordinator_requires_identified_hook_and_joint_replay_audits(self):
         name = 'coordinator-revocation'
         hook = {'source': 'controller-service/src/lib.rs',
-                'source_sha256': registered._sha(registered.ROOT/'controller-service/src/lib.rs')}
+                'source_sha256': registered._sha(registered.source_path(registered.ROOT, 'controller-service/src/lib.rs'))}
         result = {'kind': name, 'candidate': 'candidate', 'complete': True,
                   'original_parent': {'journal_hook': hook},
                   'candidate_parent': {'journal_hook': hook, 'rejected_hook_metadata': ['hook-argument', 'hook-dictionary']},
@@ -790,14 +790,14 @@ class Registration(OriginalReadPlanFixture):
             name = [{'Impl': {}} if piece == '{impl}' else {'Ident': [piece, 0]} for piece in method.split('::')]
             span = {'Untagged': {'data': {'file_id': index}}}
             functions[index] = {'item_meta': {'name': name, 'span': span}}
-            files.append({'name': {'Local': str(path)}, 'contents': (root/path).read_text()})
+            files.append({'name': {'Local': str(path)}, 'contents': registered.source_path(root, path).read_text()})
         view = SimpleNamespace(functions=functions, data={'files': files})
 
         def sources():
-            return checker.parent_sources(view, lambda path: (root/path).read_bytes())
+            return checker.parent_sources(view, lambda path: registered.source_path(root, path).read_bytes())
 
-        self.assertEqual(sources(), dict(caller=registered._sha(root/methods[0][1]),
-                                         coordinator=registered._sha(root/methods[1][1])))
+        self.assertEqual(sources(), dict(caller=registered._sha(registered.source_path(root, methods[0][1])),
+                                         coordinator=registered._sha(registered.source_path(root, methods[1][1]))))
         for index, (_, path) in enumerate(methods):
             for edit in ({'contents': None}, {'contents': files[index]['contents'][:-1]},
                          {'name': files[1-index]['name']}):

@@ -7,4 +7,4 @@ publish = false
 [workspace]
 
 [dependencies]
-sandproof-protocol = { path = "../../../../sandbox-protocol" }
+sandproof-protocol = { path = "../../../../crates/shared/protocol" }

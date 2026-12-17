@@ -43,10 +43,11 @@ cargo clippy --locked -p sandproof-center-service --all-targets --all-features -
     fi
   fi
   # Independent cases each start a real fsync-backed Redis and use the original
-  # 200ms application reply budget. Bound fixture competition on shared runners;
-  # this does not serialize the threads/barriers inside a concurrency test or
-  # extend any application, transport or test deadline.
-  cargo test --locked -p sandproof-center-service --features redis-tests --all-targets -- --test-threads=2
+  # 200ms application reply budget. Run cases sequentially on shared runners to
+  # avoid inter-test fsync contention; this does not serialize the
+  # threads/barriers inside a concurrency test or extend any application,
+  # transport or test deadline.
+  cargo test --locked -p sandproof-center-service --features redis-tests --all-targets -- --test-threads=1
 )
 cargo clippy --locked -p sandproof-center --all-targets -- -D warnings
 cargo test --locked -p sandproof-center --all-targets

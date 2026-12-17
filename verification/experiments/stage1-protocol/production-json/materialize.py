@@ -9,9 +9,13 @@ import importlib.util
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[4]
+sys.path.insert(0, str(ROOT))
+from tools.workspace_paths import source_path
+
 HERE = Path('verification/experiments/stage1-protocol/production-json')
 ENCODING = 'SandboxModel/Boundaries/JsonRequest/Encoding.lean'
 WRITER_TYPES = 'verification/aeneas/stage1-protocol/envelope-writer/SandproofBoundedWriter/Types.lean'
@@ -34,7 +38,7 @@ def mode(path):
 
 
 def checked(name, expected, expected_mode=None):
-    path = ROOT / relative(name)
+    path = source_path(ROOT, relative(name))
     if not path.is_file() or path.resolve() != path:
         raise ValueError('not a regular source in this repository: ' + name)
     value = path.read_bytes()

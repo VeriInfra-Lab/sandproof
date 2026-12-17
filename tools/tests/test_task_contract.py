@@ -8,6 +8,7 @@ import tarfile
 import tempfile
 import unittest
 
+from tools.workspace_paths import source_path
 from tools.check_task_contract import ROOT, check, digest
 
 
@@ -21,7 +22,7 @@ class TaskContractAdmissionTests(unittest.TestCase):
         for name in self.environment["inputs"]:
             destination = self.root / name
             destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(ROOT / name, destination)
+            shutil.copyfile(source_path(ROOT, name), destination)
         # A self-contained, cryptographically bound archive exercises the
         # integrity checker without depending on the developer's Cargo cache.
         tokio = self.environment["tokio"]

@@ -255,7 +255,7 @@ func main() {
 }
 
 // Unmodified fixed envd envelope; no injected encoder failure in this oracle.
-// Apache-2.0: ../../sandbox-guest-runtime/src/file_encoding/E2B-LICENSE.
+// Apache-2.0: ../../crates/guest/runtime/src/file_encoding/E2B-LICENSE.
 type Error struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
@@ -285,7 +285,7 @@ func linuxError(n int) error {
 }
 
 // Unchanged Go 1.26.8 syscall/zerrors_linux_amd64.go error table (only variable renamed).
-// Copyright 2009 The Go Authors. BSD license: ../../sandbox-guest-runtime/src/multipart/GO-LICENSE.
+// Copyright 2009 The Go Authors. BSD license: ../../crates/guest/runtime/src/multipart/GO-LICENSE.
 var linuxErrors = [...]string{
 	1:   "operation not permitted",
 	2:   "no such file or directory",

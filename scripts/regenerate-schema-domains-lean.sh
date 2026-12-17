@@ -20,7 +20,7 @@ if [[ -f "$LLBC" ]]; then mv "$LLBC" "$PREVIOUS/previous.llbc"; fi
   --start-from crate::status::_::validate \
   --start-from crate::status::_::validate_for \
   --dest-file "$LLBC" -- \
-  --manifest-path sandbox-internal/Cargo.toml --lib --locked --offline
+  --manifest-path crates/shared/internal-rpc/Cargo.toml --lib --locked --offline
 test -s "$LLBC"
 "$AENEAS" -backend lean -abort-on-error -warnings-as-errors -split-files \
   -emit-json -namespace SandproofSchemaDomainsRust -subdir SandproofSchemaDomains \

@@ -38,21 +38,29 @@ theorem pin_drained_iff_ok : PinDrainedIff := by
 
 @[qedup.proof of := DecideDataRevocationGuards]
 theorem decide_data_revocation_guards_ok : DecideDataRevocationGuards := by
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro outcome
     simp [decide_data_revocation]
   · intro sid
     simp [decide_data_revocation]
   · simp [decide_data_revocation]
+  · intro sid
+    simp [decide_data_revocation]
+  · simp [decide_data_revocation]
+  · simp [decide_data_revocation]
 
 @[qedup.proof of := RenewRequiresRevocationGuards]
 theorem renew_requires_revocation_guards_ok : RenewRequiresRevocationGuards := by
-  intro eff_end now_ms uncertain before_cur before_term short_exp
-  constructor
-  · intro hle
-    have hle' : eff_end ≤ now_ms := hle
-    simp [renew_requires_revocation, hle']
-  · simp [renew_requires_revocation]
+  intro committed_current eff_end now_ms uncertain before_cur before_term short_exp
+  by_cases hle : eff_end.val ≤ now_ms.val
+  · have hle' : eff_end ≤ now_ms := hle
+    cases committed_current <;> cases uncertain <;> cases before_cur <;>
+      cases before_term <;> cases short_exp <;>
+      simp [renew_requires_revocation, hle, hle']
+  · have hle' : ¬(eff_end ≤ now_ms) := hle
+    cases committed_current <;> cases uncertain <;> cases before_cur <;>
+      cases before_term <;> cases short_exp <;>
+      simp [renew_requires_revocation, hle, hle']
 
 @[qedup.proof of := DecidePreFreezeDrainIff]
 theorem decide_pre_freeze_drain_iff_ok : DecidePreFreezeDrainIff := by

@@ -32,26 +32,58 @@ def DecideKeepWitnessWriteOnce : Prop :=
     (w1 ≠ w2 → decide_keep_witness (some w1) w2 = ok KeepWitnessDecision.Conflict)
 
 /-- Monotonicity of saved retirement facts: once settled, retirement can never revert to `none`
-or `Retiring`, and preserves its settlement and plan bindings. -/
+or `Retiring`, and preserves `material_release.producer`, `material_release.consumer`, settlement,
+and all plan fields including `bytes`. -/
 @[qedup.spec id := "preserves_saved_facts_settled_stays_settled", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::retirement::preserves_saved_facts"]
 def PreservesSavedFactsSettledStaysSettled : Prop :=
   ∀ (old new : SourceWorkRecord) (p : MaterialRetirementPlan) (s : MaterialRetirementSettlement),
     old.retirement = some (MaterialRetirementState.Settled p s) →
     preserves_saved_facts old new = ok true →
-    ∃ p' s',
+    (∀ w, old.material_release.producer = some w → new.material_release.producer = some w) ∧
+    (∀ w, old.material_release.consumer = some w → new.material_release.consumer = some w) ∧
+    (∃ p' s',
       new.retirement = some (MaterialRetirementState.Settled p' s') ∧
+      p'.bytes = p.bytes ∧
       p'.work_binding = p.work_binding ∧
       p'.plan_binding = p.plan_binding ∧
       p'.closure = p.closure ∧
-      s' = s
+      s' = s)
 
-/-- Monotonicity of saved retirement facts: a `Retiring` record can never drop back to `none`. -/
+/-- Monotonicity of saved retirement facts: a `Retiring` record can never drop back to `none`,
+and whenever `preserves_saved_facts` holds it preserves `material_release.producer`,
+`material_release.consumer`, and all plan fields including `bytes`. -/
 @[qedup.spec id := "preserves_saved_facts_retiring_cannot_clear", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::retirement::preserves_saved_facts"]
 def PreservesSavedFactsRetiringCannotClear : Prop :=
   ∀ (old new : SourceWorkRecord) (p : MaterialRetirementPlan),
     old.retirement = some (MaterialRetirementState.Retiring p) →
-    new.retirement = none →
-    preserves_saved_facts old new = ok false
+    (new.retirement = none → preserves_saved_facts old new = ok false) ∧
+    (preserves_saved_facts old new = ok true →
+      (∀ w, old.material_release.producer = some w → new.material_release.producer = some w) ∧
+      (∀ w, old.material_release.consumer = some w → new.material_release.consumer = some w) ∧
+      ∃ p' nextState,
+        new.retirement = some nextState ∧
+        (nextState = MaterialRetirementState.Retiring p' ∨
+          ∃ s', nextState = MaterialRetirementState.Settled p' s') ∧
+        p'.bytes = p.bytes ∧
+        p'.work_binding = p.work_binding ∧
+        p'.plan_binding = p.plan_binding ∧
+        p'.closure = p.closure)
+
+/-- Full bidirectional M3 safe material retention gate: `permits_terminal_retirement` returns
+`ok true` iff `release::complete facts restored = true` (producer present, and consumer present
+if restored), `row.terminal = true`, `row.phase = Phase.Destroyed`,
+`writer_and_cleanup_closed = true`, and `pins_closed = true`. -/
+@[qedup.spec id := "permits_terminal_retirement_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::retirement::closure::permits_terminal_retirement"]
+def PermitsTerminalRetirementIff : Prop :=
+  ∀ (facts : MaterialReleaseFacts) (restored : Bool) (row : SandboxRecord)
+    (writer_and_cleanup_closed pins_closed : Bool),
+    permits_terminal_retirement facts restored row writer_and_cleanup_closed pins_closed = ok true ↔
+      (facts.producer.isSome = true ∧
+       (restored = true → facts.consumer.isSome = true) ∧
+       row.terminal = true ∧
+       row.phase = Phase.Destroyed ∧
+       writer_and_cleanup_closed = true ∧
+       pins_closed = true)
 
 /-- M3 safe material retention gate: terminal retirement is forbidden unless pins are closed,
 writer/cleanup are closed, the sandbox is terminally destroyed, and release facts are complete. -/
@@ -67,18 +99,23 @@ def PermitsTerminalRetirementRequiresClosure : Prop :=
      (restored = true ∧ facts.consumer = none)) →
     permits_terminal_retirement facts restored row writer_and_cleanup_closed pins_closed = ok false
 
-/-- `SuccessorAdopted` gate: successor capture is ineligible unless capture completed with material
-bytes, the ledger records a succeeded `Pause` operation, and the writer is closed. -/
+/-- Full bidirectional `SuccessorAdopted` gate: successor capture is eligible iff capture completed
+with material bytes, `plan.capture` is `Registered`, `plan.target_snapshot = some rs`, the ledger
+records a `Succeeded` `Pause` operation with `result = some (Paused rs)`, and the writer is closed. -/
 @[qedup.spec id := "successor_capture_eligible_requires_registered_pause", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::retirement::closure::successor_capture_eligible"]
 def SuccessorCaptureEligibleRequiresRegisteredPause : Prop :=
   ∀ (completed : Option sandproof_protocol.lifecycle.digest.ContentDigest)
     (material_bytes : Option Std.U64)
     (plan : OperationPlan) (operation : OperationLedgerRecord) (writer_closed : Bool),
-    (completed = none ∨
-     material_bytes = none ∨
-     operation.operation.kind ≠ OperationKind.Pause ∨
-     operation.operation.status ≠ OperationStatus.Succeeded ∨
-     writer_closed = false) →
-    successor_capture_eligible completed material_bytes plan operation writer_closed = ok false
+    successor_capture_eligible completed material_bytes plan operation writer_closed = ok true ↔
+      (completed.isSome = true ∧
+       material_bytes.isSome = true ∧
+       (∃ ch, plan.capture = some ch ∧
+         ch.commit_val = CaptureHandoffCommitTag.registered) ∧
+       (∃ rs, plan.target_snapshot = some rs ∧
+         operation.result = some (OperationResult.Paused rs)) ∧
+       operation.operation.kind = OperationKind.Pause ∧
+       operation.operation.status = OperationStatus.Succeeded ∧
+       writer_closed = true)
 
 end Proofs.Units.ControllerService.Retirement

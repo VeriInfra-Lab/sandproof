@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from tools.workspace_paths import source_path
 from tools import check_pause_publication_components as component
 from tools import acceptance_receipts
 
@@ -116,7 +117,7 @@ class PausePublicationMutationTests(unittest.TestCase):
         self.root = Path(temporary.name)
         self.path = self.root/self.driver.SOURCE
         self.path.parent.mkdir(parents=True)
-        self.original = (component.ROOT/self.driver.SOURCE).read_text()
+        self.original = source_path(component.ROOT, self.driver.SOURCE).read_text()
         self.path.write_text(self.original)
 
     def test_only_the_real_stop_rejection_is_bypassed(self):

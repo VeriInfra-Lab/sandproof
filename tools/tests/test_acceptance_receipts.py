@@ -51,6 +51,20 @@ class ReceiptTests(unittest.TestCase):
             commands={entry.name:receipts.sha(entry/'receipt.json')}))
         return command,key,entry
 
+    def test_nested_workspace_assets_are_receipt_inputs(self):
+        store = self.source / 'crates/center/store'
+        store.mkdir(parents=True)
+        fixture = store / 'fixture.json'
+        fixture.write_text('{}')
+        subprocess.run(['git', 'add', '--', 'crates'], cwd=self.source, check=True)
+        script = store / 'pending.lua'
+        script.write_text('return 1')
+        inputs = receipts.rust_inputs(self.source)
+        for path in (fixture, script):
+            self.assertEqual(inputs[path.relative_to(self.source).as_posix()], receipts.sha(path))
+        fixture.write_text('{"changed": true}')
+        self.assertNotEqual(receipts.rust_inputs(self.source), inputs)
+
     def test_identical_native_command_executes_once(self):
         with mock.patch.object(receipts.subprocess,'run',wraps=subprocess.run) as run:
             self.publish()

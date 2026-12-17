@@ -1,5 +1,24 @@
 [workspace]
-members = ["controller-core", "sandbox-protocol", "controller-service", "sandbox-runtime", "sandbox-node", "sandbox-api", "sandbox-server", "sandbox-center", "sandbox-internal", "sandbox-center-store", "sandbox-center-core", "sandbox-host-service", "sandbox-center-service", "sandbox-data-transport", "sandbox-guest-core", "sandbox-guest-runtime", "sandbox-guest-service", "sandbox-stream-codec"]
+members = [
+    "crates/center/server",
+    "crates/center/service",
+    "crates/center/core",
+    "crates/center/store",
+    "crates/host/server",
+    "crates/host/service",
+    "crates/host/controller/core",
+    "crates/host/controller/service",
+    "crates/host/node",
+    "crates/host/runtime",
+    "crates/guest/service",
+    "crates/guest/runtime",
+    "crates/guest/core",
+    "crates/shared/api",
+    "crates/shared/protocol",
+    "crates/shared/internal-rpc",
+    "crates/shared/data-transport",
+    "crates/shared/stream-codec",
+]
 resolver = "2"
 
 [workspace.package]
