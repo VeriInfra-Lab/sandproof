@@ -51,10 +51,19 @@ class Transport:
                     raise ValueError('API response exceeds host limit')
                 return json.loads(payload) if payload else None
         except urllib.error.HTTPError as error:
+            headers = error.headers or {}
             try:
-                retry_after = min(900, max(0, int(error.headers.get('Retry-After', '0'))))
+                retry_after = int(headers.get('Retry-After', '0'))
             except ValueError:
                 retry_after = 60
+            if retry_after <= 0 and headers.get('X-RateLimit-Remaining') == '0':
+                try:
+                    reset_at = int(headers.get('X-RateLimit-Reset', '0'))
+                except ValueError:
+                    reset_at = 0
+                if reset_at > 0:
+                    retry_after = max(0, reset_at - int(time.time()) + 2)
+            retry_after = min(3600, max(0, retry_after))
             error.close()
             raise APIError(error.code, retry_after) from None
         except (urllib.error.URLError, TimeoutError, OSError):
