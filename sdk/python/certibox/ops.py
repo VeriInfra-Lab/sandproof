@@ -28,7 +28,7 @@ import time
 from typing import Any
 
 from .client import CertiBoxClient
-from .protocol import CertiBoxError
+from .protocol import CertiBoxError, ReadyStatus
 
 # Linux sockaddr_un.sun_path has 108 bytes INCLUDING the trailing NUL terminator,
 # so encoded path bytes must satisfy len(fsencode(path)) < 108 (<= 107).
@@ -2577,7 +2577,7 @@ def up_deployment(
     *,
     auto_init: bool = False,
     init_kwargs: dict[str, Any] | None = None,
-    wait_ready_timeout: float = 30.0,
+    wait_ready_timeout: float = 90.0,
     center_bin: str | None = None,
     host_bin: str | None = None,
     redis_bin: str | None = None,
@@ -2763,11 +2763,17 @@ def up_deployment(
         }
         _write_private_bytes(state_file, json.dumps(runtime_state, indent=2).encode("utf-8"))
 
-        # 5. Wait for readyz (gracefully falling back to /v2/sandboxes if readyz absent)
+        # 5. Wait for readyz + cached template revisions (falling back to /v2/sandboxes if readyz absent)
+        expected_templates = [
+            str(reg["revision"])
+            for reg in center_cfg.get("template_registrations", [])
+            if isinstance(reg, dict) and reg.get("revision")
+        ]
         api_key = Path(meta["api_key_file"]).read_text(encoding="utf-8").strip()
         client = CertiBoxClient(meta["api_url"], api_key)
         deadline = time.monotonic() + wait_ready_timeout
         ready_payload: dict[str, Any] | None = None
+        last_status: ReadyStatus | None = None
         while time.monotonic() < deadline:
             for role, proc in started_procs:
                 if proc.poll() is not None:
@@ -2777,7 +2783,8 @@ def up_deployment(
                     )
             try:
                 status = client.readyz()
-                if status.ready:
+                last_status = status
+                if status.ready and status.has_templates(expected_templates):
                     ready_payload = status.to_dict()
                     break
             except CertiBoxError as exc:
@@ -2790,6 +2797,15 @@ def up_deployment(
                         pass
             time.sleep(0.2)
         if ready_payload is None:
+            if last_status is not None and last_status.ready and expected_templates:
+                observed = sorted(
+                    {t for node in last_status.nodes for t in (node.templates or ())}
+                )
+                raise OpsError(
+                    f"CertiBox nodes became healthy but required template revisions "
+                    f"{expected_templates} were not cached within {wait_ready_timeout}s "
+                    f"(observed: {observed}); check {logs_dir / 'host.log'}"
+                )
             raise OpsError(f"CertiBox services did not become ready within {wait_ready_timeout}s")
         return {**runtime_state, "readyz": ready_payload}
     except BaseException:

@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-[![Lean 4.31](https://img.shields.io/badge/Lean%204.31-320%2F320%20L3%20Proved-2ea44f)](#机器检查的形式化验证)
+[![Lean 4.31](https://img.shields.io/badge/Lean%204.31-322%2F322%20L3%20Proved-2ea44f)](#机器检查的形式化验证)
 [![Zero Sorry](https://img.shields.io/badge/Proof%20Integrity-0%20sorry%20%C2%B7%200%20Rust%20TCB%20Placeholders-0969da)](#显式经删除反证的-tcb-边界)
 [![Mode 1 KVM](https://img.shields.io/badge/Mode%201%20Launch-94.7%20ms%20(33x%20vs%20Cold)-6f42c1)](#实机评测与故障注入结果)
 [![Mode 2 Rollouts](https://img.shields.io/badge/Mode%202%20Density-425.9%20rollouts%2Fmin%20%C2%B7%200.31%20MiB-d97706)](#实机评测与故障注入结果)
@@ -13,11 +13,52 @@
 
 ## 核心亮点
 
-- **跨 9 个生产 Rust Crate 的 320 / 320 `L3:KernelProved` 定理**：通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接抽取**真实生产 Rust 代码（639 个函数 / 26,923 行抽取 Lean）**，配合 **87 份手写 Lean 证明（29,546 行）** 经 Lean 4.31 内核完整检查：**0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`、0 条 Rust 占位边界、0 死绑定**。
+- **跨 9 个生产 Rust Crate 的 322 / 322 `L3:KernelProved` 定理**：通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接抽取**真实生产 Rust 代码（641 个函数 / 27,890 行抽取 Lean）**，配合 **87 份手写 Lean 证明（29,670 行）** 经 Lean 4.31 内核完整检查：**0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`、0 条 Rust 占位边界、0 死绑定**。
 - **真实抽取状态机滞步精化、有界活性与闭环可达性**：顶层证明串联 `LC-G1..G4`（状态连续性、唯一执行权威、安全材料回收、不可逆销毁）、过渡态有界活性、直接驱动真实抽取 Rust 函数的滞步精化（含显式 `crash` + `recover` + `Promote`），以及机器检查的全生命周期可达性见证（`V9EndToEndReachabilityWitness`）。
-- **对抗式审计捕获并根除 29 项真实生产 Bug**：覆盖全部证明规约与外围 Rust 调用点的系统性对抗审计共发现 **7 项 Critical、13 项 High、9 项 Medium** 真实缺陷（包括 Redis AOF 5s TTL 缓存静默绕过、SDK 续期压缩死锁、`Resume` 中止死锁、Mode 2 `nsenter` `LD_PRELOAD` 容器逃逸、`root_fd`/PID 复用竞态、模板恢复写前激活倒序）——**29/29 全部修复**，补充 **73 项定向回归单测**并收紧为精确双向 `↔` 规约。
+- **捕获并根除 31 项真实生产 Bug**：覆盖全部证明规约与外围 Rust 调用点的对抗审计捕获 **29 项缺陷（7 Critical / 13 High / 9 Medium）**（PR #1307/#1308，补齐 **73 项回归单测**），真机长程 Agent 实测另挖出 **2 项运行期缺陷**（PR #1323：满槽暂停 `Resume` 429 死锁与空闲暂停 SQLite 自旋）——**31/31 全部修复**并同步收紧为精确双向 `↔` Lean 4 契约。
+- **零重依赖 Python SDK、统一 CLI 与原生 stdio MCP（`sdk/python/`）**：完全构建在已验证 Rust 内核之外（零 TCB 膨胀），提供 `certibox doctor`/`init`/`up`/`down`/`tls renew` 本地运维编排、支持 Mode 1 + Mode 2 + `Promote` 的 Python 3.11+ 客户端，以及面向 `agy`/Claude Code/Codex 的 10 工具原生 stdio MCP 服务。
 - **33.0× 加速 MicroVM 启动与 0 字节崩溃丢失（Mode 1）**：在 XFS 上，2 GiB Firecracker 启动由 **3,121.5 ms 降至 94.7 ms**（File Lazy），UFFD 按需分页将单 VM 宿主内存由 **159.7 MiB 压至 9.85 MiB（降低 16.2×）**；4 GiB 模板 XFS `FICLONE` 暂存仅需 **10.22 ms**，10 GiB 稀疏 `Merkle4M` 校验仅需 **32.21 ms**；实机 KVM **6 组强制崩溃故障注入（`DK01–DK06`）6/6 通过**且全部 `exact_cleanup: passed`。
 - **零内核补丁 425.9 Rollouts/min 与崩溃安全 `Promote`（Mode 2）**：基于原生内核 Btrfs COW + Linux Namespace + `sandproof-branchd`，在真实 Python 仓库（`bottlepy/bottle`，206 项单测/胜出分支）`G=64` 并发探索下达到 **425.9 rollouts/min**，单分支来宾 PSS 仅 **0.31 MiB**（含完整 KVM 宿主内存仅 **17.1 MiB/rollout**）——吞吐为调优 MicroVM-per-branch 基线的 **2.38×**、宿主内存低 **12.5×**，吞吐为 Docker 容器沙箱的 **7.5×**；经形式化验证的 `Promote` 将胜出分支晋升至持久 Mode 1 在 `G=64` 下仅引入 **6.3% 均摊开销**，且 `SIGKILL` 下 **100% 0 字节丢失**。
+
+---
+
+## 5 分钟快速上手
+
+安装零第三方重依赖的 Python 3.11+ 统一 CLI、SDK 与原生 stdio MCP 服务（详见 [5 分钟快速上手指南](docs/quickstart.md)）：
+
+```sh
+pip install -e sdk/python
+
+# 1. 检查宿主机 KVM、cgroup v2、XFS prjquota、依赖二进制与 108 字节 Jailer sun_path 预算
+certibox doctor
+
+# 2. 一键初始化本地 mTLS 证书与配置，拉起 Redis + Host + Center
+#    （自动等待 GET /sandproof/readyz 节点健康且模板缓存就绪）
+sudo certibox up --data-dir /var/lib/certibox --template /path/to/template-dir --slots 2 --inbox-sessions 4
+
+# 3. 通过统一 CLI、Python SDK 或原生 stdio MCP 使用
+SB=$(certibox create --template base)
+certibox exec "$SB" -- "uname -a"
+certibox pause "$SB" && certibox resume "$SB"
+
+# 一行接入 Coding Agent（agy / Claude Code / Codex）
+agy mcp add --env "CERTIBOX_URL=http://127.0.0.1:3000" \
+  --env "CERTIBOX_API_KEY=$(cat /var/lib/certibox/run/api.key)" certibox -- certibox mcp
+
+# 4. 零残留停止并校验无遗留进程、挂载与 cgroup
+sudo certibox down --data-dir /var/lib/certibox
+```
+
+```python
+from certibox import CertiBoxClient
+
+client = CertiBoxClient("http://127.0.0.1:3000", api_key=open("/var/lib/certibox/run/api.key").read().strip())
+with client.create(template="base") as sb:
+    sb.write_file("/workspace/state.txt", "persist-ok\n")
+    sb.pause()   # 经 Lean 4 证明的崩溃安全持久化卸载
+    sb.resume()  # 跨管理面 SIGKILL / 重启 0 字节丢数据续跑
+    assert sb.read_file("/workspace/state.txt") == "persist-ok\n"
+```
 
 ---
 
@@ -103,25 +144,25 @@ CertiBox 将全局权威协调与本地宿主执行彻底解耦，且**不假设
 
 CertiBox 通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接将**真实生产 Rust 代码**抽取为 Lean 4.31 并完成内核级证明（[proofs/](proofs/README.md)）。全仓全部性质均经 Lean 4 内核检查：**0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`、0 死绑定 `have _h`**。
 
-### 分 Crate 证明覆盖总览（`integration` `e63ce5f0`：`320 / 320 own_L3`，`318 / 320 eff_L3`）
+### 分 Crate 证明覆盖总览（`322 / 322 own_L3`，`320 / 322 eff_L3`）
 
 | 层次 / 生产 Rust Crate | 非测试 / 总 Rust LoC | 抽取函数 / 抽取 Lean LoC | 手写 Lean 文件 / 行数 | 已证定理 (`L3`) | 核心机器检查保障 |
 |---|---:|---:|---:|---:|---|
-| `sandproof-protocol` (V3) | 3,549 / 5,294 | 33 / 2,199 | 3 / 1,884 | 14 | 代次单调递增、拒 `Version(0)`/`Absent`、Create/Unload/Destroy/Resume 精确观测与清单上界 |
-| `sandproof-center-core` (V1) | 4,238 / 5,838 | 37 / 1,828 | 12 / 2,978 | 45 | 生命周期版本单调、幂等重放、`StateLost` 不可逆、全量状态/配额门禁、续期压缩与时钟域 |
-| `sandproof-center-store` (V2) | 1,668 / 1,922 | 12 / 293 | 4 / 283 | 10 | `BoundedWriter` 帧长防溢出、不确定 CAS 写围栏、重放耐久确认、三步恢复解围栏 |
-| `sandproof-center-service` (V1) | 22,447 / 28,834 | 14 / 701 | 2 / 771 | 14 | 续期检查点路由、Create fail-closed 就绪、Unload 准入/重试、协调与等待轮询分发 |
-| `sandbox-controller-core` (V4) | 16,087 / 30,713 | 392 / 14,281 | 20 / 10,008 | 78 | 完整 `&World` 主状态机（暂停/恢复/销毁/发布/效应/调度/中止/工作流）、全访问门禁、清理与跨层 `Promote` |
-| `sandproof-controller-service` (V5/V8) | 45,229 / 89,194 | 88 / 5,404 | 18 / 3,977 | 66 | 写一次恢复认领、退役 Pin 闭包、`DataDrain` 冻结前排空、4 处 `DeltaBoxGuard`、SQLite 收件箱与协调流 |
-| `sandbox-runtime` (V6) | 11,400 / 30,951 | 47 / 1,869 | 10 / 1,617 | 42 | 快照与 `Merkle4M` 完整性、`RestoreIntent`/`diff_parent` 血统、`TemplateRestorePhase` 严格定序、防 PID 复用与物理退役 |
-| `sandproof-guest-service` (Mode 2) | 12,780 / 61,335 | 9 / 184 | 2 / 216 | 10 | 分支注销后全路由无条件 401（含 `/health`）、常量时间 SHA-512 鉴权、跨分支 PID 信号隔离 |
-| `sandproof-guest-runtime` (Mode 2) | 11,256 / 20,396 | 7 / 164 | 2 / 199 | 5 | `root_fd` 拦截 `.`/`..`、`pid <= i32::MAX`、40 跳绝对与相对符号链接重锚定 |
-| `Models + Contracts + Properties` (V9) | — | — | 14 / 7,613 | 36 | `LC-G1..G4`、有界活性、真实抽取状态机滞步精化、`V9SystemCompositionMaster`、12 边界 TCB 包络与全生命周期可达性见证 |
-| **合计（9 被验 Crate + 顶层总装）** | **128,654 / 274,477** | **639 / 26,923** | **87 / 29,546** | **320 / 320** | **318 条纯 `eff_L3` + 2 条显式 12 边界端到端定理 · 0 `sorry`** |
+| `sandproof-protocol` (V3) | 3,549 / 5,294 | 33 / 2,243 | 3 / 1,884 | 14 | 代次单调递增、拒 `Version(0)`/`Absent`、Create/Unload/Destroy/Resume 精确观测与清单上界 |
+| `sandproof-center-core` (V1) | 4,295 / 6,064 | 37 / 2,007 | 12 / 3,008 | 45 | 生命周期版本单调、幂等重放、`StateLost` 不可逆、全量状态/配额与分拆执行槽恢复门禁、续期压缩 |
+| `sandproof-center-store` (V2) | 1,701 / 2,137 | 12 / 305 | 4 / 283 | 10 | `BoundedWriter` 帧长防溢出、不确定 CAS 写围栏、重放耐久确认、三步恢复解围栏 |
+| `sandproof-center-service` (V1) | 22,465 / 28,856 | 14 / 704 | 2 / 771 | 14 | 续期检查点路由、Create fail-closed 就绪、Unload 准入/重试、协调与等待轮询分发 |
+| `sandbox-controller-core` (V4) | 16,089 / 30,727 | 392 / 14,528 | 20 / 10,008 | 78 | 完整 `&World` 主状态机（暂停/恢复/销毁/发布/效应/调度/中止/工作流）、全访问门禁、清理与跨层 `Promote` |
+| `sandproof-controller-service` (V5/V8) | 45,450 / 89,450 | 90 / 5,850 | 18 / 4,064 | 68 | 写一次恢复认领、退役 Pin 闭包、`DataDrain` 冻结前排空、4 处 `DeltaBoxGuard`、SQLite 收件箱、分拆执行槽与已完成卸载守卫、协调流 |
+| `sandbox-runtime` (V6) | 11,450 / 31,005 | 47 / 1,896 | 10 / 1,617 | 42 | 快照与 `Merkle4M` 完整性、`RestoreIntent`/`diff_parent` 血统、`TemplateRestorePhase` 严格定序、防 PID 复用与物理退役 |
+| `sandproof-guest-service` (Mode 2) | 12,780 / 61,335 | 9 / 190 | 2 / 216 | 10 | 分支注销后全路由无条件 401（含 `/health`）、常量时间 SHA-512 鉴权、跨分支 PID 信号隔离 |
+| `sandproof-guest-runtime` (Mode 2) | 11,256 / 20,396 | 7 / 167 | 2 / 199 | 5 | `root_fd` 拦截 `.`/`..`、`pid <= i32::MAX`、40 跳绝对与相对符号链接重锚定 |
+| `Models + Contracts + Properties` (V9) | — | — | 14 / 7,620 | 36 | `LC-G1..G4`、有界活性、真实抽取状态机滞步精化、`V9SystemCompositionMaster`、12 边界 TCB 包络与全生命周期可达性见证 |
+| **合计（9 被验 Crate + 顶层总装）** | **129,035 / 275,264** | **641 / 27,890** | **87 / 29,670** | **322 / 322** | **320 条纯 `eff_L3` + 2 条显式 12 边界端到端定理 · 0 `sorry`** |
 
-### 对抗式形式化审计捕获的典型真实缺陷
+### 对抗式形式化审计与真机实测捕获的典型真实缺陷
 
-通过对证明规约与外围 Rust 调用点进行对抗审计，共定位并修复 **29 项真实生产 Bug（7 Critical / 13 High / 9 Medium）**（PR #1307 / #1308，补齐 **73 项回归单测**并彻底清零哑参调用）：
+通过对证明规约与外围 Rust 调用点进行对抗审计，共定位并修复 **29 项真实生产 Bug（7 Critical / 13 High / 9 Medium）**（PR #1307 / #1308，补齐 **73 项回归单测**），并在真机长程 Agent 实测中补修 **2 项运行期缺陷**（PR #1323），全部收紧为精确双向证明：
 
 | 编号 | 模块 | 捕获的根因 | 修复前影响 | 修复与验证闭环 |
 |---|---|---|---|---|
@@ -131,6 +172,7 @@ CertiBox 通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接将**真实生
 | **C6–C7** | V4 `controller-core` | `AbortPrepare` 与中止覆盖逻辑硬编码仅允许 `Create`，排除 `Resume` | `Resume` 准备/激活失败或超时触发永久 `Revoking` 死锁 | 统一放开 `Create \| Resume` + `WorkflowEffects` L3 证明 |
 | **H1–H2** | V4/V8 排空 | `spawn_data_relay` 硬编码 `Phase::Running`；Mode 1 跳过排空后二次校验 | `Pausing` 期新 `Exec` 写入与 `FreezeVm` 竞态，危及 `LC-G1` | 传入真实相位并强制 Mode 1 放锁后二次核验 |
 | **H11** | V6 `template_create` | 先激活模板 VM（`resume_vm=true`）再落盘 `restore-intent.json` / `restore-loaded.json` | 崩溃窗口遗留无记录 VM 并破坏首轮 Diff 血统 | 引入严格单调 `TemplateRestorePhase` 状态机并 L3 证明 |
+| **R1–R2** | V1/V5 容量与空闲轮询 | 宿主将空闲保留通道报为 `free.instances`，导致满槽暂停后 `Resume` 永久 429；已完成卸载反复唤醒并使 SQLite 70–85% CPU 空转 | 满槽暂停沙箱永久无法恢复；空闲宿主持续空耗 CPU | 分拆 `free_execution_slots` 并补证 `decide_lifecycle_capacity_slots_exact` 与 `unload_completed_locally_iff`（PR #1323） |
 
 ### 显式、经删除反证的 TCB 边界
 
@@ -152,7 +194,8 @@ CertiBox 不隐藏任何信任假设，所有剩余可信计算基（TCB）分�
 
 | 目录 | 职责 |
 |---|---|
-| [proofs/](proofs/README.md) | 现役 `qedup` v1.0 四空间验证工作区（`Models/`、`Contracts/`、`Units/`、`Properties/`），覆盖 9 个 Rust crate（320/320 `own_L3`） |
+| [proofs/](proofs/README.md) | 现役 `qedup` v1.0 四空间验证工作区（`Models/`、`Contracts/`、`Units/`、`Properties/`），覆盖 9 个 Rust crate（322/322 `own_L3`） |
+| [sdk/python/](sdk/python/) | 零重依赖 Python 3.11+ SDK、统一 `certibox` CLI、本地运维编排（`doctor`/`init`/`up`/`down`/`tls renew`）与 10 工具原生 stdio MCP 服务（位于已验证 Rust TCB 之外） |
 | [crates/center/](crates/center/) | 中心控制面：`core`（V1 生命周期与校验）、`store`（V2 Redis CAS/AOF/围栏）、`service`（V1 调度与协调）、`server`（入口） |
 | [crates/host/](crates/host/) | 宿主栈：`controller/{core,service}`（V4/V5/V8 状态机、SQLite 收件箱、`Promote`、写排空、`DeltaBoxGuard`）、`runtime`（V6 Firecracker/XFS/Merkle4M/物理退役）、`node`、`service`、`server` |
 | [crates/guest/](crates/guest/) | 来宾与 Mode 2 栈：`runtime`（`branch_ns`、`root_fd` 防逃逸）、`service`（`sandproof-branchd` 鉴权与控制面）、`core` |
@@ -165,16 +208,19 @@ CertiBox 不隐藏任何信任假设，所有剩余可信计算基（TCB）分�
 
 ## 快速校验、证明复现与基准测试
 
-### 1. 核心 Rust 与文档检查
+### 1. 核心 Rust、Python SDK 与文档检查
 ```sh
 # 5 个核心 crate（protocol、center-core、center-store、controller-core、controller-service）+ 文档链接/锚点检查
 bash scripts/check-v03-core.sh
+
+# 零重依赖 Python SDK、CLI、运维编排与 stdio MCP 单元测试
+PYTHONPATH=sdk/python bash scripts/python-entry.sh -m unittest discover -s sdk/python/tests -v
 
 # 完整 Linux 功能基线检查（需设置 SANDPROOF_REDIS_SERVER）
 bash scripts/check-function.sh
 ```
 
-### 2. 复现全部 320 条 Lean 4 内核证明（`qedup` v1.0）
+### 2. 复现全部 322 条 Lean 4 内核证明（`qedup` v1.0）
 配置好固定版本的 Lean 4.31、Charon、Aeneas 与 `qedup` v1.0 工具链后（详见 [证明操作流程](docs/proof-workflow.md) 与 [proofs/README.md](proofs/README.md)）：
 ```sh
 qedup sync --json
@@ -199,6 +245,6 @@ sudo python3 benchmarks/sosp_eval/bench_mode1_template_uffd.py --memory-mib 512 
 
 完整设计与工程文档索引见 [文档目录](docs/README.md)：
 
-- [系统架构](docs/ARCHITECTURE.md) · [模块合同](docs/module-contracts.md) · [项目蓝图](docs/project-blueprint.md)
+- [5 分钟快速上手](docs/quickstart.md) · [系统架构](docs/ARCHITECTURE.md) · [模块合同](docs/module-contracts.md) · [项目蓝图](docs/project-blueprint.md)
 - [形式化验证设计](docs/formal-verification-design.md) · [证明覆盖与钉住清单](docs/proof-coverage.md#current-status) · [证明操作流程](docs/proof-workflow.md)
 - [系统验收清单（KVM & Terminal-Bench）](docs/testing-plan.md) · [CI 运行环境](docs/ci.md) · [开发指南](CONTRIBUTING.md)

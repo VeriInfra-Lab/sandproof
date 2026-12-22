@@ -9,7 +9,7 @@ import random
 import struct
 import threading
 import time
-from typing import Any, Callable, TypeVar
+from typing import Any, Callable, Iterable, TypeVar
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -164,9 +164,16 @@ class NodeReadyStatus:
     free: ResourceSnapshot
     free_execution_slots: int
     limit: ResourceSnapshot
+    templates: list[str] | None = None
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> NodeReadyStatus:
+        raw_templates = data.get("templates")
+        templates: list[str] | None = None
+        if raw_templates is not None:
+            if not isinstance(raw_templates, list):
+                raise TypeError("node.templates must be a list of strings")
+            templates = [str(item) for item in raw_templates]
         return cls(
             node_id=str(data["node_id"]),
             node_generation=int(data["node_generation"]),
@@ -178,10 +185,11 @@ class NodeReadyStatus:
             free=ResourceSnapshot.from_dict(data["free"]),
             free_execution_slots=int(data["free_execution_slots"]),
             limit=ResourceSnapshot.from_dict(data["limit"]),
+            templates=templates,
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        result: dict[str, Any] = {
             "node_id": self.node_id,
             "node_generation": self.node_generation,
             "role": self.role,
@@ -193,6 +201,9 @@ class NodeReadyStatus:
             "free_execution_slots": self.free_execution_slots,
             "limit": self.limit.to_dict(),
         }
+        if self.templates is not None:
+            result["templates"] = list(self.templates)
+        return result
 
 
 @dataclass(frozen=True)
@@ -259,6 +270,29 @@ class ReadyStatus:
             "nodes": [n.to_dict() for n in self.nodes],
             "sandboxes": self.sandboxes.to_dict(),
         }
+
+    def has_templates(self, required: Iterable[str]) -> bool:
+        """Return True iff every required template revision is cached on a ready runtime node.
+
+        If ``required`` is empty, returns ``self.ready``.
+        For backwards compatibility with older servers that omit ``nodes[].templates``,
+        returns ``self.ready`` when no node includes a ``templates`` list.
+        """
+        req = {str(r) for r in required if r}
+        if not req:
+            return self.ready
+        if not self.ready:
+            return False
+        if not any(node.templates is not None for node in self.nodes):
+            return True
+        return any(
+            node.healthy
+            and node.role == "runtime"
+            and node.mode == "accepting"
+            and node.templates is not None
+            and req.issubset(node.templates)
+            for node in self.nodes
+        )
 
 
 @dataclass(frozen=True)

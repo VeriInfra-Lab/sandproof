@@ -47,6 +47,7 @@ pub(crate) struct ReadyzNode {
     pub(crate) free: Resources,
     pub(crate) free_execution_slots: u64,
     pub(crate) limit: Resources,
+    pub(crate) templates: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
@@ -79,18 +80,27 @@ fn project(state: &CenterState, observed_at_ms: u64) -> ReadyzResponse {
     let nodes: Vec<ReadyzNode> = state
         .nodes()
         .iter()
-        .map(|node| ReadyzNode {
-            node_id: node.identity.node_id.as_str().to_owned(),
-            node_generation: node.identity.node_generation.get(),
-            role: node.role,
-            mode: node.mode,
-            healthy: node.healthy_until_ms > observed_at_ms
-                && matches!(node.mode, NodeMode::Accepting | NodeMode::Draining),
-            healthy_until_ms: node.healthy_until_ms,
-            retention_slots: node.retention_slots,
-            free: node.free,
-            free_execution_slots: node.effective_free_execution_slots(),
-            limit: node.limit,
+        .map(|node| {
+            let mut templates: Vec<String> = node
+                .templates
+                .iter()
+                .map(|template| template.revision.as_str().to_owned())
+                .collect();
+            templates.sort();
+            ReadyzNode {
+                node_id: node.identity.node_id.as_str().to_owned(),
+                node_generation: node.identity.node_generation.get(),
+                role: node.role,
+                mode: node.mode,
+                healthy: node.healthy_until_ms > observed_at_ms
+                    && matches!(node.mode, NodeMode::Accepting | NodeMode::Draining),
+                healthy_until_ms: node.healthy_until_ms,
+                retention_slots: node.retention_slots,
+                free: node.free,
+                free_execution_slots: node.effective_free_execution_slots(),
+                limit: node.limit,
+                templates,
+            }
         })
         .collect();
     let ready = state.nodes().iter().any(|node| {
@@ -203,7 +213,12 @@ mod tests {
 
     const SECRET: &str = "readyz-test-api-key-00000000000000000000000";
 
-    fn sample_state(healthy_until_ms: u64, free: Resources, free_exec: Option<u64>) -> CenterState {
+    fn sample_state_with_templates(
+        healthy_until_ms: u64,
+        free: Resources,
+        free_exec: Option<u64>,
+        templates: Vec<AvailableTemplate>,
+    ) -> CenterState {
         let deployment: sandproof_protocol::DeploymentId = "dep-readyz".try_into().unwrap();
         let limit = Resources {
             instances: 1,
@@ -235,10 +250,7 @@ mod tests {
                 healthy_until_ms,
                 free,
                 free_execution_slots: free_exec,
-                templates: vec![AvailableTemplate {
-                    revision: "rev-1".try_into().unwrap(),
-                    digest: [1; 32],
-                }],
+                templates,
                 protocol_version: INTERNAL_PROTOCOL_VERSION,
             }],
             vec![TenantBudget {
@@ -255,6 +267,18 @@ mod tests {
             }],
         )
         .unwrap()
+    }
+
+    fn sample_state(healthy_until_ms: u64, free: Resources, free_exec: Option<u64>) -> CenterState {
+        sample_state_with_templates(
+            healthy_until_ms,
+            free,
+            free_exec,
+            vec![AvailableTemplate {
+                revision: "rev-1".try_into().unwrap(),
+                digest: [1; 32],
+            }],
+        )
     }
 
     #[tokio::test]
@@ -338,8 +362,84 @@ mod tests {
         assert_eq!(body["nodes"][0]["healthy"], true);
         assert_eq!(body["nodes"][0]["free"]["instances"], 0);
         assert_eq!(body["nodes"][0]["free_execution_slots"], 1);
+        assert_eq!(body["nodes"][0]["templates"], serde_json::json!(["rev-1"]));
         assert_eq!(body["sandboxes"]["active"], 0);
         assert_eq!(body["sandboxes"]["total_retained"], 0);
+    }
+
+    #[tokio::test]
+    async fn readyz_reports_sorted_cached_templates_and_empty_when_unsynced() {
+        let unsorted = sample_state_with_templates(
+            5000,
+            Resources::ZERO,
+            Some(1),
+            vec![
+                AvailableTemplate {
+                    revision: "rev-b".try_into().unwrap(),
+                    digest: [2; 32],
+                },
+                AvailableTemplate {
+                    revision: "rev-a".try_into().unwrap(),
+                    digest: [1; 32],
+                },
+            ],
+        );
+        let app = router(
+            vec![ApiCredential {
+                tenant: "1".into(),
+                secret: SECRET.into(),
+            }],
+            Arc::new(RequestAdmission::default()),
+            Arc::new(move || Ok((unsorted.clone(), 4000))),
+        );
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/sandproof/readyz")
+                    .header("x-api-key", SECRET)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 4096).await.unwrap())
+                .unwrap();
+        assert_eq!(body["ready"], true);
+        assert_eq!(
+            body["nodes"][0]["templates"],
+            serde_json::json!(["rev-a", "rev-b"])
+        );
+
+        let unsynced = sample_state_with_templates(5000, Resources::ZERO, Some(1), vec![]);
+        let app_empty = router(
+            vec![ApiCredential {
+                tenant: "1".into(),
+                secret: SECRET.into(),
+            }],
+            Arc::new(RequestAdmission::default()),
+            Arc::new(move || Ok((unsynced.clone(), 4000))),
+        );
+        let empty_resp = app_empty
+            .oneshot(
+                Request::builder()
+                    .uri("/sandproof/readyz")
+                    .header("x-api-key", SECRET)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+        let empty_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(empty_resp.into_body(), 4096)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(empty_body["ready"], true);
+        assert_eq!(empty_body["nodes"][0]["templates"], serde_json::json!([]));
     }
 
     #[tokio::test]

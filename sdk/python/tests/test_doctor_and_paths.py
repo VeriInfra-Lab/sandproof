@@ -663,6 +663,106 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             self.assertTrue(res2["residue"]["clean"])
             self.assertEqual(res2["residue"]["leftover_cgroups"], [])
 
+    def test_up_deployment_waits_for_expected_templates_and_defaults_90s(self):
+        from certibox.ops import up_deployment
+        from certibox.protocol import NodeReadyStatus, ReadyStatus, ResourceSnapshot, SandboxCounts
+
+        self.assertEqual(build_parser().parse_args(["up"]).timeout, 90.0)
+
+        def _mk_ready(templates: list[str] | None) -> ReadyStatus:
+            res = ResourceSnapshot(instances=1, cpu=1, memory_bytes=1024, disk_bytes=2048)
+            return ReadyStatus(
+                ready=True,
+                observed_at_ms=1000,
+                nodes=[
+                    NodeReadyStatus(
+                        node_id="host-1",
+                        node_generation=1,
+                        role="runtime",
+                        mode="accepting",
+                        healthy=True,
+                        healthy_until_ms=5000,
+                        retention_slots=1,
+                        free=res,
+                        free_execution_slots=1,
+                        limit=res,
+                        templates=templates,
+                    )
+                ],
+                sandboxes=SandboxCounts(0, 0, 0, 0, 0, 0, 0),
+            )
+
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb-up-") as tmp:
+            tmp_path = Path(tmp)
+            tpl_dir = tmp_path / "tpl"
+            tpl_dir.mkdir()
+            (tpl_dir / "kernel").write_bytes(b"k" * 4096)
+            (tpl_dir / "rootfs.ext4").write_bytes(b"r" * 8192)
+            state_dir = tmp_path / "st"
+
+            with mock.patch.dict(os.environ, {"CERTIBOX_ALIAS_ROOT": str(tmp_path / "a")}):
+                meta = init_deployment(
+                    state_dir,
+                    template_dir=tpl_dir,
+                    firecracker=Path("/usr/bin/firecracker"),
+                    prefer_bind_mount=False,
+                )
+            # Mark initialized so up_deployment only exercises spawn + readyz wait.
+            meta["initialized_services"] = True
+            Path(state_dir / "run" / "deployment.json").write_text(
+                json.dumps(meta, indent=2), encoding="utf-8"
+            )
+
+            class _FakeProc:
+                def __init__(self, pid: int):
+                    self.pid = pid
+
+                def poll(self):
+                    return None
+
+            pids_iter = iter([10001, 10002, 10003, 10004, 10005, 10006])
+            ready_responses = iter([_mk_ready([]), _mk_ready([]), _mk_ready(["base-r1"])])
+
+            with (
+                mock.patch("certibox.ops.subprocess.Popen", side_effect=lambda *a, **kw: _FakeProc(next(pids_iter))),
+                mock.patch("certibox.ops._wait_redis_pong"),
+                mock.patch("certibox.ops._pid_alive", return_value=False),
+                mock.patch("certibox.ops._stop_pid"),
+                mock.patch("certibox.ops.time.sleep"),
+                mock.patch("certibox.ops.CertiBoxClient.readyz", side_effect=lambda *a, **kw: next(ready_responses)),
+            ):
+                res = up_deployment(
+                    state_dir,
+                    wait_ready_timeout=5.0,
+                    redis_bin="/bin/true",
+                    host_bin="/bin/true",
+                    center_bin="/bin/true",
+                )
+            self.assertEqual(res["readyz"]["nodes"][0]["templates"], ["base-r1"])
+
+            # If nodes stay healthy but never cache expected templates, OpsError names missing revision.
+            (state_dir / "run" / "state.json").unlink()
+            monotonic_vals = iter([0.0, 0.1, 0.2, 10.0])
+            with (
+                mock.patch("certibox.ops.subprocess.Popen", side_effect=lambda *a, **kw: _FakeProc(next(pids_iter))),
+                mock.patch("certibox.ops._wait_redis_pong"),
+                mock.patch("certibox.ops._pid_alive", return_value=False),
+                mock.patch("certibox.ops._stop_pid"),
+                mock.patch("certibox.ops.time.sleep"),
+                mock.patch("certibox.ops.time.monotonic", side_effect=lambda: next(monotonic_vals)),
+                mock.patch("certibox.ops.CertiBoxClient.readyz", return_value=_mk_ready([])),
+            ):
+                with self.assertRaises(OpsError) as ctx:
+                    up_deployment(
+                        state_dir,
+                        wait_ready_timeout=1.0,
+                        redis_bin="/bin/true",
+                        host_bin="/bin/true",
+                        center_bin="/bin/true",
+                    )
+            self.assertIn("base-r1", str(ctx.exception))
+            self.assertIn("not cached", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
