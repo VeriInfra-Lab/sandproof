@@ -1,4 +1,4 @@
-# CertiBox
+# VeriNest
 
 **English** · [简体中文](README.zh-CN.md)
 
@@ -7,7 +7,7 @@
 [![Mode 1 KVM](https://img.shields.io/badge/Mode%201%20Launch-94.7%20ms%20(33x%20vs%20Cold)-6f42c1)](#experimental-evaluation)
 [![Mode 2 Rollouts](https://img.shields.io/badge/Mode%202%20Density-425.9%20rollouts%2Fmin%20%C2%B7%200.31%20MiB-d97706)](#experimental-evaluation)
 
-**CertiBox** is a formally verified, crash-resilient dual-mode sandbox system built in **Rust** and **Lean 4** for long-running AI agents, RL rollout exploration, and stateful compute workloads. It eliminates the classic trade-off between **heavy MicroVMs** (slow startup, high memory footprint, or fragile pause/resume control planes) and **lightweight containers** (weak isolation and lost in-memory state on crash) by unifying **crash-safe stateful MicroVMs (Mode 1)** and **zero-kernel-patch high-density branching (Mode 2)** under a single machine-checked control plane and verified cross-layer **`Promote`** protocol.
+**VeriNest** is a formally verified, crash-resilient dual-mode sandbox system built in **Rust** and **Lean 4** for long-running AI agents, RL rollout exploration, and stateful compute workloads. It eliminates the classic trade-off between **heavy MicroVMs** (slow startup, high memory footprint, or fragile pause/resume control planes) and **lightweight containers** (weak isolation and lost in-memory state on crash) by unifying **crash-safe stateful MicroVMs (Mode 1)** and **zero-kernel-patch high-density branching (Mode 2)** under a single machine-checked control plane and verified cross-layer **`Promote`** protocol.
 
 ---
 
@@ -16,7 +16,7 @@
 - **322 / 322 `L3:KernelProved` Theorems Across 9 Production Rust Crates**: Real production Rust code (**641 functions / 27,890 extracted Lean LoC**) is extracted via **Charon + Aeneas** orchestrated by **`qedup` v1.0** and checked by the Lean 4.31 kernel (**87 hand-written Lean files / 29,670 LoC**, **0 `sorry`**, **0 `admit`**, **0 `native_decide`**, **0 unregistered axioms**, **0 Rust placeholder boundaries**, **0 dead bindings**).
 - **Genuine Refinement, Bounded Liveness & Closed Reachability**: Top-level proofs establish `LC-G1..G4` (state continuity, unique execution authority, safe material retention, absorbing destroy), bounded transition-state liveness, genuine stuttering refinement directly driving extracted Rust transitions (with explicit `crash` + `recover` + `Promote`), and a machine-checked full-lifecycle reachability witness (`V9EndToEndReachabilityWitness`).
 - **31 Real Production Bugs Caught & Eliminated**: Adversarial verification across both proof specs and outer Rust call sites uncovered **29 bugs (7 Critical, 13 High, 9 Medium)** (PR #1307/#1308, **73 regression tests**), and live long-running agent execution caught **2 more operational bugs** (PR #1323: full-lane paused `Resume` 429 deadlock and idle-paused SQLite spin)—all **31/31 fixed** with regression tests and tightened bidirectional `↔` Lean 4 contracts.
-- **Zero-Dependency Python SDK, Unified CLI & Native stdio MCP (`sdk/python/`)**: Built completely outside the verified Rust TCB (zero TCB expansion), `certibox` ships `doctor`/`init`/`up`/`down`/`tls renew`, a zero-dep Python 3.11+ client for Mode 1 + Mode 2 + `Promote`, and a 10-tool stdio MCP server for coding agents (`agy`, Claude Code, Codex, Cursor).
+- **Zero-Dependency Python SDK, Unified CLI & Native stdio MCP (`sdk/python/`)**: Built completely outside the verified Rust TCB (zero TCB expansion), `verinest` ships `doctor`/`init`/`up`/`down`/`tls renew`, a zero-dep Python 3.11+ client for Mode 1 + Mode 2 + `Promote`, and a 10-tool stdio MCP server for coding agents (`agy`, Claude Code, Codex, Cursor).
 - **33.0× Faster MicroVM Launch & 0-Byte Crash Loss (Mode 1)**: `TemplateSnapshotCreate` on XFS drops 2 GiB Firecracker launch from **3,121.5 ms → 94.7 ms** (File Lazy) and cuts host RAM from **159.7 MiB → 9.85 MiB** under UFFD demand paging (**16.2× reduction**), stages 4 GiB XFS `FICLONE` bundles in **10.22 ms**, verifies 10 GiB sparse `Merkle4M` snapshots in **32.21 ms**, and passes **6/6 live KVM crash-fault groups (`DK01–DK06`)** with **0-byte loss** and exact resource cleanup.
 - **425.9 Rollouts/min on Stock Linux Kernels + Verified `Promote` (Mode 2)**: Btrfs copy-on-write + Linux namespaces + `sandproof-branchd` runs **64 concurrent rollouts** on a real Python repository (`bottlepy/bottle`, 206 tests/winner) at **0.31 MiB/rollout** guest PSS (**17.1 MiB/rollout** incl. full KVM host RAM)—**2.38× higher throughput** and **12.5× lower host RAM** than tuned MicroVM-per-branch baselines, and **7.5× faster** than Docker-based sandboxes—while crash-safe `Promote` to durable Mode 1 adds only **6.3% amortized overhead** at `G=64` with **100% 0-byte loss under `SIGKILL`**.
 
@@ -30,29 +30,29 @@ Install the zero-dependency Python 3.11+ CLI, SDK, and stdio MCP server ([full q
 pip install -e sdk/python
 
 # 1. Check host KVM, cgroup v2, XFS prjquota, binaries, and 108-byte Jailer sun_path budget
-certibox doctor
+verinest doctor
 
 # 2. Initialize local mTLS certs/configs and start Redis + Host + Center
 #    (waits until GET /sandproof/readyz reports healthy nodes with cached templates)
-sudo certibox up --data-dir /var/lib/certibox --template /path/to/template-dir --slots 2 --inbox-sessions 4
+sudo verinest up --data-dir /var/lib/verinest --template /path/to/template-dir --slots 2 --inbox-sessions 4
 
 # 3. Use via CLI, Python SDK, or native stdio MCP for coding agents
-SB=$(certibox create --template base)
-certibox exec "$SB" -- "uname -a"
-certibox pause "$SB" && certibox resume "$SB"
+SB=$(verinest create --template base)
+verinest exec "$SB" -- "uname -a"
+verinest pause "$SB" && verinest resume "$SB"
 
 # Connect coding agents (agy / Claude Code / Codex) via native stdio MCP
-agy mcp add --env "CERTIBOX_URL=http://127.0.0.1:3000" \
-  --env "CERTIBOX_API_KEY=$(cat /var/lib/certibox/run/api.key)" certibox -- certibox mcp
+agy mcp add --env "VERINEST_URL=http://127.0.0.1:3000" \
+  --env "VERINEST_API_KEY=$(cat /var/lib/verinest/run/api.key)" verinest -- verinest mcp
 
 # 4. Stop cleanly and verify zero leftover processes, mounts, or cgroups
-sudo certibox down --data-dir /var/lib/certibox
+sudo verinest down --data-dir /var/lib/verinest
 ```
 
 ```python
-from certibox import CertiBoxClient
+from verinest import VeriNestClient
 
-client = CertiBoxClient("http://127.0.0.1:3000", api_key=open("/var/lib/certibox/run/api.key").read().strip())
+client = VeriNestClient("http://127.0.0.1:3000", api_key=open("/var/lib/verinest/run/api.key").read().strip())
 with client.create(template="base") as sb:
     sb.write_file("/workspace/state.txt", "persist-ok\n")
     sb.pause()   # Lean-verified crash-safe unload
@@ -64,7 +64,9 @@ with client.create(template="base") as sb:
 
 ## Core Architecture
 
-CertiBox decouples global coordination from host execution without assuming any cross-layer atomic transaction across Redis, SQLite, XFS/Btrfs snapshots, and Firecracker:
+> **Naming note:** Underlying Rust crates and binaries retain their original `sandproof-*` engine identifiers to keep formally verified Lean 4 extraction symbols and pinned proof manifests stable.
+
+VeriNest decouples global coordination from host execution without assuming any cross-layer atomic transaction across Redis, SQLite, XFS/Btrfs snapshots, and Firecracker:
 
 ```text
                        ┌────────────────────────────────────────────┐
@@ -113,11 +115,11 @@ All experiments below were measured on the same bare-metal KVM testbed (`msra`: 
 | Configuration (`msra`, `/e2` XFS, 4 MiB dirty RAM) | Create P50 | Cycle-0 Diff Pause P50 | Resume P50 | Per-VM Host RSS | Crash Loss |
 |---|---:|---:|---:|---:|---:|
 | Firecracker Cold Boot (512 MiB / 2 vCPU) | 3,110.3 ms | — | — | 124.23 MiB | 0 B |
-| **CertiBox Mode 1 — File Lazy (512 MiB)** | **110.8 ms** *(28.1×)* | **204.9 ms** | **146.8 ms** | **26.79 MiB** | **0 B** |
-| **CertiBox Mode 1 — UFFD Lazy (512 MiB)** | **152.5 ms** *(20.4×)* | **402.0 ms** | **189.1 ms** | **9.90 MiB** *(12.5×↓)* | **0 B** |
+| **VeriNest Mode 1 — File Lazy (512 MiB)** | **110.8 ms** *(28.1×)* | **204.9 ms** | **146.8 ms** | **26.79 MiB** | **0 B** |
+| **VeriNest Mode 1 — UFFD Lazy (512 MiB)** | **152.5 ms** *(20.4×)* | **402.0 ms** | **189.1 ms** | **9.90 MiB** *(12.5×↓)* | **0 B** |
 | Firecracker Cold Boot (2048 MiB / 2 vCPU) | 3,121.5 ms | — | — | 159.73 MiB | 0 B |
-| **CertiBox Mode 1 — File Lazy (2048 MiB)** | **94.7 ms** *(33.0×)* | **196.4 ms** | **143.1 ms** | **26.52 MiB** *(6.0×↓)* | **0 B** |
-| **CertiBox Mode 1 — UFFD Lazy (2048 MiB)** | **156.6 ms** *(19.9×)* | **464.4 ms** | **250.7 ms** | **9.85 MiB** *(16.2×↓)* | **0 B** |
+| **VeriNest Mode 1 — File Lazy (2048 MiB)** | **94.7 ms** *(33.0×)* | **196.4 ms** | **143.1 ms** | **26.52 MiB** *(6.0×↓)* | **0 B** |
+| **VeriNest Mode 1 — UFFD Lazy (2048 MiB)** | **156.6 ms** *(19.9×)* | **464.4 ms** | **250.7 ms** | **9.85 MiB** *(16.2×↓)* | **0 B** |
 
 Additional real-machine measurements on `e63ce5f0`:
 - **XFS `FICLONE` Template Staging (2 GiB mem + 2 GiB rootfs + 4 MiB state, `--release`)**: **10.22 ms** (`template_create` 5/5 pass).
@@ -131,9 +133,9 @@ Measured on `msra` running a real multi-turn code-repair + rollback workload (`b
 
 | System (Same-Machine `msra` Evaluation) | Rollouts / min (`G=64`) | Mid-Ckpt P50 | Rollback P50 | Host RAM / Rollout | Crash Durability (`SIGKILL` while Paused) |
 |---|---:|---:|---:|---:|---|
-| **CertiBox Mode 2 (Btrfs + `branchd` in KVM)** | **425.9** *(35.5 turns/s)* | **32.3 ms** | **83.0 ms** | **17.1 MiB** *(0.31 MiB guest PSS)* | Speculative tier (isolated inside KVM) |
-| **CertiBox Mode 2 + Verified `Promote` (Warm)** | **399.2** *(6.3% overhead)* | **32.3 ms** | **83.0 ms** | **17.9 MiB** | **0 B loss** (100% 206/206 pass; 133.4 ms recover) |
-| CertiBox Mode 1 (512 MiB MicroVM / branch) | 66.9 | 5,730.3 ms | 993.0 ms | 86.9 MiB | **0 B loss** (formally verified + DK01–DK06) |
+| **VeriNest Mode 2 (Btrfs + `branchd` in KVM)** | **425.9** *(35.5 turns/s)* | **32.3 ms** | **83.0 ms** | **17.1 MiB** *(0.31 MiB guest PSS)* | Speculative tier (isolated inside KVM) |
+| **VeriNest Mode 2 + Verified `Promote` (Warm)** | **399.2** *(6.3% overhead)* | **32.3 ms** | **83.0 ms** | **17.9 MiB** | **0 B loss** (100% 206/206 pass; 133.4 ms recover) |
+| VeriNest Mode 1 (512 MiB MicroVM / branch) | 66.9 | 5,730.3 ms | 993.0 ms | 86.9 MiB | **0 B loss** (formally verified + DK01–DK06) |
 | E2B Embed (Firecracker v1.17 + UFFD, tuned) | 179.1 | 3,557.6 ms | 439.4 ms | 213.9 MiB *(13.7 GiB total)* | No management-plane crash durability proof |
 | OpenSandbox (Docker + `execd` v1.3.0) | 56.9 | — | 14,687.5 ms | 10.9 MiB *(container cgroup)* | **`FAIL_STATE_LOST_ON_SIGKILL`** (`SANDBOX_NOT_PAUSED`) |
 
@@ -143,7 +145,7 @@ Measured on `msra` running a real multi-turn code-repair + rollback workload (`b
 
 ## Machine-Checked Formal Verification
 
-CertiBox extracts **real production Rust code** into Lean 4.31 via **Charon + Aeneas** managed by **`qedup` v1.0** ([proofs/](proofs/README.md)). Every property is checked by the Lean 4 kernel with **0 `sorry`, 0 `admit`, 0 `native_decide`, 0 unregistered axioms, and 0 `have _h` dead bindings**.
+VeriNest extracts **real production Rust code** into Lean 4.31 via **Charon + Aeneas** managed by **`qedup` v1.0** ([proofs/](proofs/README.md)). Every property is checked by the Lean 4 kernel with **0 `sorry`, 0 `admit`, 0 `native_decide`, 0 unregistered axioms, and 0 `have _h` dead bindings**.
 
 ### Per-Crate Verification Coverage (`322 / 322 own_L3`, `320 / 322 eff_L3`)
 
@@ -177,7 +179,7 @@ Auditing both formal specifications and outer Rust call sites uncovered **29 rea
 
 ### Explicit, Deletion-Verified TCB Envelope
 
-CertiBox tracks every remaining assumption transparently instead of hiding it behind unverified axioms:
+VeriNest tracks every remaining assumption transparently instead of hiding it behind unverified axioms:
 
 1. **Formal External Primitives (12 `@[qedup.boundary]` contracts, 0 Rust code placeholders)**: Defined in `proofs/Contracts/` and composed in [EndToEndTcbEnvelope.lean](proofs/Properties/EndToEndTcbEnvelope.lean). Mechanical deletion testing on `ning` confirmed **12 / 12 load-bearing** (removing any single contract causes Lean 4 compilation failure):
    - **Mode 1 Host/VMM/FS/Crypto (`S-C1..S-C6`, 6)**: Firecracker freeze/restore/stop, Linux `unlinkat`/signals, filesystem atomicity, SHA-256/SHA-512 collision resistance.
@@ -196,7 +198,7 @@ Exact commit bindings, pinned `qedup` manifests, and real-machine evidence are m
 | Directory | Role |
 |---|---|
 | [proofs/](proofs/README.md) | Active `qedup` v1.0 four-space verification workspace (`Models/`, `Contracts/`, `Units/`, `Properties/`) covering 9 Rust crates (322/322 `own_L3`) |
-| [sdk/python/](sdk/python/) | Zero-dependency Python 3.11+ SDK, unified `certibox` CLI, local ops helper (`doctor`/`init`/`up`/`down`/`tls renew`), and native 10-tool stdio MCP server (outside verified Rust TCB) |
+| [sdk/python/](sdk/python/) | Zero-dependency Python 3.11+ SDK, unified `verinest` CLI, local ops helper (`doctor`/`init`/`up`/`down`/`tls renew`), and native 10-tool stdio MCP server (outside verified Rust TCB) |
 | [crates/center/](crates/center/) | Control plane: `core` (V1 lifecycle & validity), `store` (V2 Redis CAS/AOF/fencing), `service` (V1 dispatch/reconcile), `server` (binary) |
 | [crates/host/](crates/host/) | Host stack: `controller/{core,service}` (V4/V5/V8 state machine, SQLite inbox, `Promote`, write drain, `DeltaBoxGuard`), `runtime` (V6 Firecracker/XFS/Merkle4M/retirement), `node`, `service`, `server` |
 | [crates/guest/](crates/guest/) | Guest & Mode 2 stack: `runtime` (`branch_ns`, `root_fd` containment), `service` (`sandproof-branchd` auth/HTTP/control plane), `core` |

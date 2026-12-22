@@ -1,4 +1,4 @@
-"""High-level CertiBox Python client for Mode 1 lifecycle & Mode 2 speculative branching."""
+"""High-level VeriNest Python client for Mode 1 lifecycle & Mode 2 speculative branching."""
 
 from __future__ import annotations
 
@@ -13,13 +13,13 @@ from .protocol import (
     CHECKPOINT_PROTOCOL_VERSION,
     LIFECYCLE_PREFIX,
     READYZ_PATH,
-    CertiBoxAuthError,
-    CertiBoxCapacityError,
-    CertiBoxError,
-    CertiBoxExecError,
-    CertiBoxNotFoundError,
-    CertiBoxProtocolError,
-    CertiBoxUnsupportedError,
+    VeriNestAuthError,
+    VeriNestCapacityError,
+    VeriNestError,
+    VeriNestExecError,
+    VeriNestNotFoundError,
+    VeriNestProtocolError,
+    VeriNestUnsupportedError,
     ExecResult,
     HttpTransport,
     OperationKey,
@@ -69,11 +69,11 @@ class PromoteResult:
 
 
 class Sandbox:
-    """Handle to a CertiBox sandbox supporting Mode 1 lifecycle and data plane ops."""
+    """Handle to a VeriNest sandbox supporting Mode 1 lifecycle and data plane ops."""
 
     def __init__(
         self,
-        client: CertiBoxClient,
+        client: VeriNestClient,
         *,
         sandbox_id: str,
         template_id: str = "",
@@ -107,7 +107,7 @@ class Sandbox:
         if self.phase not in ("cleaned", "terminating"):
             try:
                 self.destroy()
-            except CertiBoxNotFoundError:
+            except VeriNestNotFoundError:
                 pass
 
     def _ensure_data_token(self) -> str:
@@ -118,7 +118,7 @@ class Sandbox:
             renew=self.sandbox_id.startswith("branch-"),
         )
         if not refreshed.envd_access_token:
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 f"sandbox {self.sandbox_id!r} has no active envdAccessToken "
                 f"(current phase={refreshed.phase!r}); resume it first"
             )
@@ -177,13 +177,13 @@ class Sandbox:
             timeout=timeout,
         )
         if status != 200:
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 f"unexpected HTTP {status} from /process.Process/Start",
                 status_code=status,
             )
         result = parse_process_start_stream(raw)
         if check and result.exit_code != 0:
-            raise CertiBoxExecError(
+            raise VeriNestExecError(
                 f"command exited with status {result.exit_code}: {result.stderr.strip() or command}",
                 exit_code=result.exit_code,
                 stdout=result.stdout,
@@ -214,7 +214,7 @@ class Sandbox:
             timeout=timeout,
         )
         if status != 200:
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 f"unexpected HTTP {status} reading file {path!r}",
                 status_code=status,
             )
@@ -249,7 +249,7 @@ class Sandbox:
             timeout=timeout,
         )
         if status != 200:
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 f"unexpected HTTP {status} writing file {path!r}",
                 status_code=status,
             )
@@ -373,7 +373,7 @@ class Sandbox:
             connect_branches=connect,
         )
         if not batch.branches:
-            raise CertiBoxProtocolError("branch batch returned no branches")
+            raise VeriNestProtocolError("branch batch returned no branches")
         return batch.branches[0]
 
     def to_dict(self) -> dict[str, Any]:
@@ -393,7 +393,7 @@ class BranchHandle(Sandbox):
 
     def __init__(
         self,
-        client: CertiBoxClient,
+        client: VeriNestClient,
         *,
         sandbox_id: str,
         parent_id: str,
@@ -456,7 +456,7 @@ class SpeculativeBatch:
 
     def __init__(
         self,
-        client: CertiBoxClient,
+        client: VeriNestClient,
         *,
         parent_id: str,
         operation: OperationKey,
@@ -496,7 +496,7 @@ class SpeculativeBatch:
         for branch in self.branches:
             if branch.sandbox_id == branch_id:
                 return branch
-        raise CertiBoxNotFoundError(
+        raise VeriNestNotFoundError(
             f"branch {branch_id!r} does not belong to batch {self.batch_id!r}"
         )
 
@@ -518,20 +518,20 @@ class SpeculativeBatch:
         - When ``restore_parent=True``, saves a persistent checkpoint from
           ``winner`` and restores ``parent_target`` via
           ``POST /sandproof/lifecycle/checkpoint-operations`` (raising
-          :class:`CertiBoxUnsupportedError` if the server does not enable the
+          :class:`VeriNestUnsupportedError` if the server does not enable the
           checkpoint extension).
         """
         winner_id = winner.sandbox_id if isinstance(winner, BranchHandle) else str(winner)
         chosen = self.get(winner_id)
         if chosen.closed:
-            raise CertiBoxError(f"cannot promote already closed branch {winner_id!r}")
+            raise VeriNestError(f"cannot promote already closed branch {winner_id!r}")
 
         saved_checkpoint: dict[str, Any] | None = None
         restored_parent: dict[str, Any] | None = None
 
         if restore_parent:
             if chosen.target_precondition is None or parent_target is None:
-                raise CertiBoxUnsupportedError(
+                raise VeriNestUnsupportedError(
                     "restore_parent=True requires checkpoint target preconditions for both "
                     "winner and parent (requires server checkpoint_save extension)"
                 )
@@ -571,7 +571,7 @@ class SpeculativeBatch:
                 continue
             try:
                 branch.close()
-            except CertiBoxNotFoundError:
+            except VeriNestNotFoundError:
                 branch.closed = True
             closed.append(branch.sandbox_id)
         return closed
@@ -595,7 +595,7 @@ class SpeculativeBatch:
         }
 
 
-class CertiBoxClient:
+class VeriNestClient:
     """Official stdlib-only client for ``sandproof-center`` management, lifecycle, and envd APIs."""
 
     def __init__(
@@ -612,6 +612,7 @@ class CertiBoxClient:
     ) -> None:
         resolved_url = (
             base_url
+            or os.environ.get("VERINEST_URL")
             or os.environ.get("CERTIBOX_URL")
             or os.environ.get("SANDPROOF_URL")
             or DEFAULT_BASE_URL
@@ -620,7 +621,8 @@ class CertiBoxClient:
             api_key
             if api_key is not None
             else (
-                os.environ.get("CERTIBOX_API_KEY")
+                os.environ.get("VERINEST_API_KEY")
+                or os.environ.get("CERTIBOX_API_KEY")
                 or os.environ.get("SANDPROOF_API_KEY")
                 or ""
             )
@@ -640,8 +642,8 @@ class CertiBoxClient:
 
     def _mgmt_headers(self) -> dict[str, str]:
         if not self.api_key:
-            raise CertiBoxAuthError(
-                "missing API key: pass api_key=... or set CERTIBOX_API_KEY / SANDPROOF_API_KEY"
+            raise VeriNestAuthError(
+                "missing API key: pass api_key=... or set VERINEST_API_KEY / SANDPROOF_API_KEY"
             )
         return {"X-API-Key": self.api_key}
 
@@ -676,8 +678,8 @@ class CertiBoxClient:
                 idempotent=True,
                 expected_statuses=(200,),
             )
-        except CertiBoxNotFoundError as exc:
-            raise CertiBoxUnsupportedError(
+        except VeriNestNotFoundError as exc:
+            raise VeriNestUnsupportedError(
                 "server does not expose GET /sandproof/readyz",
                 status_code=404,
             ) from exc
@@ -720,10 +722,10 @@ class CertiBoxClient:
             expected_statuses=(200,),
         )
         if not isinstance(data, dict) or "window" not in data:
-            raise CertiBoxProtocolError("malformed request-window response", body=data)
+            raise VeriNestProtocolError("malformed request-window response", body=data)
         window = data["window"]
         if window is None:
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 "owner request window is exhausted (window=null); cannot issue new mutations",
                 body=data,
             )
@@ -794,7 +796,7 @@ class CertiBoxClient:
             view = self.status(sandbox_id)
             sb.current_version = view.current_version
             sb.phase = view.phase
-        except (CertiBoxNotFoundError, CertiBoxUnsupportedError):
+        except (VeriNestNotFoundError, VeriNestUnsupportedError):
             pass
         return sb
 
@@ -833,7 +835,7 @@ class CertiBoxClient:
         def _poll_create() -> tuple[bool, SessionStatus | None]:
             view = self.status(accepted.session)
             if view.create_refusal is not None:
-                raise CertiBoxCapacityError(
+                raise VeriNestCapacityError(
                     f"sandbox create refused: {view.create_refusal}",
                     status_code=429,
                     reason="capacity_exhausted",
@@ -843,7 +845,7 @@ class CertiBoxClient:
                 return True, view
             if view.phase in ("creating", "renewing"):
                 return False, None
-            raise CertiBoxError(
+            raise VeriNestError(
                 f"sandbox {accepted.session!r} entered unexpected phase {view.phase!r} during create",
                 body=view.to_dict(),
             )
@@ -865,7 +867,7 @@ class CertiBoxClient:
             sb.envd_version = str(detail.get("envdVersion", ""))
             sb.template_id = str(detail.get("templateID", ""))
             sb.client_id = str(detail.get("clientID", ""))
-        except CertiBoxNotFoundError:
+        except VeriNestNotFoundError:
             pass
         return sb
 
@@ -895,7 +897,7 @@ class CertiBoxClient:
         else:
             try:
                 detail = self.get_detail(sandbox_id)
-            except CertiBoxNotFoundError:
+            except VeriNestNotFoundError:
                 # A paused (unloaded) sandbox has no active data route, so GET /sandboxes/{id}
                 # returns 404 while GET /sandproof/lifecycle/sessions/{id} succeeds.
                 view = self.status(sandbox_id)
@@ -921,7 +923,7 @@ class CertiBoxClient:
                 view = self.status(sandbox_id)
                 sb.current_version = view.current_version
                 sb.phase = view.phase
-            except (CertiBoxNotFoundError, CertiBoxUnsupportedError):
+            except (VeriNestNotFoundError, VeriNestUnsupportedError):
                 pass
         return sb
 
@@ -936,7 +938,7 @@ class CertiBoxClient:
             expected_statuses=(200,),
         )
         if not isinstance(data, dict):
-            raise CertiBoxProtocolError("malformed sandbox detail response", body=data)
+            raise VeriNestProtocolError("malformed sandbox detail response", body=data)
         return data
 
     def status(self, sandbox_id: str) -> SessionStatus:
@@ -991,7 +993,7 @@ class CertiBoxClient:
             expected_statuses=(200,),
         )
         if not isinstance(data, list):
-            raise CertiBoxProtocolError("GET /v2/sandboxes must return a JSON list", body=data)
+            raise VeriNestProtocolError("GET /v2/sandboxes must return a JSON list", body=data)
         items = [SandboxSummary.from_dict(row) for row in data]
         returned_next = resp_headers.get("x-next-token")
         raw_total = resp_headers.get("x-total-running")
@@ -1050,11 +1052,11 @@ class CertiBoxClient:
                 and isinstance(view.unload_outcome, dict)
                 and view.unload_outcome.get("state") == "original_continued"
             ):
-                raise CertiBoxError(
+                raise VeriNestError(
                     f"pause aborted and original sandbox {sandbox_id!r} continued running",
                     body=view.to_dict(),
                 )
-            raise CertiBoxError(
+            raise VeriNestError(
                 f"sandbox {sandbox_id!r} entered unexpected phase {view.phase!r} during pause",
                 body=view.to_dict(),
             )
@@ -1108,7 +1110,7 @@ class CertiBoxClient:
                 return True, view
             if view.phase == "resuming":
                 return False, None
-            raise CertiBoxError(
+            raise VeriNestError(
                 f"sandbox {sandbox_id!r} failed to resume (phase={view.phase!r})",
                 body=view.to_dict(),
             )
@@ -1134,7 +1136,7 @@ class CertiBoxClient:
             sb.envd_version = str(detail.get("envdVersion", ""))
             sb.template_id = str(detail.get("templateID", ""))
             sb.client_id = str(detail.get("clientID", ""))
-        except CertiBoxNotFoundError:
+        except VeriNestNotFoundError:
             pass
         return sb
 
@@ -1189,7 +1191,7 @@ class CertiBoxClient:
                 return True, view
             if view.phase == "terminating":
                 return False, None
-            raise CertiBoxError(
+            raise VeriNestError(
                 f"sandbox {sandbox_id!r} entered unexpected phase {view.phase!r} during destroy",
                 body=view.to_dict(),
             )
@@ -1252,13 +1254,13 @@ class CertiBoxClient:
                 idempotent=True,
                 expected_statuses=(202,),
             )
-        except CertiBoxNotFoundError as exc:
+        except VeriNestNotFoundError as exc:
             # Distinguish missing parent from unmounted optional branching extension.
             try:
                 self.status(parent_id)
-            except CertiBoxNotFoundError:
+            except VeriNestNotFoundError:
                 raise exc from None
-            raise CertiBoxUnsupportedError(
+            raise VeriNestUnsupportedError(
                 "branch-batches extension is not enabled on this server "
                 "(configure `branching` in center.json and `hot_fanout` in host.json)",
                 status_code=404,
@@ -1279,7 +1281,7 @@ class CertiBoxClient:
                 if st in ("pending", "cleaning_up"):
                     return False, None
                 reason = res.get("reason")
-                raise CertiBoxError(
+                raise VeriNestError(
                     f"branch batch {parent_id}:{op.window}:{op.sequence} failed "
                     f"(state={st!r}, reason={reason!r})",
                     reason=str(reason) if reason else None,
@@ -1298,7 +1300,7 @@ class CertiBoxClient:
             state = str(result.get("state", "ready"))
         elif state in ("failed", "retired"):
             reason = result.get("reason")
-            raise CertiBoxError(
+            raise VeriNestError(
                 f"branch batch {parent_id}:{op.window}:{op.sequence} did not succeed "
                 f"(state={state!r}, reason={reason!r})",
                 reason=str(reason) if reason else None,
@@ -1397,8 +1399,8 @@ class CertiBoxClient:
                 idempotent=True,
                 expected_statuses=(202,),
             )
-        except CertiBoxNotFoundError as exc:
-            raise CertiBoxUnsupportedError(
+        except VeriNestNotFoundError as exc:
+            raise VeriNestUnsupportedError(
                 f"checkpoint extension route {path} is not enabled on this server "
                 "(configure `checkpoint_save` in center.json)",
                 status_code=404,
@@ -1414,7 +1416,7 @@ class CertiBoxClient:
             if state == "ready":
                 completion = outcome.get("completion", {})
                 if expected_completion and completion.get("kind") != expected_completion:
-                    raise CertiBoxProtocolError(
+                    raise VeriNestProtocolError(
                         f"expected checkpoint completion {expected_completion!r}, "
                         f"got {completion.get('kind')!r}",
                         body=view,
@@ -1424,12 +1426,12 @@ class CertiBoxClient:
                 return False, None
             if state == "failed":
                 reason = outcome.get("reason")
-                raise CertiBoxError(
+                raise VeriNestError(
                     f"checkpoint operation {op.window}/{op.sequence} failed: {reason}",
                     reason=str(reason) if reason else None,
                     body=view,
                 )
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 f"unknown checkpoint operation state {state!r}",
                 body=view,
             )
@@ -1597,7 +1599,7 @@ class CertiBoxClient:
                     poll_timeout=poll_timeout,
                 )
                 return
-            except CertiBoxUnsupportedError:
+            except VeriNestUnsupportedError:
                 pass
         seg = _path_segment(branch_id, "branch_id")
         self.transport.request_json(

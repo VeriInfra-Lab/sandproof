@@ -1,4 +1,4 @@
-"""End-to-end stdio JSON-RPC 2.0 tests for the CertiBox MCP server."""
+"""End-to-end stdio JSON-RPC 2.0 tests for the VeriNest MCP server."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ if str(_TESTS_DIR) not in sys.path:
 
 from test_protocol_idempotency import (  # noqa: E402
     TEST_API_KEY,
-    MockCertiBoxState,
+    MockVeriNestState,
     make_handler,
 )
 
@@ -41,7 +41,7 @@ EXPECTED_TOOLS = {
 
 class McpStdioEndToEndTests(unittest.TestCase):
     def setUp(self):
-        self.state = MockCertiBoxState()
+        self.state = MockVeriNestState()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
@@ -54,7 +54,7 @@ class McpStdioEndToEndTests(unittest.TestCase):
             [
                 sys.executable,
                 "-m",
-                "certibox",
+                "verinest",
                 "mcp",
                 "--url",
                 self.base_url,
@@ -119,7 +119,7 @@ class McpStdioEndToEndTests(unittest.TestCase):
     def test_full_mcp_stdio_lifecycle_and_mode2_tools(self):
         # 1. initialize + notifications/initialized + ping
         init = self._rpc(1, "initialize", {"protocolVersion": "2024-11-05", "clientInfo": {"name": "test"}})
-        self.assertEqual(init["result"]["serverInfo"]["name"], "certibox")
+        self.assertEqual(init["result"]["serverInfo"]["name"], "verinest")
         self.assertIn("tools", init["result"]["capabilities"])
 
         # Notification must NOT produce a response on stdout
@@ -140,7 +140,7 @@ class McpStdioEndToEndTests(unittest.TestCase):
         sb_id = exec_data["sandbox_id"]
         self.assertEqual(sb_id, "sb-1")
         self.assertEqual(exec_data["exit_code"], 0)
-        self.assertEqual(exec_data["stdout"], "hello from certibox\n")
+        self.assertEqual(exec_data["stdout"], "hello from verinest\n")
 
         write_resp = self._rpc(
             5,
@@ -242,7 +242,7 @@ class McpStdioEndToEndTests(unittest.TestCase):
         cap_resp = self._rpc(102, "tools/call", {"name": "sandbox_create", "arguments": {}})
         self.assertTrue(cap_resp["result"]["isError"])
         err_info = cap_resp["result"]["structuredContent"]
-        self.assertEqual(err_info["error"], "CertiBoxCapacityError")
+        self.assertEqual(err_info["error"], "VeriNestCapacityError")
         self.assertEqual(err_info["reason"], "capacity_exhausted")
 
         # Server still healthy after all errors

@@ -1,4 +1,4 @@
-"""Local CertiBox ops tooling: doctor, init, up, down, status, logs, and mTLS rotation.
+"""Local VeriNest ops tooling: doctor, init, up, down, status, logs, and mTLS rotation.
 
 Every generated ``center.json``, ``host.json``, and ``redis.conf`` matches the exact
 ``#[serde(deny_unknown_fields)]`` schemas verified by ``sandproof-center`` and
@@ -27,8 +27,8 @@ import tempfile
 import time
 from typing import Any
 
-from .client import CertiBoxClient
-from .protocol import CertiBoxError, ReadyStatus
+from .client import VeriNestClient
+from .protocol import VeriNestError, ReadyStatus
 
 # Linux sockaddr_un.sun_path has 108 bytes INCLUDING the trailing NUL terminator,
 # so encoded path bytes must satisfy len(fsencode(path)) < 108 (<= 107).
@@ -36,8 +36,8 @@ UNIX_SUN_PATH_MAX = 108
 MAX_ENCODED_SOCKET_PATH_BYTES = UNIX_SUN_PATH_MAX - 1
 U64_MAX = (1 << 64) - 1  # 18446744073709551615 (20 ASCII digits)
 
-DEFAULT_ALIAS_ROOT = Path("/run/cb")
-NONROOT_FALLBACK_ALIAS_ROOT = Path("/tmp/cb")
+DEFAULT_ALIAS_ROOT = Path("/run/vn")
+NONROOT_FALLBACK_ALIAS_ROOT = Path("/tmp/vn")
 DEFAULT_TLS_DAYS = 365
 DEFAULT_NAMESPACE = "0123456789abcdef"
 DEFAULT_PROJECT_ID = 63801
@@ -206,7 +206,7 @@ class SunPathBudget:
 
 @dataclass(frozen=True)
 class ShortPathAlias:
-    """Short ``/run/cb/<4-char>`` alias pointing to a capture root to satisfy ``sun_path``."""
+    """Short ``/run/vn/<4-char>`` alias pointing to a capture root to satisfy ``sun_path``."""
 
     alias_path: Path
     target_path: Path
@@ -259,7 +259,7 @@ class TlsBundleInfo:
 
 @dataclass(frozen=True)
 class DoctorCheck:
-    """Single diagnostic item reported by ``certibox doctor``."""
+    """Single diagnostic item reported by ``verinest doctor``."""
 
     name: str
     status: str  # "ok" | "warn" | "fail"
@@ -279,7 +279,7 @@ class DoctorCheck:
 
 @dataclass(frozen=True)
 class DoctorReport:
-    """Aggregated result of ``certibox doctor``."""
+    """Aggregated result of ``verinest doctor``."""
 
     platform: str
     checks: list[DoctorCheck] = field(default_factory=list)
@@ -509,7 +509,7 @@ def _resolve_tool_binary(name: str, default_path: str) -> Path:
 
 
 # ----------------------------------------------------------------------
-# 1. Static sun_path <= 108 bytes validator & /run/cb/<4-char> alias
+# 1. Static sun_path <= 108 bytes validator & /run/vn/<4-char> alias
 # ----------------------------------------------------------------------
 
 
@@ -550,7 +550,7 @@ def validate_sun_path(
 
 
 def make_short_alias_id(seed: str | Path | None = None) -> str:
-    """Produce a 4-char lowercase hex identifier for ``/run/cb/<4-char>``."""
+    """Produce a 4-char lowercase hex identifier for ``/run/vn/<4-char>``."""
     if seed is None:
         return secrets.token_hex(2)
     return hashlib.sha256(os.fsencode(str(seed))).hexdigest()[:4]
@@ -573,14 +573,14 @@ def resolve_alias_root(
 ) -> Path:
     """Resolve the short-alias root directory.
 
-    Honors explicit ``alias_root`` or ``CERTIBOX_ALIAS_ROOT`` first. When running
-    as root (or planning with ``materialize=False``), strictly uses ``/run/cb``.
-    When non-root and materializing, falls back to ``/tmp/cb`` if ``/run/cb`` is
+    Honors explicit ``alias_root`` or ``VERINEST_ALIAS_ROOT`` first. When running
+    as root (or planning with ``materialize=False``), strictly uses ``/run/vn``.
+    When non-root and materializing, falls back to ``/tmp/vn`` if ``/run/vn`` is
     not writable.
     """
     if alias_root is not None:
         return Path(alias_root)
-    env_root = os.environ.get("CERTIBOX_ALIAS_ROOT")
+    env_root = os.environ.get("VERINEST_ALIAS_ROOT") or os.environ.get("CERTIBOX_ALIAS_ROOT")
     if env_root:
         return Path(env_root)
     euid = os.geteuid() if effective_euid is None else effective_euid
@@ -601,7 +601,7 @@ def allocate_short_alias(
     prefer_bind_mount: bool = True,
     materialize: bool = True,
 ) -> ShortPathAlias:
-    """Create or plan a short ``/run/cb/<4-char>`` alias for ``capture.layout_parent``.
+    """Create or plan a short ``/run/vn/<4-char>`` alias for ``capture.layout_parent``.
 
     On Linux as root with ``prefer_bind_mount=True``, uses ``mount --bind`` so
     ``sandproof-host`` sees a real non-symlink directory on the same XFS device;
@@ -805,7 +805,7 @@ def _issue_ca(
         "x509_extensions = v3_ca\n"
         "prompt = no\n"
         "[dn]\n"
-        "CN = CertiBox Local CA\n"
+        "CN = VeriNest Local CA\n"
         "[v3_ca]\n"
         "basicConstraints = critical, CA:TRUE\n"
         "keyUsage = critical, keyCertSign, digitalSignature, cRLSign\n"
@@ -962,7 +962,7 @@ def generate_tls_material(
     ca_key_pem, ca_cert_pem, ca_cert_der = _issue_ca(ca_dir, days=days, openssl_bin=openssl_bin)
     ca_bytes = ca_cert_der.read_bytes()
 
-    with tempfile.TemporaryDirectory(prefix="certibox-tls-", dir=ca_dir) as tmp:
+    with tempfile.TemporaryDirectory(prefix="verinest-tls-", dir=ca_dir) as tmp:
         work = Path(tmp)
         os.chmod(work, 0o700)
         center_cert, center_key = _issue_dual_role_leaf(
@@ -1075,7 +1075,7 @@ def renew_tls_material(
         else None
     )
 
-    with tempfile.TemporaryDirectory(prefix="certibox-tls-renew-", dir=ca_dir) as tmp:
+    with tempfile.TemporaryDirectory(prefix="verinest-tls-renew-", dir=ca_dir) as tmp:
         work = Path(tmp)
         os.chmod(work, 0o700)
         center_cert, center_key = _issue_dual_role_leaf(
@@ -1299,7 +1299,7 @@ def build_host_config(
         raise OpsError(
             f"chroot_base {chroot_base} violates Linux sun_path limit "
             f"({budget.encoded_bytes} >= {UNIX_SUN_PATH_MAX} bytes); "
-            "use allocate_short_alias('/run/cb/<4-char>')"
+            "use allocate_short_alias('/run/vn/<4-char>')"
         )
 
     resolved_chattr = chattr_path or _resolve_tool_binary("chattr", "/usr/bin/chattr")
@@ -1639,7 +1639,7 @@ def build_center_config(
     redis_address: str = "127.0.0.1:6379",
     redis_username: str = "default",
     redis_operation_timeout_ms: int = DEFAULT_REDIS_OPERATION_TIMEOUT_MS,
-    domain: str = "certibox.local",
+    domain: str = "verinest.local",
 ) -> dict[str, Any]:
     """Generate a complete ``center.json`` matching ``crates/center/service/src/deployment.rs``."""
     if len(api_key) < 32 or not all(33 <= ord(ch) <= 126 for ch in api_key):
@@ -1965,7 +1965,7 @@ def run_doctor(
     firecracker_name: str = "firecracker",
     openssl_bin: str = "openssl",
 ) -> DoctorReport:
-    """Run static and runtime host diagnostics for CertiBox."""
+    """Run static and runtime host diagnostics for VeriNest."""
     checks: list[DoctorCheck] = []
     sys_plat = platform.system().lower()
 
@@ -1977,7 +1977,7 @@ def run_doctor(
                 "platform",
                 "warn",
                 f"{platform.system()} detected; local KVM host runtime requires Linux",
-                remediation="Run SDK, CLI, and MCP client against a Linux CertiBox center via --url / CERTIBOX_URL.",
+                remediation="Run SDK, CLI, and MCP client against a Linux VeriNest center via --url / VERINEST_URL.",
             )
         )
 
@@ -2042,7 +2042,7 @@ def run_doctor(
         )
 
     effective_chroot = chroot_base or (
-        (state_dir / "host" / "capture" / "v") if state_dir else Path("/run/cb/0000/v")
+        (state_dir / "host" / "capture" / "v") if state_dir else Path("/run/vn/0000/v")
     )
     budget = validate_sun_path(
         effective_chroot,
@@ -2066,7 +2066,7 @@ def run_doctor(
                 f"chroot_base {effective_chroot} produces {budget.encoded_bytes}-byte socket path "
                 f"(exceeds Linux sun_path max {MAX_ENCODED_SOCKET_PATH_BYTES} bytes; "
                 f"max chroot_base is {budget.max_chroot_base_bytes} bytes)",
-                remediation="Use `certibox init` to bind/symlink a short `/run/cb/<4-char>` alias.",
+                remediation="Use `verinest init` to bind/symlink a short `/run/vn/<4-char>` alias.",
             )
         )
 
@@ -2112,7 +2112,7 @@ def run_doctor(
                             "tls_expiry",
                             "warn",
                             f"center leaf certificate expires in {days_left:.1f} days ({info.get('not_after')})",
-                            remediation="Run `certibox tls renew` to rotate local mTLS leaf certs.",
+                            remediation="Run `verinest tls renew` to rotate local mTLS leaf certs.",
                         )
                     )
                 else:
@@ -2132,7 +2132,7 @@ def run_doctor(
 def format_doctor_report(report: DoctorReport) -> str:
     """Format a :class:`DoctorReport` as a clean human-readable checklist."""
     badges = {"ok": "[PASS]", "warn": "[WARN]", "fail": "[FAIL]"}
-    lines = [f"CertiBox Doctor ({report.platform})"]
+    lines = [f"VeriNest Doctor ({report.platform})"]
     for item in report.checks:
         lines.append(f"  {badges.get(item.status, '[????]')} {item.name}: {item.detail}")
         if item.remediation:
@@ -2148,12 +2148,17 @@ def format_doctor_report(report: DoctorReport) -> str:
 
 
 def default_state_dir() -> Path:
-    env = os.environ.get("CERTIBOX_STATE_DIR") or os.environ.get("CERTIBOX_DATA_DIR")
+    env = (
+        os.environ.get("VERINEST_STATE_DIR")
+        or os.environ.get("VERINEST_DATA_DIR")
+        or os.environ.get("CERTIBOX_STATE_DIR")
+        or os.environ.get("CERTIBOX_DATA_DIR")
+    )
     if env:
         return Path(env)
     if os.geteuid() == 0:
-        return Path("/var/lib/certibox")
-    return Path.home() / ".local" / "share" / "certibox"
+        return Path("/var/lib/verinest")
+    return Path.home() / ".local" / "share" / "verinest"
 
 
 def _free_loopback_port() -> int:
@@ -2193,7 +2198,7 @@ def init_deployment(
     template_user: str = "root",
     template_workdir: str = "/root",
 ) -> dict[str, Any]:
-    """Initialize a private CertiBox local deployment directory, mTLS certs, staged assets, and configs."""
+    """Initialize a private VeriNest local deployment directory, mTLS certs, staged assets, and configs."""
     root = Path(state_dir).resolve(strict=False)
     is_root = os.geteuid() == 0
     ids = resolve_service_identities(
@@ -2345,7 +2350,7 @@ def init_deployment(
     resolved_host_bind = host_bind or f"127.0.0.1:{_free_loopback_port()}"
     resolved_artifact_bind = artifact_bind or f"127.0.0.1:{_free_loopback_port()}"
     resolved_redis_port = redis_port or _free_loopback_port()
-    deployment_id = f"cb-{secrets.token_hex(8)}"
+    deployment_id = f"vn-{secrets.token_hex(8)}"
     center_id = "center-local"
 
     host_cfg = build_host_config(
@@ -2520,7 +2525,7 @@ def _load_deployment_meta(state_dir: Path) -> dict[str, Any]:
     meta_path = state_dir / "run" / "deployment.json"
     if not meta_path.is_file():
         raise OpsError(
-            f"deployment not initialized in {state_dir}; run `certibox init --data-dir {state_dir}` first"
+            f"deployment not initialized in {state_dir}; run `verinest init --data-dir {state_dir}` first"
         )
     return json.loads(meta_path.read_text(encoding="utf-8"))
 
@@ -2590,7 +2595,7 @@ def up_deployment(
             init_deployment(root, **(init_kwargs or {}))
         else:
             raise OpsError(
-                f"deployment not initialized in {root}; run `certibox init` or pass --auto-init"
+                f"deployment not initialized in {root}; run `verinest init` or pass --auto-init"
             )
     meta = _load_deployment_meta(root)
 
@@ -2607,7 +2612,7 @@ def up_deployment(
         if not path
     ]
     if missing:
-        raise OpsError(f"cannot start CertiBox; missing binaries: {', '.join(missing)}")
+        raise OpsError(f"cannot start VeriNest; missing binaries: {', '.join(missing)}")
 
     is_root = os.geteuid() == 0
     c_uid = int(meta.get("center_uid", DEFAULT_CENTER_UID if is_root else os.geteuid()))
@@ -2659,7 +2664,7 @@ def up_deployment(
         }
         if alive:
             raise OpsError(
-                f"CertiBox services already running ({alive}); run `certibox down` first"
+                f"VeriNest services already running ({alive}); run `verinest down` first"
             )
 
     pids: dict[str, int] = {}
@@ -2770,7 +2775,7 @@ def up_deployment(
             if isinstance(reg, dict) and reg.get("revision")
         ]
         api_key = Path(meta["api_key_file"]).read_text(encoding="utf-8").strip()
-        client = CertiBoxClient(meta["api_url"], api_key)
+        client = VeriNestClient(meta["api_url"], api_key)
         deadline = time.monotonic() + wait_ready_timeout
         ready_payload: dict[str, Any] | None = None
         last_status: ReadyStatus | None = None
@@ -2787,13 +2792,13 @@ def up_deployment(
                 if status.ready and status.has_templates(expected_templates):
                     ready_payload = status.to_dict()
                     break
-            except CertiBoxError as exc:
+            except VeriNestError as exc:
                 if exc.status_code == 404:
                     try:
                         client.list(limit=1)
                         ready_payload = {"ready": True, "fallback": "/v2/sandboxes"}
                         break
-                    except CertiBoxError:
+                    except VeriNestError:
                         pass
             time.sleep(0.2)
         if ready_payload is None:
@@ -2802,11 +2807,11 @@ def up_deployment(
                     {t for node in last_status.nodes for t in (node.templates or ())}
                 )
                 raise OpsError(
-                    f"CertiBox nodes became healthy but required template revisions "
+                    f"VeriNest nodes became healthy but required template revisions "
                     f"{expected_templates} were not cached within {wait_ready_timeout}s "
                     f"(observed: {observed}); check {logs_dir / 'host.log'}"
                 )
-            raise OpsError(f"CertiBox services did not become ready within {wait_ready_timeout}s")
+            raise OpsError(f"VeriNest services did not become ready within {wait_ready_timeout}s")
         return {**runtime_state, "readyz": ready_payload}
     except BaseException:
         for role in ("center", "host", "redis"):
@@ -2976,9 +2981,9 @@ def deployment_status(
     readyz_error: str | None = None
     if resolved_url and resolved_key:
         try:
-            client = CertiBoxClient(resolved_url, resolved_key, timeout=5.0)
+            client = VeriNestClient(resolved_url, resolved_key, timeout=5.0)
             readyz_data = client.readyz().to_dict()
-        except CertiBoxError as exc:
+        except VeriNestError as exc:
             readyz_error = str(exc)
 
     return {
