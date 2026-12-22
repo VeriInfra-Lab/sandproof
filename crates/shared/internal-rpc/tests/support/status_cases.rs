@@ -18,8 +18,14 @@ fn status_requires_explicit_bounded_protected_retention_capacity() {
         retention_slots: 2,
         observed_at_ms: 1234,
         free: Resources::ZERO,
+        free_execution_slots: Some(1),
     };
     assert!(valid.validate_for(&request).is_ok());
+    assert_eq!(valid.effective_free_execution_slots(), 1);
+    let mut bad_exec = valid.clone();
+    bad_exec.free.instances = 2;
+    bad_exec.free_execution_slots = Some(1);
+    assert!(bad_exec.validate_for(&request).is_err());
     for slots in [0, 4097] {
         let mut invalid = valid.clone();
         invalid.retention_slots = slots;
@@ -37,6 +43,7 @@ impl StatusReceiver for Observed {
             retention_slots: 2,
             observed_at_ms: 1234,
             free: Resources::ZERO,
+            free_execution_slots: None,
         })
     }
 }

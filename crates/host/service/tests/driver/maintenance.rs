@@ -227,3 +227,66 @@ async fn cancelling_driver_keeps_material_cleanup_held_and_other_session_progres
 async fn driver_shutdown_joins_real_maintenance_and_terminal_work_gets_a_turn() {
     blocked_maintenance(false).await;
 }
+
+#[tokio::test]
+async fn completed_unload_stops_pending_unload_spin_and_advertises_free_execution_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("db");
+    let physical = state();
+    let (journal, _source, unload) = material_fixture::unloaded_with_slots(&path, &physical, 1, 1);
+    let sandbox = journal
+        .lifecycle_work_state(&unload, &current::context())
+        .unwrap()
+        .local
+        .unwrap()
+        .sandbox;
+    // Task 2: completed Unload (Paused + host slot Free) must not reappear as pending.
+    assert!(
+        journal
+            .lifecycle_pending_unloads(&current::config().node)
+            .unwrap()
+            .is_empty(),
+        "completed Unload must not remain in lifecycle_pending_unloads"
+    );
+    drop(journal);
+
+    let mut inbox = current::config();
+    inbox.max_sessions = 1;
+    let bounded = local::complete_fixture::host(
+        &path,
+        "0123456789abcdef",
+        1,
+        2 * 1024 * 1024,
+        current::CLEANUP_BYTES + 1000,
+    );
+    let app = Arc::new(current::application_with_host_configuration(
+        &path,
+        physical.clone(),
+        false,
+        inbox.clone(),
+        bounded,
+    ));
+    app.establish_lifecycle_host_epoch().unwrap();
+
+    // Task 1: 1-slot / 1-lane paused host has 0 unused lanes (free.instances = 0 for new Create)
+    // but 1 free physical execution slot (free_execution_slots = 1 for Resume).
+    let (_observed_at_ms, free, free_execution_slots) = app
+        .internal_free_capacity(&inbox.node, local::compute())
+        .unwrap();
+    assert_eq!(free.instances, 0);
+    assert_eq!(free_execution_slots, 1);
+
+    // Task 2 double defense: advancing an already-released workflow reports false (no progress),
+    // and drive_once scans 0 items and advances 0 items (no wake_driver self-spin loop).
+    assert!(!app.advance_current_workflow(sandbox).unwrap());
+    let host = HostLifecycle::new(app);
+    let report = host.drive_once(config(), Arc::new(Missing)).await.unwrap();
+    assert_eq!(
+        report,
+        sandproof_host_service::DriveReport {
+            scanned: 0,
+            advanced: 0,
+            unavailable: 0,
+        }
+    );
+}

@@ -80,6 +80,7 @@ fn center_state_with_resources(
             mode: NodeMode::Accepting,
             healthy_until_ms: 2000,
             free: resources,
+            free_execution_slots: None,
             templates: vec![sandproof_center_core::AvailableTemplate {
                 revision: binding.template_revision.clone(),
                 digest: binding.template_digest,

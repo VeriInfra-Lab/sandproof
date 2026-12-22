@@ -252,18 +252,34 @@ def ResumeNodeReachableExact : Prop :=
         now_ms.val < node.healthy_until_ms.val ∧
         node.protocol_version = expected_protocol_version)
 
-/-- Exact iff characterization of M7 `resume_node_fits_free`: requires the node to exist and
-have enough free `instances`, `cpu`, and `memory_bytes` to reacquire the sandbox compute pool. -/
+/-- Exact iff characterization of `resume_node_fits_free`: requires the node to exist and
+have enough physical `free_execution_slots`, `cpu`, and `memory_bytes` to reacquire the sandbox
+compute pool (independent of `free.instances`, which reflects unused retention lanes for new
+`Create`). In particular, a full-lane paused host (`free.instances = 0`,
+`required.instances ≤ free_execution_slots`) permits `Resume`, whereas a physically full host
+(`free_execution_slots = 0`, `required.instances > 0`) strictly rejects `Resume`. -/
 @[qedup.spec id := "resume_node_fits_free_exact", root := "sandproof_center_core::lifecycle::resume::resume_node_fits_free"]
 def ResumeNodeFitsFreeExact : Prop :=
   ∀ (snapshot : Option ResumeNodeSnapshot)
     (required : sandproof_protocol.internal.lifecycle.Resources),
-    resume_node_fits_free snapshot required = ok true ↔
+    (resume_node_fits_free snapshot required = ok true ↔
       (∃ node : ResumeNodeSnapshot,
         snapshot = some node ∧
-        required.instances.val ≤ node.free.instances.val ∧
+        required.instances.val ≤ node.free_execution_slots.val ∧
         required.cpu.val ≤ node.free.cpu.val ∧
-        required.memory_bytes.val ≤ node.free.memory_bytes.val)
+        required.memory_bytes.val ≤ node.free.memory_bytes.val)) ∧
+    (∀ node : ResumeNodeSnapshot,
+      snapshot = some node →
+      node.free.instances.val = 0 →
+      required.instances.val ≤ node.free_execution_slots.val →
+      required.cpu.val ≤ node.free.cpu.val →
+      required.memory_bytes.val ≤ node.free.memory_bytes.val →
+      resume_node_fits_free snapshot required = ok true) ∧
+    (∀ node : ResumeNodeSnapshot,
+      snapshot = some node →
+      node.free_execution_slots.val = 0 →
+      0 < required.instances.val →
+      resume_node_fits_free snapshot required = ok false)
 
 /-- Exact characterization of `next_capture_step`: computes the running maximum over `Unload`
 capture IDs while leaving `maximum` unchanged on all other lifecycle operations. -/

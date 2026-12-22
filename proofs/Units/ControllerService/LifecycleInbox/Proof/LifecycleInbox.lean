@@ -21,6 +21,8 @@ open Extracted.SandproofControllerService.controller.lifecycle_inbox.native_reti
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.readiness.snapshot
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.access
+open Extracted.SandproofControllerService.controller.lifecycle_inbox.audit
+open Extracted.SandproofControllerService.controller.lifecycle_inbox.pending
 
 /-! ## Shared Arithmetic, Cast & Equality Helpers -/
 
@@ -931,5 +933,48 @@ theorem decide_checkpoint_route_classified_ok : DecideCheckpointRouteClassified 
     swap; · simp [hinc]
     cases node_matches <;> simp [hinc]
   · cases destroy_cleaned_ok <;> simp
+
+/-! ## Area 6: `audit.rs` & `pending.rs` (Split Capacity & Idle Unload Skip) -/
+
+@[qedup.proof of := DecideLifecycleCapacitySlotsExact]
+theorem decide_lifecycle_capacity_slots_exact_ok : DecideLifecycleCapacitySlotsExact := by
+  intro physical unused_lanes pending_unmapped_exec
+  unfold decide_lifecycle_capacity_slots
+  simp only [lift, bind_tc_ok]
+  set exec := core.num.U64.saturating_sub physical pending_unmapped_exec
+  have hExec : exec.val = physical.val - pending_unmapped_exec.val := by
+    simp only [exec, core.num.U64.saturating_sub, UScalar.saturating_sub, UScalar.val]
+    have hPhys := physical.hmax
+    simp only [Nat.max_eq_right (Nat.zero_le _), BitVec.toNat_ofNat]
+    exact Nat.mod_eq_of_lt (by omega)
+  by_cases hlt : exec < unused_lanes
+  · have hlt_val : exec.val < unused_lanes.val := by scalar_tac
+    refine ⟨{ create_slots := exec, execution_slots := exec }, ?_, ?_, ?_, ?_, ?_⟩
+    · simp [hlt]
+    · exact hExec
+    · dsimp only; omega
+    · dsimp only; omega
+    · dsimp only; omega
+  · have hge_val : unused_lanes.val ≤ exec.val := by scalar_tac
+    refine ⟨{ create_slots := unused_lanes, execution_slots := exec }, ?_, ?_, ?_, ?_, ?_⟩
+    · simp [hlt]
+    · exact hExec
+    · dsimp only; omega
+    · dsimp only; omega
+    · dsimp only; omega
+
+@[qedup.proof of := UnloadCompletedLocallyIff]
+theorem unload_completed_locally_iff_ok : UnloadCompletedLocallyIff := by
+  intro terminal phase has_current_vm has_net_slot has_durable_snapshot
+    all_vms_reclaimed all_slots_reclaimed workflow_complete has_non_free_host_slot
+  unfold unload_completed_locally
+  cases terminal
+  swap; · simp
+  cases phase
+  case Paused =>
+    cases has_current_vm <;> cases has_net_slot <;> cases has_durable_snapshot <;>
+      cases all_vms_reclaimed <;> cases all_slots_reclaimed <;> cases workflow_complete <;>
+      cases has_non_free_host_slot <;> simp
+  all_goals simp
 
 end Proofs.Units.ControllerService.LifecycleInbox

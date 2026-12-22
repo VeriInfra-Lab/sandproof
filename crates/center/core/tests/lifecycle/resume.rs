@@ -589,3 +589,148 @@ fn observed_resume_rejects_pending_unload_as_stale_and_renew_mismatch_as_conflic
         Err(DecisionError::Conflict)
     );
 }
+
+fn one_slot_unloaded_fixture() -> (
+    CenterState,
+    AcceptedLifecycleIntent,
+    sandproof_protocol::internal::lifecycle::Resources,
+) {
+    let limit = resources(1);
+    let initial = CenterState::new(
+        node("host-a").deployment_id,
+        Bounds {
+            max_nodes: 1,
+            max_templates_per_node: 2,
+            max_sandboxes: 1,
+            operations_per_sandbox: 8,
+            max_options_bytes: 128,
+            result_retention_ms: 100,
+            platform: limit,
+        },
+        vec![NodeRegistration {
+            identity: node("host-a"),
+            retention_slots: 1,
+            role: NodeRole::Runtime,
+            limit,
+            mode: NodeMode::Accepting,
+            healthy_until_ms: 2000,
+            free: limit,
+            free_execution_slots: Some(1),
+            templates: vec![sandproof_center_core::AvailableTemplate {
+                revision: binding().template_revision,
+                digest: binding().template_digest,
+            }],
+            protocol_version: sandproof_protocol::internal::INTERNAL_PROTOCOL_VERSION,
+        }],
+        vec![TenantBudget {
+            tenant: "1".try_into().unwrap(),
+            limit,
+        }],
+        CenterIdentity {
+            deployment: node("host-a").deployment_id,
+            center: "center".try_into().unwrap(),
+        },
+        vec![LifecycleWindow {
+            owner: "1".try_into().unwrap(),
+            window: 9.try_into().unwrap(),
+        }],
+    )
+    .unwrap();
+    let owner: sandproof_protocol::TenantId = "1".try_into().unwrap();
+    let (created, first) = initial
+        .accept_lifecycle(&owner, &create("1", 1), 10)
+        .unwrap();
+    let running = created
+        .accept_lifecycle_create_observation(&observed(&first))
+        .unwrap();
+    let mut unload_key = first.request.binding.key.clone();
+    unload_key.sequence = 2.try_into().unwrap();
+    let (unloading, unload_intent) = running
+        .accept_lifecycle(
+            &owner,
+            &LifecycleSubmission::Unload {
+                key: unload_key,
+                session: first.request.binding.session.clone(),
+                expected_version: first.accepted_version,
+            },
+            150,
+        )
+        .unwrap();
+    let LifecycleOperation::Unload {
+        source_incarnation,
+        capture,
+    } = unload_intent.request.operation
+    else {
+        panic!("expected Unload");
+    };
+    let prior = unloading.sandboxes()[0].last_running().unwrap();
+    let unloaded = unloading
+        .accept_lifecycle_unload_observation(
+            &sandproof_protocol::lifecycle::UnloadObservation {
+                request: unload_intent.clone(),
+                outcome: sandproof_protocol::lifecycle::UnloadOutcome::Unloaded {
+                    facts: sandproof_protocol::lifecycle::UnloadedFacts {
+                        source_incarnation,
+                        capture,
+                        material_bytes: 7,
+                        manifest_digest: sandproof_protocol::lifecycle::ContentDigest::from_sha256(
+                            [7; 32],
+                        ),
+                        started_at_ms: prior.started_at_ms,
+                        end_at_ms: prior.end_at_ms,
+                        max_end_at_ms: prior.max_end_at_ms,
+                        startup_deadline_ms: prior.startup_deadline_ms,
+                    },
+                },
+            },
+            160,
+        )
+        .unwrap();
+    (unloaded, unload_intent, limit)
+}
+
+#[test]
+fn full_lane_one_slot_paused_host_permits_resume_and_blocks_create_or_full_exec() {
+    let (unloaded, unload_intent, limit) = one_slot_unloaded_fixture();
+    let owner: sandproof_protocol::TenantId = "1".try_into().unwrap();
+
+    // Host reports 1-slot/1-lane full retention: free.instances = 0, disk = 0,
+    // but physical execution slot = 1 and CPU/RAM are free.
+    let paused_free = sandproof_protocol::internal::lifecycle::Resources {
+        instances: 0,
+        cpu: limit.cpu,
+        memory_bytes: limit.memory_bytes,
+        disk_bytes: 0,
+    };
+    let refreshed = unloaded
+        .refresh_node_capacity(&node("host-a"), 2000, paused_free, Some(1))
+        .unwrap();
+
+    // A brand-new Create must still be rejected (all retention lanes occupied).
+    assert_eq!(
+        refreshed.accept_lifecycle(&owner, &create("1", 3), 170),
+        Err(DecisionError::Capacity)
+    );
+
+    // Resuming the already-retained paused session must succeed and survive
+    // persistence round-trip (simulated restart recovery).
+    let (resuming, resume_intent) = refreshed
+        .accept_lifecycle(&owner, &input(&unload_intent), 170)
+        .unwrap();
+    assert_eq!(resuming.sandboxes()[0].phase(), SessionPhase::Resuming);
+    assert_eq!(resuming.pending_lifecycle(), vec![resume_intent]);
+    let recovered: CenterState =
+        serde_json::from_slice(&serde_json::to_vec(&resuming).unwrap()).unwrap();
+    assert!(recovered.is_valid());
+    assert_eq!(recovered, resuming);
+
+    // Negative test: when physical execution slots are exhausted (0) even with
+    // ample free CPU and memory, Resume must still be rejected with Capacity.
+    let physically_full = unloaded
+        .refresh_node_capacity(&node("host-a"), 2000, paused_free, Some(0))
+        .unwrap();
+    assert_eq!(
+        physically_full.accept_lifecycle(&owner, &input(&unload_intent), 170),
+        Err(DecisionError::Capacity)
+    );
+}

@@ -42,10 +42,16 @@ pub fn refresh(
             after,
             accepted.is_some(),
         );
-        let (healthy_until, free) = accepted.unwrap_or((0, Resources::ZERO));
+        let (healthy_until, free, free_execution_slots) =
+            accepted.unwrap_or((0, Resources::ZERO, None));
         // An unavailable host affects its veto only; a shared commit fault
         // aborts the scan so no old observation can authorize later admission.
-        authority.refresh_node(&node.identity, healthy_until, free)?;
+        authority.refresh_node_capacity(
+            &node.identity,
+            healthy_until,
+            free,
+            free_execution_slots,
+        )?;
     }
     Ok(())
 }
@@ -56,15 +62,18 @@ fn accepted_observation(
     policy: NodeObservationPolicy,
     before: u64,
     after: u64,
-) -> Option<(u64, Resources)> {
+) -> Option<(u64, Resources, Option<u64>)> {
     policy
         .healthy_until(before, after, status.observed_at_ms)
         .filter(|_| {
             status.node == node.identity
                 && status.retention_slots == node.retention_slots
                 && status.free.fits(node.limit)
+                && status.free_execution_slots.is_none_or(|slots| {
+                    status.free.instances <= slots && slots <= node.limit.instances
+                })
         })
-        .map(|healthy_until| (healthy_until, status.free))
+        .map(|healthy_until| (healthy_until, status.free, status.free_execution_slots))
 }
 
 fn now() -> Result<u64, PortError> {
@@ -98,6 +107,7 @@ mod tests {
             mode: NodeMode::Accepting,
             healthy_until_ms: 0,
             free: Resources::ZERO,
+            free_execution_slots: None,
             templates: vec![],
             protocol_version: INTERNAL_PROTOCOL_VERSION,
         };
@@ -106,6 +116,7 @@ mod tests {
             retention_slots: 2,
             observed_at_ms: 150,
             free: limit,
+            free_execution_slots: Some(limit.instances),
         };
         let policy = NodeObservationPolicy {
             health_window_ms: 1000,
@@ -113,8 +124,38 @@ mod tests {
         };
         assert_eq!(
             accepted_observation(&node, &status, policy, 100, 200),
-            Some((1100, limit))
+            Some((1100, limit, Some(2)))
         );
+        // Full retention lanes (free.instances = 0) with available physical execution slot
+        // must be accepted and propagated for Resume admission.
+        let paused_full_lane = HostStatus {
+            free: Resources {
+                instances: 0,
+                ..limit
+            },
+            free_execution_slots: Some(1),
+            ..status.clone()
+        };
+        assert_eq!(
+            accepted_observation(&node, &paused_full_lane, policy, 100, 200),
+            Some((
+                1100,
+                Resources {
+                    instances: 0,
+                    ..limit
+                },
+                Some(1)
+            ))
+        );
+        // Contradictory execution-slot claims (below free.instances or above limit.instances) reject.
+        for bad_exec in [Some(1), Some(3)] {
+            let mut invalid = status.clone();
+            invalid.free_execution_slots = bad_exec;
+            assert_eq!(
+                accepted_observation(&node, &invalid, policy, 100, 200),
+                None
+            );
+        }
         for slots in [0, 1, 3] {
             status.retention_slots = slots;
             assert_eq!(accepted_observation(&node, &status, policy, 100, 200), None);

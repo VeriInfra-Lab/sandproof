@@ -698,30 +698,45 @@ theorem resume_node_reachable_exact_ok :
 theorem resume_node_fits_free_exact_ok :
     ResumeNodeFitsFreeExact := by
   intro snapshot required
-  unfold resume_node_fits_free
-  cases snapshot with
-  | none =>
-    simp
-  | some node =>
-    have hDisk : 0#u64 <= node.free.disk_bytes := by scalar_tac
-    dsimp only
-    constructor
-    · intro hOk
-      by_cases h1 : required.instances <= node.free.instances
-      · rw [if_pos h1] at hOk
-        by_cases h2 : required.cpu <= node.free.cpu
-        · rw [if_pos h2] at hOk
-          by_cases h3 : required.memory_bytes <= node.free.memory_bytes
-          · exact ⟨node, rfl, by scalar_tac, by scalar_tac, by scalar_tac⟩
-          · rw [if_neg h3] at hOk; simp at hOk
-        · rw [if_neg h2] at hOk; simp at hOk
-      · rw [if_neg h1] at hOk; simp at hOk
-    · rintro ⟨n, hEq, h1, h2, h3⟩
-      cases hEq
-      have h1' : required.instances <= node.free.instances := by scalar_tac
-      have h2' : required.cpu <= node.free.cpu := by scalar_tac
-      have h3' : required.memory_bytes <= node.free.memory_bytes := by scalar_tac
-      simp [h1', h2', h3', hDisk]
+  have hIff :
+      resume_node_fits_free snapshot required = ok true ↔
+        (∃ node : ResumeNodeSnapshot,
+          snapshot = some node ∧
+          required.instances.val ≤ node.free_execution_slots.val ∧
+          required.cpu.val ≤ node.free.cpu.val ∧
+          required.memory_bytes.val ≤ node.free.memory_bytes.val) := by
+    unfold resume_node_fits_free
+    cases snapshot with
+    | none =>
+      simp
+    | some node =>
+      have hDisk : 0#u64 <= node.free.disk_bytes := by scalar_tac
+      dsimp only
+      constructor
+      · intro hOk
+        by_cases h1 : required.instances <= node.free_execution_slots
+        · rw [if_pos h1] at hOk
+          by_cases h2 : required.cpu <= node.free.cpu
+          · rw [if_pos h2] at hOk
+            by_cases h3 : required.memory_bytes <= node.free.memory_bytes
+            · exact ⟨node, rfl, by scalar_tac, by scalar_tac, by scalar_tac⟩
+            · rw [if_neg h3] at hOk; simp at hOk
+          · rw [if_neg h2] at hOk; simp at hOk
+        · rw [if_neg h1] at hOk; simp at hOk
+      · rintro ⟨n, hEq, h1, h2, h3⟩
+        cases hEq
+        have h1' : required.instances <= node.free_execution_slots := by scalar_tac
+        have h2' : required.cpu <= node.free.cpu := by scalar_tac
+        have h3' : required.memory_bytes <= node.free.memory_bytes := by scalar_tac
+        simp [h1', h2', h3', hDisk]
+  refine ⟨hIff, ?_, ?_⟩
+  · intro node hSnap _ hExec hCpu hMem
+    exact hIff.mpr ⟨node, hSnap, hExec, hCpu, hMem⟩
+  · intro node hSnap hZero hPos
+    subst hSnap
+    unfold resume_node_fits_free
+    have hNotLe : ¬(required.instances <= node.free_execution_slots) := by scalar_tac
+    simp [hNotLe]
 
 @[qedup.proof of := NextCaptureStepExact]
 theorem next_capture_step_exact_ok :

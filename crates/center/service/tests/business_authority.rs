@@ -249,6 +249,7 @@ fn envelope_with_owners(owners: &[&str]) -> BusinessEnvelope<RegistryMetadata> {
                 mode: NodeMode::Accepting,
                 limit: resources(2),
                 free: resources(2),
+                free_execution_slots: None,
                 healthy_until_ms: 2000,
                 protocol_version: 2,
                 templates: vec![],

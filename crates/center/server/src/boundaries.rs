@@ -15,6 +15,7 @@ use sandproof_center_service::{
     CenterApplication, CenterBuildPort, CenterPort, RegisteredHosts, TemplateProvider,
     business::SharedBusinessAuthority, deployment::PrivateBuildBoundary,
 };
+use sandproof_controller_service::application::{Clock, SystemClock};
 use sandproof_data_transport::{TransferLimits, response};
 use std::{net::SocketAddr, sync::Arc};
 use tokio::net::TcpListener;
@@ -92,6 +93,17 @@ pub async fn bind<T: TemplateProvider>(
             .map_err(|_| "public branching boundary rejected")?,
         );
     }
+    let readyz_app = Arc::clone(&app);
+    public = public.merge(crate::readyz::router(
+        credentials.clone(),
+        Arc::clone(&admission),
+        Arc::new(move || {
+            let observed_at_ms =
+                u64::try_from(SystemClock.now_ms()?).map_err(|_| sandproof_api::PortError::Busy)?;
+            let snapshot = readyz_app.snapshot()?;
+            Ok((snapshot, observed_at_ms))
+        }),
+    ));
     let private = if let Some(private) = private {
         let router = sandproof_api::private_build_router_with_admission(
             Arc::new(CenterBuildPort::new(app)),

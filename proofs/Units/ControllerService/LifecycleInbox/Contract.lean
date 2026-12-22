@@ -21,6 +21,8 @@ open Extracted.SandproofControllerService.controller.lifecycle_inbox.native_reti
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.source_work.full
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.readiness.snapshot
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.access
+open Extracted.SandproofControllerService.controller.lifecycle_inbox.audit
+open Extracted.SandproofControllerService.controller.lifecycle_inbox.pending
 
 /-- Exact bidirectional characterization of `config_bounds_valid`: deployment and host epoch
 validity hold, all session/operation/byte bounds are within limits, and `config_required_bytes`
@@ -329,5 +331,45 @@ def DecideCheckpointRouteClassified : Prop :=
       ((session_terminal = true ∧ destroy_cleaned_ok = false) ∨
        (session_terminal = false ∧
          (session_incarnation ≠ some original_incarnation ∨ node_matches = false))))
+
+/-- Exact characterization of `decide_lifecycle_capacity_slots`: separates physical execution
+slots available for resuming retained sessions (`physical - pending_unmapped_exec`, saturating
+at 0) from `create_slots` for new sessions (`min execution_slots unused_lanes`). Preserves the
+cross-service invariant `create_slots ≤ execution_slots ≤ physical`, allowing a full-lane paused
+host (`unused_lanes = 0`, `physical ≥ 1`, `pending_unmapped_exec = 0`) to advertise
+`create_slots = 0` and `execution_slots = physical` while a physically full host (`physical = 0`)
+advertises zero for both. -/
+@[qedup.spec id := "decide_lifecycle_capacity_slots_exact", root := "sandproof_controller_service::controller::lifecycle_inbox::audit::decide_lifecycle_capacity_slots"]
+def DecideLifecycleCapacitySlotsExact : Prop :=
+  ∀ (physical unused_lanes pending_unmapped_exec : Std.U64),
+    ∃ out : LifecycleCapacitySlots,
+      decide_lifecycle_capacity_slots physical unused_lanes pending_unmapped_exec = ok out ∧
+      out.execution_slots.val = physical.val - pending_unmapped_exec.val ∧
+      out.create_slots.val = min (physical.val - pending_unmapped_exec.val) unused_lanes.val ∧
+      out.create_slots.val ≤ out.execution_slots.val ∧
+      out.execution_slots.val ≤ physical.val
+
+/-- Exact bidirectional characterization of `unload_completed_locally`: a recorded `Unload` is
+skipped by `lifecycle_pending_unloads` iff the local sandbox is non-terminal `Paused` with no
+active VM or network slot, holds a durable snapshot, has all VMs and network slots reclaimed,
+has reached `WorkflowStep::Complete`, and has no non-`Free` host slot. -/
+@[qedup.spec id := "unload_completed_locally_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::pending::unload_completed_locally"]
+def UnloadCompletedLocallyIff : Prop :=
+  ∀ (terminal : Bool) (phase : Phase)
+    (has_current_vm has_net_slot has_durable_snapshot
+     all_vms_reclaimed all_slots_reclaimed workflow_complete
+     has_non_free_host_slot : Bool),
+    unload_completed_locally terminal phase has_current_vm has_net_slot
+      has_durable_snapshot all_vms_reclaimed all_slots_reclaimed
+      workflow_complete has_non_free_host_slot = ok true ↔
+      (terminal = false ∧
+       phase = Phase.Paused ∧
+       has_current_vm = false ∧
+       has_net_slot = false ∧
+       has_durable_snapshot = true ∧
+       all_vms_reclaimed = true ∧
+       all_slots_reclaimed = true ∧
+       workflow_complete = true ∧
+       has_non_free_host_slot = false)
 
 end Proofs.Units.ControllerService.LifecycleInbox

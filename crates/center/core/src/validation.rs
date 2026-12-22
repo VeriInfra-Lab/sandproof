@@ -167,7 +167,9 @@ impl CenterState {
                 protocol_matches,
                 accepting,
                 reserved_fits_limit,
-            );
+            ) && node
+                .free_execution_slots
+                .is_none_or(|slots| node.free.instances <= slots && slots <= node.limit.instances);
             index += 1;
         }
         valid
