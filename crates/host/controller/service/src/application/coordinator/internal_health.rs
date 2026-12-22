@@ -75,11 +75,26 @@ impl<H: ControllerHost> ControllerApplication<H> {
         node: &NodeIdentity,
         compute: ComputeLimits,
     ) -> Result<(u64, Resources), ApplicationError> {
+        let (observed_at_ms, free, _) = self.internal_free_capacity(node, compute)?;
+        Ok((observed_at_ms, free))
+    }
+
+    /// Physical free capacity split into new-session `Resources` (`free.instances`
+    /// requires both a physical execution slot and an unused open retention lane)
+    /// and `free_execution_slots` (physical execution slots available for existing
+    /// sessions such as `Resume` that already own their retention lane).
+    /// # Errors
+    /// Unknown host state or shared corruption cannot produce a healthy report.
+    pub fn internal_free_capacity(
+        &self,
+        node: &NodeIdentity,
+        compute: ComputeLimits,
+    ) -> Result<(u64, Resources, u64), ApplicationError> {
         let (host, bounded, namespace) = {
             let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
             inner
                 .journal
-                .lifecycle_available_instances(node)
+                .lifecycle_capacity_slots(node)
                 .map_err(map_journal)?;
             let bounded = inner
                 .journal
@@ -105,10 +120,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
         );
         let (cpu, memory) = host.available_compute()?;
         let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-        let slots =
+        let capacity =
             inner
                 .journal
-                .lifecycle_available_instances(node)
+                .lifecycle_capacity_slots(node)
                 .map_err(|error| match error {
                     JournalError::Conflict => ApplicationError::Invalid,
                     other => map_journal(other),
@@ -131,7 +146,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             instances: available_resource(
                 self.config.limits.max_active_global,
                 usage.instances,
-                slots,
+                capacity.create_slots,
             ),
             cpu: available_resource(compute.max_vcpus_global, usage.cpu, cpu),
             memory_bytes: available_resource(
@@ -141,9 +156,15 @@ impl<H: ControllerHost> ControllerApplication<H> {
             ),
             disk_bytes: available_resource(pool.rootfs_budget_bytes, usage.disk_bytes, disk),
         };
+        let free_execution_slots = available_resource(
+            self.config.limits.max_active_global,
+            usage.instances,
+            capacity.execution_slots,
+        );
         Ok((
             u64::try_from(self.clock.now_ms()?).map_err(|_| ApplicationError::Invalid)?,
             free,
+            free_execution_slots,
         ))
     }
     /// Inspect the ORIGINAL authority under its application lock. This is not

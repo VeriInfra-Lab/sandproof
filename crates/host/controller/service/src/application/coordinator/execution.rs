@@ -291,6 +291,22 @@ impl<H: ControllerHost> ControllerApplication<H> {
         }
     }
 
+    fn prepare_workflow_turn(&self, sandbox: core::SandboxId) -> Result<Arc<H>, ApplicationError> {
+        let host = {
+            let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            inner
+                .journal
+                .close_released_lifecycle_execution(sandbox, &mut NeverCrash)
+                .map_err(map_journal)?;
+            Arc::clone(&inner.host)
+        };
+        self.prepare_unload_drain(sandbox, host.as_ref())?;
+        self.prepare_execution(sandbox, host.as_ref())?;
+        self.reconcile_current_actions(sandbox, host.as_ref())?;
+        self.prepare_original_continue_if_ended(sandbox, host.as_ref())?;
+        Ok(host)
+    }
+
     /// One bounded turn for an original sandbox. Host I/O uses the same shared
     /// host; no global management or host mutex is held during execution.
     /// # Errors
@@ -301,20 +317,8 @@ impl<H: ControllerHost> ControllerApplication<H> {
         sandbox: core::SandboxId,
     ) -> Result<bool, ApplicationError> {
         let _active = self.acquire_sandbox(sandbox)?;
-        self.inner
-            .lock()
-            .map_err(|_| ApplicationError::Busy)?
-            .journal
-            .close_released_lifecycle_execution(sandbox, &mut NeverCrash)
-            .map_err(map_journal)?;
-        let host = {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            Arc::clone(&inner.host)
-        };
-        self.prepare_unload_drain(sandbox, host.as_ref())?;
-        self.prepare_execution(sandbox, host.as_ref())?;
-        self.reconcile_current_actions(sandbox, host.as_ref())?;
-        self.prepare_original_continue_if_ended(sandbox, host.as_ref())?;
+        let host = self.prepare_workflow_turn(sandbox)?;
+        let mut progressed = false;
         for _ in 0..128 {
             self.observe_capture_ends(sandbox, host.as_ref())?;
             // The failed Pause can have no reserved snapshot. Publish its exact
@@ -338,6 +342,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                             .journal
                             .apply(*input, &mut NeverCrash)
                             .map_err(map_journal)?;
+                        progressed = true;
                         continue;
                     }
                     core::workflow::WorkflowStep::Claim => {
@@ -348,7 +353,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         else {
                             // Epoch/unresolved guards in the authoritative claim
                             // may veto the preview. Yield instead of busy-spinning.
-                            return Ok(false);
+                            return Ok(progressed);
                         };
                         action
                     }
@@ -361,20 +366,22 @@ impl<H: ControllerHost> ControllerApplication<H> {
                                 &mut NeverCrash,
                             )
                             .map_err(map_journal)?;
+                        progressed = true;
                         continue;
                     }
                     core::workflow::WorkflowStep::Complete => {
                         drop(inner);
-                        return self.release_current_slot(sandbox, host.as_ref());
+                        return Ok(self.release_current_slot(sandbox, host.as_ref())? || progressed);
                     }
                     core::workflow::WorkflowStep::Blocked => {
                         drop(inner);
                         if self.prepare_original_continue_if_ended(sandbox, host.as_ref())? {
+                            progressed = true;
                             continue;
                         }
                         return Ok(self
                             .publish_original_continue_if_ready(sandbox, host.as_ref())?
-                            .unwrap_or(false));
+                            .unwrap_or(progressed));
                     }
                 }
             };
@@ -382,6 +389,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 Ok(result) => result,
                 Err(error) => {
                     if self.prepare_original_continue_if_ended(sandbox, host.as_ref())? {
+                        progressed = true;
                         continue;
                     }
                     return Err(error);
@@ -393,12 +401,14 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     .journal
                     .complete(&receipt, &mut NeverCrash)
                     .map_err(map_journal)?;
+                progressed = true;
             } else {
                 drop(inner);
                 if self.prepare_original_continue_if_ended(sandbox, host.as_ref())? {
+                    progressed = true;
                     continue;
                 }
-                return Ok(false);
+                return Ok(progressed);
             }
         }
         // A finite turn is a fairness bound, not a failure or a new job queue.
@@ -501,7 +511,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         && *p != core::maintenance::slots::HostSlotPhase::Free
                 })
             else {
-                return Ok(true);
+                return Ok(false);
             };
             inner.revoke_data(sandbox);
             let watches_dropped = watches_revoked_and_empty(&inner, sandbox);

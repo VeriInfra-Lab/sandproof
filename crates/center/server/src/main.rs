@@ -14,6 +14,8 @@ mod entry;
 #[cfg(unix)]
 mod observation;
 #[cfg(unix)]
+mod readyz;
+#[cfg(unix)]
 mod runtime;
 
 use cli::Command;

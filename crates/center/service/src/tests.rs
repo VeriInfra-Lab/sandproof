@@ -191,6 +191,7 @@ fn state() -> CenterState {
             mode: NodeMode::Accepting,
             healthy_until_ms: u64::MAX,
             free: resources(8),
+            free_execution_slots: None,
             templates: vec![AvailableTemplate {
                 revision: template().revision,
                 digest: template().digest,

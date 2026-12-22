@@ -78,6 +78,7 @@ pub(super) fn authority_at_with_limit(
                 mode: NodeMode::Accepting,
                 limit: RESOURCES,
                 free: RESOURCES,
+                free_execution_slots: None,
                 healthy_until_ms: 2000,
                 protocol_version: 2,
                 templates: vec![],

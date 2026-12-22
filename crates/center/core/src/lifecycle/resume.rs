@@ -167,6 +167,7 @@ pub(crate) struct ResumeNodeSnapshot {
     pub(crate) healthy_until_ms: u64,
     pub(crate) protocol_version: u16,
     pub(crate) free: sandproof_protocol::internal::lifecycle::Resources,
+    pub(crate) free_execution_slots: u64,
 }
 
 pub(crate) fn resume_node_reachable(
@@ -192,7 +193,7 @@ pub(crate) fn resume_node_fits_free(
         return false;
     };
     let disk_bytes = 0u64;
-    required.instances <= node.free.instances
+    required.instances <= node.free_execution_slots
         && required.cpu <= node.free.cpu
         && required.memory_bytes <= node.free.memory_bytes
         && disk_bytes <= node.free.disk_bytes
@@ -290,6 +291,7 @@ impl CenterState {
                 healthy_until_ms: node.healthy_until_ms,
                 protocol_version: node.protocol_version,
                 free: node.free,
+                free_execution_slots: node.effective_free_execution_slots(),
             });
         let node_reachable = self.node_is_reachable(&prior.intent.request.binding.node, now_ms)
             && resume_node_reachable(
@@ -537,6 +539,7 @@ mod tests {
             healthy_until_ms: 500,
             protocol_version: INTERNAL_PROTOCOL_VERSION,
             free,
+            free_execution_slots: 1,
         };
         let draining = Some(draining_snap);
         assert!(resume_node_reachable(
@@ -550,6 +553,30 @@ mod tests {
             INTERNAL_PROTOCOL_VERSION
         ));
         assert!(resume_node_fits_free(draining, required));
+
+        // Full retention lanes (free.instances = 0 for new Create) must still
+        // permit Resume when a physical execution slot is free.
+        let full_lane_paused = Some(ResumeNodeSnapshot {
+            free: Resources {
+                instances: 0,
+                ..free
+            },
+            free_execution_slots: 1,
+            ..draining_snap
+        });
+        assert!(resume_node_fits_free(full_lane_paused, required));
+
+        // Physically full execution slots (free_execution_slots = 0) must still
+        // reject Resume even when CPU and RAM have headroom.
+        let physically_full = Some(ResumeNodeSnapshot {
+            free: Resources {
+                instances: 0,
+                ..free
+            },
+            free_execution_slots: 0,
+            ..draining_snap
+        });
+        assert!(!resume_node_fits_free(physically_full, required));
 
         let bad_proto = Some(ResumeNodeSnapshot {
             protocol_version: INTERNAL_PROTOCOL_VERSION + 1,

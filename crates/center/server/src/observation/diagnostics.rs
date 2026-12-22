@@ -124,6 +124,7 @@ mod tests {
             mode: NodeMode::Accepting,
             healthy_until_ms: 1100,
             free: Resources::ZERO,
+            free_execution_slots: None,
             templates: vec![],
             protocol_version: INTERNAL_PROTOCOL_VERSION,
         }
@@ -141,6 +142,7 @@ mod tests {
             retention_slots: 2,
             observed_at_ms: 150,
             free: Resources::ZERO,
+            free_execution_slots: None,
         };
         assert!(
             Record::from_observation(0, &node, Some(&status), policy, 100, 200, true).is_none()
@@ -172,7 +174,7 @@ mod tests {
         }
         status.observed_at_ms = 1150;
         let accepted = super::super::accepted_observation(&node, &status, policy, 1100, 1200);
-        assert_eq!(accepted, Some((2100, Resources::ZERO)));
+        assert_eq!(accepted, Some((2100, Resources::ZERO, None)));
         let recovered = Record::from_observation(
             0,
             &node,

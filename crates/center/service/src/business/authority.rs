@@ -203,11 +203,29 @@ impl SharedBusinessAuthority {
         healthy_until_ms: u64,
         free: sandproof_protocol::internal::lifecycle::Resources,
     ) -> Result<(), PortError> {
+        self.refresh_node_capacity(node, healthy_until_ms, free, None)
+    }
+    /// Refresh the authenticated physical veto, health, and split execution-slot
+    /// headroom (`free_execution_slots` for resuming retained sessions).
+    /// # Errors
+    /// Rejects unknown nodes, impossible free quantities and shared store faults.
+    pub fn refresh_node_capacity(
+        &self,
+        node: &NodeIdentity,
+        healthy_until_ms: u64,
+        free: sandproof_protocol::internal::lifecycle::Resources,
+        free_execution_slots: Option<u64>,
+    ) -> Result<(), PortError> {
         let mut authority = self.0.lock().map_err(|_| PortError::OutcomeUnknown)?;
         authority.snapshot_envelope().map_err(authority_error)?;
         authority
             .decide(|current| {
-                let center = current.center.refresh_node(node, healthy_until_ms, free)?;
+                let center = current.center.refresh_node_capacity(
+                    node,
+                    healthy_until_ms,
+                    free,
+                    free_execution_slots,
+                )?;
                 Ok((
                     Envelope {
                         center,

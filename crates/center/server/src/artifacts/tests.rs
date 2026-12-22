@@ -195,6 +195,7 @@ fn seeded_authority(
                 role: NodeRole::Runtime,
                 limit: resources(),
                 free: Resources::ZERO,
+                free_execution_slots: None,
                 healthy_until_ms: 0,
                 mode: NodeMode::Accepting,
                 protocol_version: 2,

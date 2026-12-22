@@ -559,10 +559,10 @@ impl StatusReceiver for RegisteredHost {
         request
             .validate(&self.node)
             .map_err(|_| ReceiveError::Conflict)?;
-        let (observed_at_ms, free) = self
+        let (observed_at_ms, free, free_execution_slots) = self
             .facade
             .lifecycle()
-            .free_resources(self.node.clone(), self.compute)
+            .free_capacity(self.node.clone(), self.compute)
             .await
             .map_err(|_| ReceiveError::Unavailable)?;
         Ok(HostStatus {
@@ -570,6 +570,7 @@ impl StatusReceiver for RegisteredHost {
             retention_slots: self.retention_slots,
             observed_at_ms,
             free,
+            free_execution_slots: Some(free_execution_slots),
         })
     }
 }
