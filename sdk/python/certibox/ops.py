@@ -1321,7 +1321,16 @@ def build_host_config(
     max_disk_global = rootfs_budget_bytes + cleanup_reserve
     memory_copy_bytes = max(4 * GIB, (memory_mib + 512) * MIB)
     disk_copy_bytes = max(rootfs_bytes, 1 * GIB)
-    material_hard_bytes = max(16 * GIB, memory_copy_bytes + disk_copy_bytes + 1 * GIB)
+    state_copy_bytes = 10_000_000
+    # Matches Rust full_capture_reservation() in controller/lifecycle_inbox/source_work/full.rs:
+    #   (state_bytes + memory_bytes + disk_bytes) * 2 + (2 * 262_144 + 65_536) per retained session.
+    per_session_capture_reserve = (
+        2 * (state_copy_bytes + memory_mib * MIB + disk_copy_bytes) + 2 * 262_144 + 65_536
+    )
+    material_hard_bytes = max(
+        16 * GIB,
+        per_session_capture_reserve * effective_retention + 2 * GIB,
+    )
     material_hard_inodes = 4096
     max_transfers = max(8, max_active * 4)
 
@@ -1865,6 +1874,21 @@ def validate_host_config(config: dict[str, Any]) -> None:
         raise OpsError("host.json capture.layout_parent/v must equal native.chroot_base")
     if config["source_observation"]["max_material_bytes"] != config["capture"]["material_project"]["hard_bytes"]:
         raise OpsError("host.json source_observation.max_material_bytes must equal material_project.hard_bytes")
+    min_single_capture_reserve = (
+        2
+        * (
+            int(config["capture"]["state_copy_bytes"])
+            + int(native["memory_mib"]) * MIB
+            + int(config["capture"]["disk_copy_bytes"])
+        )
+        + 2 * 262_144
+        + 65_536
+    )
+    if int(config["source_observation"]["max_material_bytes"]) < min_single_capture_reserve:
+        raise OpsError(
+            "host.json source_observation.max_material_bytes is smaller than a single "
+            f"full_capture_reservation ({min_single_capture_reserve} bytes)"
+        )
     if config["source_observation"]["max_disk_bytes"] < config["capture"]["disk_copy_bytes"]:
         raise OpsError("host.json source_observation.max_disk_bytes must be >= capture.disk_copy_bytes")
 

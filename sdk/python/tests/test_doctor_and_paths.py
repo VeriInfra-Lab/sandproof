@@ -33,6 +33,7 @@ from certibox.ops import (  # noqa: E402
     _ensure_cgroup_parent_delegated,
     _stage_binary_if_needed,
     allocate_short_alias,
+    build_host_config,
     cleanup_short_alias,
     down_deployment,
     format_doctor_report,
@@ -406,6 +407,28 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             bad_inodes["native"]["bounded_host"]["physical_storage"]["filesystem_overhead_inodes"] = 8192
             with self.assertRaises(OpsError):
                 validate_host_config(bad_inodes)
+
+            # 10 GiB rootfs must auto-size material_project.hard_bytes >= 2*(state+mem+disk)+metadata
+            with mock.patch(
+                "certibox.ops._sha256_and_size",
+                side_effect=[("1" * 64, 44 * MIB), ("2" * 64, 10 * 1024 * 1024 * 1024)],
+            ):
+                large_cfg = build_host_config(
+                    state_dir=state_dir,
+                    capture_layout_parent=Path("/run/cb/ab12"),
+                    deployment_id="cb-large",
+                    center_id="center-local",
+                    kernel=tpl_dir / "vmlinux",
+                    rootfs=tpl_dir / "rootfs.ext4",
+                    max_active=1,
+                    retention_slots=1,
+                    memory_mib=512,
+                )
+            validate_host_config(large_cfg)
+            self.assertGreaterEqual(
+                large_cfg["capture"]["material_project"]["hard_bytes"],
+                2 * (10_000_000 + 512 * MIB + 10 * 1024 * 1024 * 1024) + 2 * 262_144 + 65_536,
+            )
 
             # 4. Private 0o500 binary staging helper creates single-link 0o500 executable copy
             fake_bin = tmp_path / "fake-host"
