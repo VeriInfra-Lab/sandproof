@@ -1,4 +1,4 @@
-"""Unified ``certibox`` CLI entrypoint for ops, Mode 1/2 sandbox control, and stdio MCP."""
+"""Unified ``verinest`` CLI entrypoint for ops, Mode 1/2 sandbox control, and stdio MCP."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import shlex
 import sys
 from typing import Any
 
-from .client import CertiBoxClient
-from .mcp_server import CertiBoxMcpServer
+from .client import VeriNestClient
+from .mcp_server import VeriNestMcpServer
 from .ops import (
     DEFAULT_NAMESPACE,
     DEFAULT_PROJECT_ID,
@@ -27,7 +27,7 @@ from .ops import (
     run_doctor,
     up_deployment,
 )
-from .protocol import CertiBoxError
+from .protocol import VeriNestError
 
 
 def _parse_kv_pairs(items: list[str] | None, *, flag: str) -> dict[str, str]:
@@ -46,10 +46,16 @@ def _effective_state_dir(args: argparse.Namespace) -> Path:
     return Path(cmd_dir or top_dir or default_state_dir())
 
 
-def _resolve_client(args: argparse.Namespace) -> CertiBoxClient:
-    url = getattr(args, "url", None) or os.environ.get("CERTIBOX_URL") or os.environ.get("SANDPROOF_URL")
+def _resolve_client(args: argparse.Namespace) -> VeriNestClient:
+    url = (
+        getattr(args, "url", None)
+        or os.environ.get("VERINEST_URL")
+        or os.environ.get("CERTIBOX_URL")
+        or os.environ.get("SANDPROOF_URL")
+    )
     api_key = (
         getattr(args, "api_key", None)
+        or os.environ.get("VERINEST_API_KEY")
         or os.environ.get("CERTIBOX_API_KEY")
         or os.environ.get("SANDPROOF_API_KEY")
     )
@@ -62,7 +68,7 @@ def _resolve_client(args: argparse.Namespace) -> CertiBoxClient:
             key_file = Path(meta["api_key_file"])
             if key_file.is_file():
                 api_key = key_file.read_text(encoding="utf-8").strip()
-    return CertiBoxClient(base_url=url, api_key=api_key)
+    return VeriNestClient(base_url=url, api_key=api_key)
 
 
 def _emit(payload: Any, *, as_json: bool, text_formatter: Any = None) -> None:
@@ -83,7 +89,7 @@ def _add_data_dir_arg(subparser: argparse.ArgumentParser) -> None:
         dest="cmd_state_dir",
         type=Path,
         default=None,
-        help="Local deployment state/data directory (env: CERTIBOX_STATE_DIR / CERTIBOX_DATA_DIR)",
+        help="Local deployment state/data directory (env: VERINEST_STATE_DIR / VERINEST_DATA_DIR)",
     )
 
 
@@ -172,18 +178,18 @@ def _collect_init_kwargs(args: argparse.Namespace) -> dict[str, Any]:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="certibox",
-        description="CertiBox unified CLI: local ops, Mode 1/2 sandbox control, and stdio MCP server.",
+        prog="verinest",
+        description="VeriNest unified CLI: local ops, Mode 1/2 sandbox control, and stdio MCP server.",
     )
-    parser.add_argument("--url", help="Center API URL (env: CERTIBOX_URL / SANDPROOF_URL)")
-    parser.add_argument("--api-key", help="API key (env: CERTIBOX_API_KEY / SANDPROOF_API_KEY)")
+    parser.add_argument("--url", help="Center API URL (env: VERINEST_URL / SANDPROOF_URL)")
+    parser.add_argument("--api-key", help="API key (env: VERINEST_API_KEY / SANDPROOF_API_KEY)")
     parser.add_argument(
         "--state-dir",
         "--data-dir",
         dest="state_dir",
         type=Path,
         default=None,
-        help="Local deployment state/data directory (env: CERTIBOX_STATE_DIR / CERTIBOX_DATA_DIR)",
+        help="Local deployment state/data directory (env: VERINEST_STATE_DIR / VERINEST_DATA_DIR)",
     )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
@@ -218,7 +224,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_down = sub.add_parser("down", help="Stop local services and verify zero residue")
     _add_data_dir_arg(p_down)
     p_down.add_argument("--force", action="store_true", help="Send SIGKILL immediately")
-    p_down.add_argument("--keep-alias", action="store_true", help="Keep /run/cb/<id> alias")
+    p_down.add_argument("--keep-alias", action="store_true", help="Keep /run/vn/<id> alias")
     p_down.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_status = sub.add_parser("status", help="Show cluster readyz / process status or one sandbox status")
@@ -402,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.mcp_api_key:
                 args.api_key = args.mcp_api_key
             client = _resolve_client(args)
-            server = CertiBoxMcpServer(
+            server = VeriNestMcpServer(
                 client,
                 default_template=args.default_template,
                 auto_create=not args.no_auto_create,
@@ -536,10 +542,10 @@ def main(argv: list[str] | None = None) -> int:
 
         parser.error(f"unhandled command: {cmd}")
         return 2
-    except (CertiBoxError, OpsError, ValueError, OSError) as exc:
+    except (VeriNestError, OpsError, ValueError, OSError) as exc:
         if as_json:
             err_obj: dict[str, Any] = {"error": type(exc).__name__, "message": str(exc)}
-            if isinstance(exc, CertiBoxError):
+            if isinstance(exc, VeriNestError):
                 if exc.status_code is not None:
                     err_obj["status_code"] = exc.status_code
                 if exc.reason is not None:
