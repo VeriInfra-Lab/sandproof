@@ -67,6 +67,9 @@ jobs:
           export SANDPROOF_REDIS_SERVER="$redis_server"
           export CARGO_NET_OFFLINE=true
           bash scripts/check-distributed-contract.sh
+      - name: Check CertiBox Python SDK, CLI, ops, and stdio MCP unit tests
+        if: steps.scope.outputs.skip != 'true'
+        run: PYTHONPATH=sdk/python bash scripts/python-entry.sh -m unittest discover -s sdk/python/tests -v
 
   harbor-inputs:
     runs-on: [self-hosted, Linux, X64, sandproof-ci-harbor]

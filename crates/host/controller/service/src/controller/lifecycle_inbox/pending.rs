@@ -121,8 +121,38 @@ impl ControllerJournal {
     }
 }
 
+/// Pure guard deciding whether a recorded `Unload` has already finished all
+/// local workflow, VM/slot reclamation, and host-slot release steps so the
+/// driver scheduler does not re-scan and spin on idle `Paused` sandboxes.
+#[must_use]
+#[allow(clippy::fn_params_excessive_bools, clippy::too_many_arguments)]
+pub(crate) fn unload_completed_locally(
+    terminal: bool,
+    phase: core::Phase,
+    has_current_vm: bool,
+    has_net_slot: bool,
+    has_durable_snapshot: bool,
+    all_vms_reclaimed: bool,
+    all_slots_reclaimed: bool,
+    workflow_complete: bool,
+    has_non_free_host_slot: bool,
+) -> bool {
+    !terminal
+        && matches!(phase, core::Phase::Paused)
+        && !has_current_vm
+        && !has_net_slot
+        && has_durable_snapshot
+        && all_vms_reclaimed
+        && all_slots_reclaimed
+        && workflow_complete
+        && !has_non_free_host_slot
+}
+
 impl ControllerJournal {
     /// Bounded current Unload intents from the original durable inbox.
+    /// Already-completed Unloads (local `Paused`, all VMs/slots reclaimed,
+    /// workflow complete, and host slot `Free`) are excluded so idle paused
+    /// sandboxes do not trigger continuous scheduler polling.
     /// # Errors
     /// Missing/foreign protected registration or corrupted state refuses.
     pub fn lifecycle_pending_unloads(
@@ -137,24 +167,74 @@ impl ControllerJournal {
         if &inbox.config.node != node {
             return Err(JournalError::Conflict);
         }
-        let pending = inbox
-            .sessions
-            .iter()
-            .filter(|s| !s.terminal)
-            .filter_map(|s| {
-                s.entries.iter().find(|e| {
-                    e.intent.accepted_version == s.current_version
-                        && matches!(
-                            e.intent.request.operation,
-                            LifecycleOperation::Unload { .. }
-                        )
-                        && e.unload_resolution
-                            .as_ref()
-                            .is_none_or(|r| r.result().is_none())
-                })
-            })
-            .map(|e| e.intent.clone())
-            .collect();
+        let host_slots = match super::super::bounded::config(&tx)? {
+            Some(host) => super::super::bounded::validate_contexts(&tx, &world, &host)?,
+            None => Vec::new(),
+        };
+        let mut pending = Vec::new();
+        for s in &inbox.sessions {
+            if s.terminal {
+                continue;
+            }
+            let Some(e) = s.entries.iter().find(|e| {
+                e.intent.accepted_version == s.current_version
+                    && matches!(
+                        e.intent.request.operation,
+                        LifecycleOperation::Unload { .. }
+                    )
+                    && e.unload_resolution
+                        .as_ref()
+                        .is_none_or(|r| r.result().is_none())
+            }) else {
+                continue;
+            };
+            if let Some(local) = s.local {
+                let row = world
+                    .sandbox_record(local.sandbox)
+                    .ok_or(JournalError::CorruptStore)?;
+                if row.owner != local.owner {
+                    return Err(JournalError::CorruptStore);
+                }
+                let resources = world.resource_index(local.sandbox);
+                let all_vms_reclaimed = resources.vms.iter().all(|vm| {
+                    world
+                        .vm_record(*vm)
+                        .is_some_and(|v| v.status == core::VmStatus::Reclaimed)
+                });
+                let all_slots_reclaimed = resources.slots.iter().all(|slot| {
+                    world
+                        .slot_record(*slot)
+                        .is_some_and(|sl| sl.reclaimed && !sl.active)
+                });
+                let workflow_complete = matches!(
+                    core::workflow::next_step(&world, local.sandbox),
+                    core::workflow::WorkflowStep::Complete
+                );
+                let has_non_free_host_slot = host_slots.iter().any(|context| {
+                    context.binding.sandbox == local.sandbox
+                        && world
+                            .maintenance_state()
+                            .and_then(|state| state.host_slot(context.position))
+                            .is_none_or(|slot| {
+                                slot.phase != core::maintenance::slots::HostSlotPhase::Free
+                            })
+                });
+                if unload_completed_locally(
+                    row.terminal,
+                    row.phase,
+                    row.current_vm.is_some(),
+                    row.net_slot.is_some(),
+                    row.durable_snapshot.is_some(),
+                    all_vms_reclaimed,
+                    all_slots_reclaimed,
+                    workflow_complete,
+                    has_non_free_host_slot,
+                ) {
+                    continue;
+                }
+            }
+            pending.push(e.intent.clone());
+        }
         self.committed_world.check_identity(&tx)?;
         tx.commit()?;
         Ok(pending)

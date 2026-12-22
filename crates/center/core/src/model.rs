@@ -109,9 +109,25 @@ pub struct NodeRegistration {
     pub healthy_until_ms: u64,
     /// Physical free is a veto; never a replacement for reservations.
     pub free: Resources,
+    /// Physical execution slots available for resuming an existing session that
+    /// already owns a retention lane (`free.instances <= free_execution_slots <= limit.instances`).
+    /// Legacy/omitted payloads default to `None`, falling back to `free.instances`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_execution_slots: Option<u64>,
     /// Available immutable template revisions; finite registration, not aliases.
     pub templates: Vec<AvailableTemplate>,
     pub protocol_version: u16,
+}
+impl NodeRegistration {
+    /// Physical execution slots available for resuming a paused session whose
+    /// retention lane is already allocated. Falls back to `free.instances` when omitted.
+    #[must_use]
+    pub const fn effective_free_execution_slots(&self) -> u64 {
+        match self.free_execution_slots {
+            Some(slots) => slots,
+            None => self.free.instances,
+        }
+    }
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -414,6 +430,21 @@ impl CenterState {
         healthy_until_ms: u64,
         free: Resources,
     ) -> Result<Self, DecisionError> {
+        self.refresh_node_capacity(identity, healthy_until_ms, free, None)
+    }
+
+    /// Refresh the authenticated physical/time veto together with optional
+    /// execution-slot capacity for resuming already-retained sessions.
+    /// # Errors
+    /// Wrong node generations, capacity beyond the protected limit, or
+    /// `free_execution_slots < free.instances` reject.
+    pub fn refresh_node_capacity(
+        &self,
+        identity: &NodeIdentity,
+        healthy_until_ms: u64,
+        free: Resources,
+        free_execution_slots: Option<u64>,
+    ) -> Result<Self, DecisionError> {
         if !self.is_valid() {
             return Err(DecisionError::Invalid);
         }
@@ -423,11 +454,15 @@ impl CenterState {
             .iter_mut()
             .find(|node| node.identity == *identity)
             .ok_or(DecisionError::NotFound)?;
-        if !free.fits(node.limit) {
+        if !free.fits(node.limit)
+            || free_execution_slots
+                .is_some_and(|slots| slots < free.instances || slots > node.limit.instances)
+        {
             return Err(DecisionError::Invalid);
         }
         node.healthy_until_ms = healthy_until_ms;
         node.free = free;
+        node.free_execution_slots = free_execution_slots;
         Ok(next)
     }
 }

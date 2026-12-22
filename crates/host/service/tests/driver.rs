@@ -189,8 +189,8 @@ async fn authority_fault_during_advance_halts_before_another_healthy_request() {
 }
 
 async fn assert_initial_host_status(host: &HostLifecycle<local::TestHost>) {
-    let (observed_at_ms, free) = host
-        .free_resources(config().node, config().compute)
+    let (observed_at_ms, free, free_execution_slots) = host
+        .free_capacity(config().node, config().compute)
         .await
         .unwrap();
     let status = HostStatus {
@@ -198,6 +198,7 @@ async fn assert_initial_host_status(host: &HostLifecycle<local::TestHost>) {
         retention_slots: 2,
         observed_at_ms,
         free,
+        free_execution_slots: Some(free_execution_slots),
     };
     status
         .validate_for(&StatusRequest {

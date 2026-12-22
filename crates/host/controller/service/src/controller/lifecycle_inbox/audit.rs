@@ -7,7 +7,7 @@ use crate::{
 use sandbox_controller_core as core;
 use sandproof_protocol::{
     internal::NodeIdentity,
-    lifecycle::{OperationBinding, TerminalLifecycleObservation},
+    lifecycle::{LifecycleOperation, OperationBinding, TerminalLifecycleObservation},
 };
 use serde::Serialize;
 
@@ -104,12 +104,45 @@ pub(in crate::controller) fn snapshot(
     })
 }
 
+/// Split host capacity separating brand-new session creation (which needs an
+/// unused open retention lane) from resuming an existing session that already
+/// owns its retention lane (which needs only a free physical execution slot).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LifecycleCapacitySlots {
+    pub create_slots: u64,
+    pub execution_slots: u64,
+}
+
+/// Pure host capacity split extracted for Lean 4 verification.
+#[must_use]
+pub(crate) fn decide_lifecycle_capacity_slots(
+    physical: u64,
+    unused_lanes: u64,
+    pending_unmapped_exec: u64,
+) -> LifecycleCapacitySlots {
+    let execution_slots = physical.saturating_sub(pending_unmapped_exec);
+    let create_slots = if execution_slots < unused_lanes {
+        execution_slots
+    } else {
+        unused_lanes
+    };
+    LifecycleCapacitySlots {
+        create_slots,
+        execution_slots,
+    }
+}
+
 impl ControllerJournal {
-    /// Checked current-format capacity for new logical sessions, not permission
-    /// to release a previous session or overwrite retained operation identities.
+    /// Checked current-format split capacity: `create_slots` requires both a
+    /// free physical slot and an unused open retention lane; `execution_slots`
+    /// requires only a physical slot not already committed to unmapped pending
+    /// `Create`/`Resume` work, allowing a full-lane paused host to admit `Resume`.
     /// # Errors
     /// Foreign node, missing registration or corrupt authority refuses.
-    pub fn lifecycle_available_instances(&self, node: &NodeIdentity) -> Result<u64, JournalError> {
+    pub fn lifecycle_capacity_slots(
+        &self,
+        node: &NodeIdentity,
+    ) -> Result<LifecycleCapacitySlots, JournalError> {
         let world = self.world()?;
         let tx = self.journal.connection.unchecked_transaction()?;
         self.committed_world.check_identity(&tx)?;
@@ -130,7 +163,38 @@ impl ControllerJournal {
                         .any(|session| session.retention.slot == lane.slot)
             })
             .count();
+        let pending_unmapped_exec = inbox
+            .sessions
+            .iter()
+            .filter(|session| !session.terminal && session.refusal.is_none())
+            .filter(|session| {
+                session.entries.iter().any(|entry| {
+                    entry.intent.accepted_version == session.current_version
+                        && match entry.intent.request.operation {
+                            LifecycleOperation::Create { .. } => session.local.is_none(),
+                            LifecycleOperation::Resume { .. } => entry.local_operation.is_none(),
+                            _ => false,
+                        }
+                })
+            })
+            .count();
         tx.commit()?;
-        Ok(physical.min(u64::try_from(unused).map_err(|_| JournalError::CorruptStore)?))
+        let unused_u64 = u64::try_from(unused).map_err(|_| JournalError::CorruptStore)?;
+        let pending_u64 =
+            u64::try_from(pending_unmapped_exec).map_err(|_| JournalError::CorruptStore)?;
+        Ok(decide_lifecycle_capacity_slots(
+            physical,
+            unused_u64,
+            pending_u64,
+        ))
+    }
+
+    /// Checked current-format capacity for new logical sessions, not permission
+    /// to release a previous session or overwrite retained operation identities.
+    /// # Errors
+    /// Foreign node, missing registration or corrupt authority refuses.
+    pub fn lifecycle_available_instances(&self, node: &NodeIdentity) -> Result<u64, JournalError> {
+        self.lifecycle_capacity_slots(node)
+            .map(|slots| slots.create_slots)
     }
 }

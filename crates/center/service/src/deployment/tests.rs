@@ -1097,6 +1097,7 @@ fn cache_cutoff_crosses_256_and_respects_original_redis_budget() {
                 mode: NodeMode::Accepting,
                 limit: resources,
                 free: Resources::ZERO,
+                free_execution_slots: None,
                 templates,
                 protocol_version: 2,
                 healthy_until_ms: 0,

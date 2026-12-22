@@ -290,6 +290,7 @@ fn authenticate<P>(state: &ApiState<P>, headers: &HeaderMap) -> Result<String, A
 enum ApiFailure {
     Unauthorized,
     BadRequest,
+    AdmissionLimit,
     Port(PortError),
 }
 
@@ -301,12 +302,31 @@ impl From<PortError> for ApiFailure {
 
 impl IntoResponse for ApiFailure {
     fn into_response(self) -> Response {
-        let status = match self {
-            Self::Unauthorized => StatusCode::UNAUTHORIZED,
-            Self::BadRequest => StatusCode::BAD_REQUEST,
-            Self::Port(error) => port_error_status(error),
+        let (status, reason) = match self {
+            Self::Unauthorized => (StatusCode::UNAUTHORIZED, None),
+            Self::BadRequest => (StatusCode::BAD_REQUEST, None),
+            Self::AdmissionLimit => (
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("request_admission_limit"),
+            ),
+            Self::Port(PortError::QuotaExceeded) => {
+                (StatusCode::TOO_MANY_REQUESTS, Some("capacity_exhausted"))
+            }
+            Self::Port(error) => (port_error_status(error), None),
         };
-        (status, Json(serde_json::json!({"code": status.as_u16(), "message": status.canonical_reason().unwrap_or("error")}))).into_response()
+        let message = status.canonical_reason().unwrap_or("error");
+        let body = match reason {
+            Some(reason) => serde_json::json!({
+                "code": status.as_u16(),
+                "message": message,
+                "reason": reason,
+            }),
+            None => serde_json::json!({
+                "code": status.as_u16(),
+                "message": message,
+            }),
+        };
+        (status, Json(body)).into_response()
     }
 }
 
@@ -317,7 +337,7 @@ async fn blocking<T: Send + 'static>(
 ) -> Result<T, ApiFailure> {
     let lease = admission
         .try_acquire(class)
-        .ok_or(ApiFailure::Port(PortError::QuotaExceeded))?;
+        .ok_or(ApiFailure::AdmissionLimit)?;
     let joined = tokio::task::spawn_blocking(move || {
         let _lease = lease;
         work()
@@ -586,14 +606,22 @@ mod lifecycle_deadline_tests {
 
     #[tokio::test]
     async fn public_failures_remain_status_only_without_internal_diagnostics() {
-        for (error, status) in [
-            (PortError::Invalid, StatusCode::BAD_REQUEST),
-            (PortError::NotFound, StatusCode::NOT_FOUND),
-            (PortError::Conflict, StatusCode::CONFLICT),
-            (PortError::QuotaExceeded, StatusCode::TOO_MANY_REQUESTS),
-            (PortError::Busy, StatusCode::SERVICE_UNAVAILABLE),
-            (PortError::OutcomeUnknown, StatusCode::INTERNAL_SERVER_ERROR),
-            (PortError::Failed, StatusCode::INTERNAL_SERVER_ERROR),
+        for (error, status, reason) in [
+            (PortError::Invalid, StatusCode::BAD_REQUEST, None),
+            (PortError::NotFound, StatusCode::NOT_FOUND, None),
+            (PortError::Conflict, StatusCode::CONFLICT, None),
+            (
+                PortError::QuotaExceeded,
+                StatusCode::TOO_MANY_REQUESTS,
+                Some("capacity_exhausted"),
+            ),
+            (PortError::Busy, StatusCode::SERVICE_UNAVAILABLE, None),
+            (
+                PortError::OutcomeUnknown,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                None,
+            ),
+            (PortError::Failed, StatusCode::INTERNAL_SERVER_ERROR, None),
         ] {
             let response = ApiFailure::Port(error).into_response();
             assert_eq!(response.status(), status);
@@ -601,11 +629,35 @@ mod lifecycle_deadline_tests {
                 .await
                 .unwrap();
             let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(
-                body,
-                serde_json::json!({ "code": status.as_u16(), "message": status.canonical_reason().unwrap() })
-            );
+            let expected = match reason {
+                Some(reason) => serde_json::json!({
+                    "code": status.as_u16(),
+                    "message": status.canonical_reason().unwrap(),
+                    "reason": reason,
+                }),
+                None => serde_json::json!({
+                    "code": status.as_u16(),
+                    "message": status.canonical_reason().unwrap(),
+                }),
+            };
+            assert_eq!(body, expected);
         }
+
+        // Request admission saturation returns HTTP 429 with distinct structured reason.
+        let admission_response = ApiFailure::AdmissionLimit.into_response();
+        assert_eq!(admission_response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let bytes = axum::body::to_bytes(admission_response.into_body(), 1024)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "code": 429,
+                "message": "Too Many Requests",
+                "reason": "request_admission_limit",
+            })
+        );
     }
 
     fn budget() -> Arc<RequestAdmission> {
@@ -688,7 +740,7 @@ mod lifecycle_deadline_tests {
                 Ok(())
             })
             .await,
-            Err(ApiFailure::Port(PortError::QuotaExceeded))
+            Err(ApiFailure::AdmissionLimit)
         ));
         assert!(!called.load(std::sync::atomic::Ordering::SeqCst));
         assert!(budget.try_acquire(RequestClass::Control).is_some());

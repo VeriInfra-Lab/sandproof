@@ -289,11 +289,25 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         node: NodeIdentity,
         compute: ComputeLimits,
     ) -> Result<(u64, sandproof_protocol::internal::lifecycle::Resources), ApplicationError> {
+        let (observed_at_ms, free, _) = self.free_capacity(node, compute).await?;
+        Ok((observed_at_ms, free))
+    }
+
+    /// Physical free capacity separating new-session `free.instances` from
+    /// physical `free_execution_slots` available to resume existing sessions.
+    /// # Errors
+    /// Unknown observations never refresh a node as healthy.
+    pub async fn free_capacity(
+        &self,
+        node: NodeIdentity,
+        compute: ComputeLimits,
+    ) -> Result<(u64, sandproof_protocol::internal::lifecycle::Resources, u64), ApplicationError>
+    {
         let permits = status_admission::acquire(&self.observations, &self.status).await?;
         let app = Arc::clone(&self.application);
         tokio::task::spawn_blocking(move || {
             let _permits = permits;
-            app.internal_free_resources(&node, compute)
+            app.internal_free_capacity(&node, compute)
         })
         .await
         .map_err(|_| ApplicationError::Busy)?

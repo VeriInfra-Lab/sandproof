@@ -256,6 +256,7 @@ fn initial_state(templates: &Templates) -> CenterState {
             mode: NodeMode::Accepting,
             healthy_until_ms: u64::MAX,
             free: capacity,
+            free_execution_slots: None,
             templates: vec![AvailableTemplate {
                 revision: templates.host.revision.clone(),
                 digest: templates.host.digest,

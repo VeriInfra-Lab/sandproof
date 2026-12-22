@@ -487,6 +487,7 @@ fn center_state(cfg: &CenterConfig, current: u64) -> Result<CenterState> {
                 .checked_add(600_000)
                 .ok_or("health deadline exhausted")?,
             free: resources,
+            free_execution_slots: None,
             templates: vec![AvailableTemplate {
                 revision: cfg.parameters.template_revision.clone(),
                 digest: cfg.parameters.template_digest,

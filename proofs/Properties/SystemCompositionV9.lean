@@ -584,7 +584,9 @@ native retirement readiness, full-capture reservation, and local access/checkpoi
     "unit:controller_service::lifecycle_inbox#unload_cleanup_matches_capture_iff",
     "unit:controller_service::lifecycle_inbox#native_post_continuation_readiness_classified",
     "unit:controller_service::lifecycle_inbox#decide_lifecycle_local_access_classified",
-    "unit:controller_service::lifecycle_inbox#decide_checkpoint_route_classified"
+    "unit:controller_service::lifecycle_inbox#decide_checkpoint_route_classified",
+    "unit:controller_service::lifecycle_inbox#decide_lifecycle_capacity_slots_exact",
+    "unit:controller_service::lifecycle_inbox#unload_completed_locally_iff"
   ],
   stack := "pure_lean"]
 def V9ControllerLifecycleInboxSafety : Prop :=
@@ -601,7 +603,9 @@ def V9ControllerLifecycleInboxSafety : Prop :=
   UnloadCleanupMatchesCaptureIff ∧
   NativePostContinuationReadinessClassified ∧
   DecideLifecycleLocalAccessClassified ∧
-  DecideCheckpointRouteClassified
+  DecideCheckpointRouteClassified ∧
+  DecideLifecycleCapacitySlotsExact ∧
+  UnloadCompletedLocallyIff
 
 @[qedup.proof of := V9ControllerLifecycleInboxSafety]
 theorem v9_controller_lifecycle_inbox_safety_ok : V9ControllerLifecycleInboxSafety :=
@@ -618,7 +622,9 @@ theorem v9_controller_lifecycle_inbox_safety_ok : V9ControllerLifecycleInboxSafe
    unload_cleanup_matches_capture_iff_ok,
    native_post_continuation_readiness_classified_ok,
    decide_lifecycle_local_access_classified_ok,
-   decide_checkpoint_route_classified_ok⟩
+   decide_checkpoint_route_classified_ok,
+   decide_lifecycle_capacity_slots_exact_ok,
+   unload_completed_locally_iff_ok⟩
 
 /-- V6 `sandbox-runtime` template-snapshot restore ordering state machine (H11: intent before
 load, loaded persisted before activate, strict monotonicity) (`L3:KernelProved`, 0 external axioms). -/

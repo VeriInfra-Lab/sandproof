@@ -251,7 +251,10 @@ fn unknown_release_confirmation_recovers_without_rebinding_released_position() {
         drop(journal);
         let binds = state.lock().unwrap().bound_slots.len();
         let app = app_fixture::application(&path, state.clone(), false);
-        assert!(app.advance_current_workflow(local.sandbox).unwrap());
+        assert_eq!(
+            app.advance_current_workflow(local.sandbox).unwrap(),
+            !durable
+        );
         assert!(
             app.lifecycle_destroy_cleaned(&destroy, &app_fixture::context())
                 .unwrap()

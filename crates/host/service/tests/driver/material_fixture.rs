@@ -190,7 +190,31 @@ pub(super) fn unloaded(
     path: &Path,
     state: &Arc<Mutex<local::State>>,
 ) -> (ControllerJournal, SourceWorkRecord, AcceptedLifecycleIntent) {
-    let app = current::application(path, state.clone(), true);
+    unloaded_with_slots(path, state, 64, 2)
+}
+
+pub(super) fn unloaded_with_slots(
+    path: &Path,
+    state: &Arc<Mutex<local::State>>,
+    slots: u64,
+    max_sessions: u16,
+) -> (ControllerJournal, SourceWorkRecord, AcceptedLifecycleIntent) {
+    let mut inbox = current::config();
+    inbox.max_sessions = max_sessions;
+    let bounded = local::complete_fixture::host(
+        path,
+        "0123456789abcdef",
+        slots,
+        2 * 1024 * 1024,
+        current::CLEANUP_BYTES + 1000,
+    );
+    let app = current::application_with_host_configuration(
+        path,
+        state.clone(),
+        true,
+        inbox,
+        bounded.clone(),
+    );
     app.establish_lifecycle_host_epoch().unwrap();
     let mut unload = current::request();
     app.record_lifecycle_intent(&unload, &current::context())
@@ -224,7 +248,14 @@ pub(super) fn unloaded(
         .observe_lifecycle_source_work(&question.work, &current::context())
         .unwrap();
     drop(app);
-    let mut journal = current::open(path);
+    let mut journal = ControllerJournal::open_complete(
+        path,
+        "0123456789abcdef",
+        bounded,
+        current::maintenance(),
+        0,
+    )
+    .unwrap();
     bootstrap(&mut journal);
     let source = journal
         .admit_lifecycle_full_capture::<<local::TestHost as WorkEvidence>::Evidence>(
