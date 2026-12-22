@@ -6,7 +6,7 @@ import base64
 from dataclasses import dataclass, field
 import os
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterable, Iterator
 import urllib.parse
 
 from .protocol import (
@@ -683,18 +683,29 @@ class CertiBoxClient:
             ) from exc
         return ReadyStatus.from_dict(data)
 
-    def wait_ready(self, *, timeout: float = 30.0) -> ReadyStatus:
-        """Poll ``GET /sandproof/readyz`` until ``ready`` is True."""
+    def wait_ready(
+        self,
+        *,
+        timeout: float = 30.0,
+        required_templates: Iterable[str] | None = None,
+    ) -> ReadyStatus:
+        """Poll ``GET /sandproof/readyz`` until ``ready`` is True (and required templates are cached)."""
+        req = tuple(str(r) for r in required_templates if r) if required_templates else ()
 
         def _check() -> tuple[bool, ReadyStatus | None]:
             status = self.readyz()
-            return status.ready, status
+            return status.ready and status.has_templates(req), status
 
+        desc = (
+            f"cluster readiness with templates {list(req)} (/sandproof/readyz)"
+            if req
+            else "cluster readiness (/sandproof/readyz)"
+        )
         return poll_until(
             _check,
             timeout_s=timeout,
             interval_s=self.poll_interval,
-            description="cluster readiness (/sandproof/readyz)",
+            description=desc,
             clock=self._clock,
             sleep=self._sleep,
         )

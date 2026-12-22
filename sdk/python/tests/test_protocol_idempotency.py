@@ -62,6 +62,8 @@ class MockCertiBoxState:
         # Fault injection queues: list of (status, body_dict_or_bytes) keyed by (method, path)
         self.injected_errors: dict[tuple[str, str], list[tuple[int, object]]] = {}
         self.enable_readyz = True
+        self.readyz_templates: list[str] | None = ["base-r1"]
+        self.readyz_template_countdown = 0
         self.enable_branching = True
         self.enable_checkpoint = True
         self.next_sb_num = 1
@@ -222,35 +224,40 @@ def make_handler(state: MockCertiBoxState):
                 if not state.enable_readyz:
                     self._send_json(404, {"code": 404, "message": "Not Found"})
                     return
+                node_payload: dict[str, object] = {
+                    "node_id": "host-1",
+                    "node_generation": 1,
+                    "role": "runtime",
+                    "mode": "accepting",
+                    "healthy": True,
+                    "healthy_until_ms": 1700000010000,
+                    "retention_slots": 16,
+                    "free": {
+                        "instances": 4,
+                        "cpu": 8,
+                        "memory_bytes": 8589934592,
+                        "disk_bytes": 42949672960,
+                    },
+                    "free_execution_slots": 4,
+                    "limit": {
+                        "instances": 4,
+                        "cpu": 8,
+                        "memory_bytes": 8589934592,
+                        "disk_bytes": 42949672960,
+                    },
+                }
+                with state.lock:
+                    if state.readyz_template_countdown > 0:
+                        state.readyz_template_countdown -= 1
+                        node_payload["templates"] = []
+                    elif state.readyz_templates is not None:
+                        node_payload["templates"] = list(state.readyz_templates)
                 self._send_json(
                     200,
                     {
                         "ready": True,
                         "observed_at_ms": 1700000000000,
-                        "nodes": [
-                            {
-                                "node_id": "host-1",
-                                "node_generation": 1,
-                                "role": "runtime",
-                                "mode": "accepting",
-                                "healthy": True,
-                                "healthy_until_ms": 1700000010000,
-                                "retention_slots": 16,
-                                "free": {
-                                    "instances": 4,
-                                    "cpu": 8,
-                                    "memory_bytes": 8589934592,
-                                    "disk_bytes": 42949672960,
-                                },
-                                "free_execution_slots": 4,
-                                "limit": {
-                                    "instances": 4,
-                                    "cpu": 8,
-                                    "memory_bytes": 8589934592,
-                                    "disk_bytes": 42949672960,
-                                },
-                            }
-                        ],
+                        "nodes": [node_payload],
                         "sandboxes": {
                             "starting": 0,
                             "running": sum(1 for s in state.sessions.values() if s["phase"] == "running"),
@@ -1080,6 +1087,32 @@ class ProtocolAndClientTests(unittest.TestCase):
         code, out = run_cli("destroy", sb_id, "--json")
         self.assertEqual(code, 0)
         self.assertEqual(json.loads(out)["phase"], "cleaned")
+
+    def test_readyz_template_cache_readiness_and_legacy_fallback(self):
+        # 1. Server exposes templates; wait_ready waits through empty-cache polls until revision appears.
+        self.state.readyz_template_countdown = 2
+        self.state.readyz_templates = ["base-r1"]
+        status = self.client.wait_ready(timeout=2.0, required_templates=["base-r1"])
+        self.assertTrue(status.ready)
+        self.assertEqual(status.nodes[0].templates, ["base-r1"])
+        self.assertTrue(status.has_templates(["base-r1"]))
+        self.assertFalse(status.has_templates(["other-r1"]))
+        readyz_calls = [r for r in self.state.requests if r["path"] == "/sandproof/readyz"]
+        self.assertEqual(len(readyz_calls), 3)
+
+        # 2. Legacy server omitting `templates` falls back cleanly to `status.ready`.
+        self.state.readyz_templates = None
+        legacy = self.client.readyz()
+        self.assertTrue(legacy.ready)
+        self.assertIsNone(legacy.nodes[0].templates)
+        self.assertNotIn("templates", legacy.to_dict()["nodes"][0])
+        self.assertTrue(legacy.has_templates(["base-r1"]))
+
+        # 3. Draining or unhealthy node reporting a template must not satisfy readiness.
+        draining_dict = status.to_dict()
+        draining_dict["nodes"][0]["mode"] = "draining"
+        draining_status = type(status).from_dict(draining_dict)
+        self.assertFalse(draining_status.has_templates(["base-r1"]))
 
 
 if __name__ == "__main__":

@@ -204,7 +204,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_up = sub.add_parser("up", help="Start Redis, sandproof-host, and sandproof-center")
     _add_deployment_init_args(p_up)
     p_up.add_argument("--auto-init", action="store_true", help="Run init automatically if needed")
-    p_up.add_argument("--timeout", type=float, default=30.0, help="Readiness wait timeout in seconds")
+    p_up.add_argument(
+        "--timeout",
+        type=float,
+        default=90.0,
+        help="Readiness and template-cache wait timeout in seconds",
+    )
     p_up.add_argument("--center-bin", default=None)
     p_up.add_argument("--host-bin", default=None)
     p_up.add_argument("--redis-bin", default=None)

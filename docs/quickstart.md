@@ -43,7 +43,7 @@ certibox doctor --chroot-base /var/lib/sandproof-host/capture/v
 # sandproof-center/sandproof-redis，否则回退为 64001/64002；自动生成 365 天本地
 # mTLS CA/叶子证书、以 0o400 暂存不可变模板镜像、以 0o500 暂存私有服务二进制、
 # 生成严格匹配 deny_unknown_fields 的 host.json/center.json/redis.conf，
-# 并轮询 GET /sandproof/readyz 等待节点与执行槽就绪）：
+# 并轮询 GET /sandproof/readyz 等待节点、执行槽与模板缓存就绪）：
 sudo certibox up --data-dir /var/lib/certibox \
   --template /path/to/template-dir \
   --slots 2 \
