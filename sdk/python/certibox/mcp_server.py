@@ -310,7 +310,7 @@ class CertiBoxMcpServer:
             sb = self.client.create(
                 template=str(args.get("template") or self.default_template),
                 timeout=args.get("timeout"),
-                allow_internet_access=args.get("allow_internet_access"),
+                allow_internet_access=bool(args.get("allow_internet_access", False)),
                 metadata=args.get("metadata"),
                 env_vars=args.get("env_vars"),
             )

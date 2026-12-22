@@ -490,8 +490,19 @@ def resolve_template_artifacts(
     return resolved_kernel, resolved_rootfs
 
 
-def _resolve_tool_binary(name: str, default_path: str) -> Path:
+def _which_with_sbin(name: str) -> str | None:
+    """Resolve ``name`` from ``PATH`` plus standard Linux sbin directories."""
     found = shutil.which(name)
+    if found:
+        return found
+    extra_dirs = ("/usr/sbin", "/sbin", "/usr/local/sbin")
+    current_path = os.environ.get("PATH", "")
+    search_path = os.pathsep.join([p for p in (current_path, *extra_dirs) if p])
+    return shutil.which(name, path=search_path)
+
+
+def _resolve_tool_binary(name: str, default_path: str) -> Path:
+    found = _which_with_sbin(name)
     if found:
         return Path(found).resolve(strict=False)
     return Path(default_path)
@@ -1256,6 +1267,8 @@ def build_host_config(
     lsattr_path: Path | None = None,
     project_id: int = DEFAULT_PROJECT_ID,
     public_ipv4_enabled: bool = False,
+    template_user: str = "root",
+    template_workdir: str = "/root",
 ) -> dict[str, Any]:
     """Generate a complete ``host.json`` matching ``crates/host/server/src/linux/host_entry/configuration.rs``."""
     if max_active <= 0:
@@ -1309,12 +1322,28 @@ def build_host_config(
     memory_copy_bytes = max(4 * GIB, (memory_mib + 512) * MIB)
     disk_copy_bytes = max(rootfs_bytes, 1 * GIB)
     material_hard_bytes = max(16 * GIB, memory_copy_bytes + disk_copy_bytes + 1 * GIB)
-    material_hard_inodes = 65536
+    material_hard_inodes = 4096
     max_transfers = max(8, max_active * 4)
 
     max_entry_bytes = max(rootfs_bytes + kernel_bytes, 2 * GIB)
     center_peak_bytes = max(12 * GIB, (rootfs_bytes + kernel_bytes) * 3 + 4 * GIB)
     host_control_peak_bytes = max(2 * GIB, (rootfs_bytes + kernel_bytes) + 1 * GIB)
+
+    # Exact inode lower bound checked by PhysicalStorageProfile::required_inodes():
+    #   1 (coordination file)
+    # + (host_metadata_inodes + jail_inodes_per_slot * max_host_slots + 7)
+    # + template_cache.inode_budget
+    # + sum(service_data[*].inode_budget)
+    # And preflight.rs + physical_profile.rs require:
+    #   filesystem_overhead_inodes * fragment_bytes + marker_len <= filesystem_overhead_bytes.
+    required_inodes = (
+        1
+        + (2048 + 12 * max_active + 7)
+        + 19
+        + (4096 + 4096 + 1024 + material_hard_inodes)
+    )
+    filesystem_overhead_inodes = max(required_inodes + 2048, 20480)
+    filesystem_overhead_bytes = max(128 * MIB, filesystem_overhead_inodes * 4096 * 2 + 16 * MIB)
 
     ids = resolve_service_identities(
         center_uid=center_uid,
@@ -1372,10 +1401,10 @@ def build_host_config(
         },
         "envd_version": "0.9.0",
         "startup": {
-            "workdir": "/home/user",
+            "workdir": template_workdir,
             "argv": [],
             "env_vars": {},
-            "user": "user",
+            "user": template_user,
         },
     }
 
@@ -1440,9 +1469,8 @@ def build_host_config(
                             "on_demand_capture": True,
                         },
                     ],
-                    # 8192 inodes * 4096B = 32 MiB <= 64 MiB overhead (passes preflight.rs check).
-                    "filesystem_overhead_bytes": 64 * MIB,
-                    "filesystem_overhead_inodes": 8192,
+                    "filesystem_overhead_bytes": filesystem_overhead_bytes,
+                    "filesystem_overhead_inodes": filesystem_overhead_inodes,
                 },
                 "console_policy": "discard",
                 "maintenance": {
@@ -1846,6 +1874,26 @@ def validate_host_config(config: dict[str, Any]) -> None:
     if native["cleanup_reserve_bytes"] >= native["max_disk_bytes_global"]:
         raise OpsError("host.json cleanup_reserve_bytes must be < max_disk_bytes_global")
 
+    phys = native["bounded_host"]["physical_storage"]
+    required_inodes = 1
+    for pool in phys.get("pools", []):
+        required_inodes += (
+            int(pool["host_metadata_inodes"])
+            + int(pool["jail_inodes_per_slot"]) * int(pool["max_host_slots"])
+            + 7
+        )
+    if phys.get("public_build"):
+        required_inodes += int(phys["public_build"]["inode_budget"])
+    for cache in phys.get("host_template_caches", []):
+        required_inodes += int(cache["inode_budget"])
+    for svc in phys.get("service_data", []):
+        required_inodes += int(svc["inode_budget"])
+    if int(phys["filesystem_overhead_inodes"]) < required_inodes:
+        raise OpsError(
+            f"host.json filesystem_overhead_inodes ({phys['filesystem_overhead_inodes']}) "
+            f"must be >= required_inodes ({required_inodes})"
+        )
+
     budget = validate_sun_path(
         native["chroot_base"],
         namespace=native["namespace"],
@@ -1955,7 +2003,7 @@ def run_doctor(
         "chattr",
         "lsattr",
     ]
-    missing_rt = [b for b in runtime_bins if not shutil.which(b)]
+    missing_rt = [b for b in runtime_bins if not _which_with_sbin(b)]
     if not missing_rt:
         checks.append(DoctorCheck("runtime_binaries", "ok", "all runtime binaries found in PATH"))
     else:
@@ -2118,6 +2166,8 @@ def init_deployment(
     tls_days: int = DEFAULT_TLS_DAYS,
     prefer_bind_mount: bool = True,
     openssl_bin: str = "openssl",
+    template_user: str = "root",
+    template_workdir: str = "/root",
 ) -> dict[str, Any]:
     """Initialize a private CertiBox local deployment directory, mTLS certs, staged assets, and configs."""
     root = Path(state_dir).resolve(strict=False)
@@ -2295,6 +2345,8 @@ def init_deployment(
         center_uid=c_uid,
         redis_uid=r_uid,
         project_id=project_id,
+        template_user=template_user,
+        template_workdir=template_workdir,
     )
     center_cfg = build_center_config(
         state_dir=root,

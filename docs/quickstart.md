@@ -4,7 +4,7 @@
 
 本页介绍如何使用 `sdk/python/` 中的 `certibox` Python SDK（纯标准库零重依赖）、统一命令行工具、本地部署运维助手及原生 stdio MCP 服务器接入 CertiBox（`sandproof-center` + `sandproof-host` + 独立 Redis）。
 
-> 状态说明：本 SDK、CLI、运维助手与 stdio MCP 服务器已实现并通过本地模拟单元测试；真实 Linux/KVM 整机部署与暂停/恢复验收仍以 [系统验收清单](testing-plan.md) 为准。在 macOS 上可通过 `--url` / `CERTIBOX_URL` 远程连接运行在 Linux/KVM 宿主机上的 `sandproof-center`。
+> 状态说明：本 SDK、CLI、运维助手与 stdio MCP 服务器已通过本地单元测试（macOS/Linux），并在 Linux/KVM + XFS `prjquota` 实机上完成 `certibox doctor` → `certibox up`（1-slot/1-lane）→ `create`/`exec`/`write`/`pause` → 管理面 `SIGKILL` 重启 → `resume`（0 B 丢数据且 guest 进程存活）→ `certibox mcp` stdio 调用 → `certibox down` 零残留验证；完整正式晋升验收仍以 [系统验收清单](testing-plan.md) 为准。在 macOS 上可通过 `--url` / `CERTIBOX_URL` 远程连接运行在 Linux/KVM 宿主机上的 `sandproof-center`。
 
 ## 1. 安装
 
@@ -125,7 +125,7 @@ with client.create(template="base") as sb:
 
 ```sh
 export CERTIBOX_API_KEY="$(cat /var/lib/certibox/run/api.key)"
-agy mcp add certibox certibox mcp --url http://127.0.0.1:3000 --api-key "$CERTIBOX_API_KEY"
+agy mcp add --env "CERTIBOX_URL=http://127.0.0.1:3000" --env "CERTIBOX_API_KEY=$CERTIBOX_API_KEY" certibox -- certibox mcp
 ```
 
 ## 5. 验证故障恢复：Pause → SIGKILL → Resume

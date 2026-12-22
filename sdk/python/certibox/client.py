@@ -730,7 +730,7 @@ class CertiBoxClient:
         template: str = "base",
         *,
         timeout: int | None = None,
-        allow_internet_access: bool | None = None,
+        allow_internet_access: bool | None = False,
         network: dict[str, Any] | None = None,
         metadata: dict[str, str] | None = None,
         env_vars: dict[str, str] | None = None,

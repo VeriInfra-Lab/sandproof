@@ -119,6 +119,8 @@ def _add_deployment_init_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--redis-uid", type=int, default=None, help="Unprivileged UID for redis-server")
     subparser.add_argument("--namespace", default=None, help="16-hex-char host namespace")
     subparser.add_argument("--tls-days", type=int, default=None, help="mTLS certificate validity days (default: 365)")
+    subparser.add_argument("--template-user", default=None, help="Default guest user in template rootfs (default: root)")
+    subparser.add_argument("--template-workdir", default=None, help="Default guest workdir in template rootfs (default: /root)")
 
 
 def _collect_init_kwargs(args: argparse.Namespace) -> dict[str, Any]:
@@ -161,6 +163,10 @@ def _collect_init_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         kwargs["namespace"] = args.namespace
     if args.tls_days is not None:
         kwargs["tls_days"] = args.tls_days
+    if args.template_user is not None:
+        kwargs["template_user"] = args.template_user
+    if args.template_workdir is not None:
+        kwargs["template_workdir"] = args.template_workdir
     return kwargs
 
 
@@ -237,7 +243,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_create = sub.add_parser("create", help="Create a new sandbox")
     p_create.add_argument("--template", default="base")
     p_create.add_argument("--timeout", type=int, default=None)
-    p_create.add_argument("--allow-internet", action="store_true", default=None)
+    p_create.add_argument("--allow-internet", action="store_true", default=False)
     p_create.add_argument("--env", action="append", default=[], help="Environment variable KEY=VALUE")
     p_create.add_argument("--meta", action="append", default=[], help="Metadata entry KEY=VALUE")
     p_create.add_argument("--json", action="store_true", dest="cmd_json")
@@ -249,7 +255,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--env", action="append", default=[])
     p_exec.add_argument("--timeout", type=float, default=None)
     p_exec.add_argument("--json", action="store_true", dest="cmd_json")
-    p_exec.add_argument("cmd", nargs=argparse.REMAINDER, help="Command to run (optionally after --)")
+    p_exec.add_argument("cmd", nargs="+", help="Command to run (use -- before flags)")
 
     p_read = sub.add_parser("read", help="Read a file from a sandbox")
     p_read.add_argument("sandbox_id")

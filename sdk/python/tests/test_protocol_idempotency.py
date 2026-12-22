@@ -1038,6 +1038,12 @@ class ProtocolAndClientTests(unittest.TestCase):
         self.assertEqual(code, 0)
         sb_id = out.strip()
         self.assertEqual(sb_id, "sb-1")
+        create_req = next(
+            json.loads(r["body"])
+            for r in self.state.requests
+            if r["method"] == "POST" and r["path"] == "/v2/sandboxes"
+        )
+        self.assertIs(create_req["allow_internet_access"], False)
 
         code, _ = run_cli("write", sb_id, "/tmp/cli.txt", "--data", "cli-data")
         self.assertEqual(code, 0)
@@ -1049,6 +1055,11 @@ class ProtocolAndClientTests(unittest.TestCase):
         code, out = run_cli("exec", sb_id, "--", "echo", "hi")
         self.assertEqual(code, 0)
         self.assertEqual(out, "hello from certibox\n")
+
+        # Subcommand options placed after sandbox_id before `--` must be parsed as CLI flags, not shell args.
+        code, out = run_cli("exec", sb_id, "--json", "--", "echo", "hi")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["stdout"], "hello from certibox\n")
 
         code, out = run_cli("ls", "--json")
         self.assertEqual(code, 0)

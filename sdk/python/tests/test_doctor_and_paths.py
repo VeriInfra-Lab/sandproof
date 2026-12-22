@@ -382,13 +382,30 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 self.assertEqual(desc["resources"]["disk_bytes"], len(rootfs_bytes))
                 self.assertEqual(desc["resources"]["memory_mib"], 512)
                 self.assertEqual(desc["resources"]["host_memory_bytes"], (512 + 256) * MIB)
+                self.assertEqual(desc["startup"]["user"], "root")
+                self.assertEqual(desc["startup"]["workdir"], "/root")
 
             self.assertEqual(center_cfg["redis"]["operation_timeout_ms"], DEFAULT_REDIS_OPERATION_TIMEOUT_MS)
             phys = host_cfg["native"]["bounded_host"]["physical_storage"]
+            required_inodes = (
+                1
+                + sum(
+                    p["host_metadata_inodes"] + p["jail_inodes_per_slot"] * p["max_host_slots"] + 7
+                    for p in phys["pools"]
+                )
+                + sum(c["inode_budget"] for c in phys["host_template_caches"])
+                + sum(s["inode_budget"] for s in phys["service_data"])
+            )
+            self.assertGreaterEqual(phys["filesystem_overhead_inodes"], required_inodes)
             self.assertLessEqual(
-                phys["filesystem_overhead_inodes"] * 4096,
+                phys["filesystem_overhead_inodes"] * 4096 + 16 * MIB,
                 phys["filesystem_overhead_bytes"],
             )
+            # Undersized filesystem_overhead_inodes must fail validate_host_config (mirrors physical_storage.rs)
+            bad_inodes = json.loads(json.dumps(host_cfg))
+            bad_inodes["native"]["bounded_host"]["physical_storage"]["filesystem_overhead_inodes"] = 8192
+            with self.assertRaises(OpsError):
+                validate_host_config(bad_inodes)
 
             # 4. Private 0o500 binary staging helper creates single-link 0o500 executable copy
             fake_bin = tmp_path / "fake-host"
