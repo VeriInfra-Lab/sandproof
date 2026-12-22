@@ -36,29 +36,39 @@ certibox doctor --chroot-base /var/lib/sandproof-host/capture/v
 
 ## 3. 初始化与启动（`certibox init` / `certibox up`）
 
-在具备 Linux/KVM、Firecracker、Jailer、Redis 以及已编译 `sandproof-center` / `sandproof-host` 二进制的宿主机上：
+在具备 Linux/KVM、Firecracker、Jailer、Redis 以及已编译 `sandproof-center` / `sandproof-host` 二进制的宿主机上，可使用一条命令完成初始化与启动（`--data-dir` 与 `--state-dir` 等价，且同时支持放在子命令之前或之后）：
 
 ```sh
-# 生成 365 天本地自签 mTLS CA + center/host DER 证书、token.key，
-# 以及严格匹配 deny_unknown_fields 合同的 host.json / center.json / redis.conf
-sudo certibox init --state-dir /var/lib/certibox \
-  --kernel /path/to/vmlinux \
-  --rootfs /path/to/rootfs.ext4
+# 一步完成初始化并启动（自动分配非 root 的 center/redis UID，默认优先识别
+# sandproof-center/sandproof-redis，否则回退为 64001/64002；自动生成 365 天本地
+# mTLS CA/叶子证书、以 0o400 暂存不可变模板镜像、以 0o500 暂存私有服务二进制、
+# 生成严格匹配 deny_unknown_fields 的 host.json/center.json/redis.conf，
+# 并轮询 GET /sandproof/readyz 等待节点与执行槽就绪）：
+sudo certibox up --data-dir /var/lib/certibox \
+  --template /path/to/template-dir \
+  --slots 2 \
+  --inbox-sessions 4 \
+  --vcpu 1 \
+  --memory-mib 512
 
-# 启动 Redis、执行首启 provision/initialize、拉起 host 与 center，
-# 并轮询 GET /sandproof/readyz 等待节点与执行槽就绪
-sudo certibox up --state-dir /var/lib/certibox
+# 或先显式初始化再启动（也可分别用 --kernel / --rootfs、--center-uid / --redis-uid 指定）：
+sudo certibox init --data-dir /var/lib/certibox \
+  --kernel /path/to/vmlinux \
+  --rootfs /path/to/rootfs.ext4 \
+  --slots 2 \
+  --memory-mib 512
+sudo certibox up --data-dir /var/lib/certibox
 
 # 查看进程状态与 /sandproof/readyz 实时资源余量
-certibox status --state-dir /var/lib/certibox
+certibox status --data-dir /var/lib/certibox
 ```
 
 如需平滑轮换本地 mTLS 叶子证书（保留旧证书双 pin 过渡窗口）：
 
 ```sh
-sudo certibox tls renew --state-dir /var/lib/certibox
+sudo certibox tls renew --data-dir /var/lib/certibox
 # 确认 peer 重载完成后收紧为单 pin：
-sudo certibox tls renew --state-dir /var/lib/certibox --finalize
+sudo certibox tls renew --data-dir /var/lib/certibox --finalize
 ```
 
 ## 4. 三种使用方式
@@ -131,8 +141,8 @@ certibox exec "$SB" -- sh -c 'echo "persist-ok" > /tmp/marker && sleep 600 &'
 certibox pause "$SB"
 
 # 3. 模拟管理面崩溃：SIGKILL 终止 center/host 后重新拉起
-sudo certibox down --state-dir /var/lib/certibox --force --keep-alias
-sudo certibox up --state-dir /var/lib/certibox
+sudo certibox down --data-dir /var/lib/certibox --force --keep-alias
+sudo certibox up --data-dir /var/lib/certibox
 
 # 4. 恢复并校验内存进程与磁盘文件完好
 certibox resume "$SB"
@@ -146,8 +156,8 @@ certibox destroy "$SB"
 ## 6. 日志查看与零残留停止（`certibox down`）
 
 ```sh
-certibox logs --state-dir /var/lib/certibox --service all --tail 100
-sudo certibox down --state-dir /var/lib/certibox
+certibox logs --data-dir /var/lib/certibox --service all --tail 100
+sudo certibox down --data-dir /var/lib/certibox
 ```
 
-`certibox down` 按 `center → host → redis` 顺序终止已登记进程、卸载或删除 `/run/cb/<4-char>` 短路径别名，并执行零残留核验。
+`certibox down` 按 `center → host → redis` 顺序终止已登记进程、卸载或删除 `/run/cb/<4-char>` 短路径别名、清理已配置 `cgroup_parent` 下的空 VM 子 cgroup，并执行零残留核验（含进程、别名与残留子 cgroup 检查）。

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -18,11 +19,16 @@ _REPO_ROOT = _SDK_ROOT.parent.parent
 if str(_SDK_ROOT) not in sys.path:
     sys.path.insert(0, str(_SDK_ROOT))
 
-from certibox.cli import main as cli_main  # noqa: E402
+from certibox.cli import build_parser, main as cli_main  # noqa: E402
 from certibox.ops import (  # noqa: E402
+    DEFAULT_REDIS_OPERATION_TIMEOUT_MS,
+    DEFAULT_UID_BASE,
     MAX_ENCODED_SOCKET_PATH_BYTES,
+    MIB,
     UNIX_SUN_PATH_MAX,
     OpsError,
+    _ensure_cgroup_parent_delegated,
+    _stage_binary_if_needed,
     allocate_short_alias,
     cleanup_short_alias,
     down_deployment,
@@ -31,6 +37,7 @@ from certibox.ops import (  # noqa: E402
     init_deployment,
     inspect_tls_cert,
     renew_tls_material,
+    resolve_service_identities,
     run_doctor,
     validate_center_config,
     validate_host_config,
@@ -281,6 +288,300 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
         self.assertIn(code, (0, 1))
         parsed = json.loads(buf.getvalue())
         self.assertIn("checks", parsed)
+
+    def test_exact_file_size_bytes_staged_assets_and_empty_capture_dir(self):
+        with tempfile.TemporaryDirectory(prefix="cb-tpl-") as tmp:
+            tmp_path = Path(tmp)
+            tpl_dir = tmp_path / "tpl"
+            tpl_dir.mkdir(mode=0o755)
+            kernel_bytes = b"K" * 12345
+            rootfs_bytes = b"R" * 65536
+            (tpl_dir / "vmlinux").write_bytes(kernel_bytes)
+            (tpl_dir / "rootfs.ext4").write_bytes(rootfs_bytes)
+
+            state_dir = tmp_path / "workspace" / "nested" / "cb-data"
+            alias_root = Path("/tmp") / f"cb{os.getpid() % 1000}"
+            meta = init_deployment(
+                state_dir,
+                template_dir=tpl_dir,
+                alias_root=alias_root,
+                prefer_bind_mount=False,
+            )
+            self.addCleanup(lambda: down_deployment(state_dir, cleanup_alias=True))
+            self.addCleanup(
+                lambda: alias_root.rmdir() if alias_root.exists() and not any(alias_root.iterdir()) else None
+            )
+
+            # 1. host/capture MUST be empty so SnapshotLayout::initialize can mkdirat("v") & mkdirat("s")
+            capture_dir = state_dir / "host" / "capture"
+            self.assertTrue(capture_dir.is_dir())
+            self.assertEqual(list(capture_dir.iterdir()), [])
+
+            # 2. Immutable 0o400 st_nlink==1 copies staged into center/assets and host/control/bootstrap
+            for staged, expected in (
+                (state_dir / "center" / "assets" / "kernel", kernel_bytes),
+                (state_dir / "center" / "assets" / "rootfs.ext4", rootfs_bytes),
+                (state_dir / "host" / "control" / "bootstrap" / "kernel", kernel_bytes),
+                (state_dir / "host" / "control" / "bootstrap" / "rootfs.ext4", rootfs_bytes),
+            ):
+                self.assertTrue(staged.is_file(), f"missing staged asset {staged}")
+                st = staged.lstat()
+                self.assertEqual(stat.S_IMODE(st.st_mode), 0o400)
+                self.assertEqual(st.st_nlink, 1)
+                self.assertEqual(staged.read_bytes(), expected)
+
+            # 3. Exact st_size & SHA-256 recorded (never clamped to 64 MiB / 1 GiB)
+            host_cfg = json.loads(Path(meta["host_config"]).read_text(encoding="utf-8"))
+            center_cfg = json.loads(Path(meta["center_config"]).read_text(encoding="utf-8"))
+            validate_host_config(host_cfg)
+            validate_center_config(center_cfg)
+
+            expected_k_sha = hashlib.sha256(kernel_bytes).hexdigest()
+            expected_r_sha = hashlib.sha256(rootfs_bytes).hexdigest()
+            for cfg in (host_cfg["native"], center_cfg):
+                desc = cfg["templates"]["templates"][0]
+                self.assertEqual(desc["kernel"]["size_bytes"], len(kernel_bytes))
+                self.assertEqual(desc["kernel"]["sha256"], expected_k_sha)
+                self.assertEqual(desc["rootfs"]["size_bytes"], len(rootfs_bytes))
+                self.assertEqual(desc["rootfs"]["sha256"], expected_r_sha)
+                self.assertEqual(desc["resources"]["disk_bytes"], len(rootfs_bytes))
+                self.assertEqual(desc["resources"]["memory_mib"], 512)
+                self.assertEqual(desc["resources"]["host_memory_bytes"], (512 + 256) * MIB)
+
+            self.assertEqual(center_cfg["redis"]["operation_timeout_ms"], DEFAULT_REDIS_OPERATION_TIMEOUT_MS)
+            phys = host_cfg["native"]["bounded_host"]["physical_storage"]
+            self.assertLessEqual(
+                phys["filesystem_overhead_inodes"] * 4096,
+                phys["filesystem_overhead_bytes"],
+            )
+
+            # 4. Private 0o500 binary staging helper creates single-link 0o500 executable copy
+            fake_bin = tmp_path / "fake-host"
+            fake_bin.write_bytes(b"#!/bin/sh\nexit 0\n")
+            staged_bin = _stage_binary_if_needed(
+                fake_bin,
+                state_dir / "host" / "control" / "sandproof-host",
+                uid=os.geteuid(),
+                gid=os.getegid(),
+            )
+            st_bin = staged_bin.lstat()
+            self.assertEqual(stat.S_IMODE(st_bin.st_mode), 0o500)
+            self.assertEqual(st_bin.st_nlink, 1)
+
+    def test_unprivileged_service_identities_and_uid_propagation(self):
+        # Simulated root resolution must produce distinct non-zero UIDs < uid_base
+        root_ids = resolve_service_identities(effective_euid=0)
+        self.assertEqual(root_ids["host"], (0, 0))
+        self.assertGreater(root_ids["center"][0], 0)
+        self.assertGreater(root_ids["redis"][0], 0)
+        self.assertNotEqual(root_ids["center"][0], root_ids["redis"][0])
+        self.assertLess(root_ids["center"][0], DEFAULT_UID_BASE)
+        self.assertLess(root_ids["redis"][0], DEFAULT_UID_BASE)
+
+        explicit_ids = resolve_service_identities(center_uid=64101, redis_uid=64102, effective_euid=0)
+        self.assertEqual(explicit_ids["center"], (64101, 64101))
+        self.assertEqual(explicit_ids["redis"], (64102, 64102))
+
+        with self.assertRaises(OpsError):
+            resolve_service_identities(center_uid=0, effective_euid=0)
+        with self.assertRaises(OpsError):
+            resolve_service_identities(redis_uid=0, effective_euid=0)
+        with self.assertRaises(OpsError):
+            resolve_service_identities(center_uid=64001, redis_uid=64001, effective_euid=0)
+        with self.assertRaises(OpsError):
+            resolve_service_identities(center_uid=DEFAULT_UID_BASE, effective_euid=0)
+
+        # Explicit center_uid / redis_uid propagate into deployment.json & host.json service_data
+        with tempfile.TemporaryDirectory(prefix="cb-uids-") as tmp:
+            state_dir = Path(tmp) / "cb"
+            alias_root = Path("/tmp") / f"cb{os.getpid() % 1000}"
+            meta = init_deployment(
+                state_dir,
+                center_uid=64001,
+                redis_uid=64002,
+                alias_root=alias_root,
+                prefer_bind_mount=False,
+            )
+            self.addCleanup(lambda: down_deployment(state_dir, cleanup_alias=True))
+            self.addCleanup(
+                lambda: alias_root.rmdir() if alias_root.exists() and not any(alias_root.iterdir()) else None
+            )
+            self.assertEqual(meta["center_uid"], 64001)
+            self.assertEqual(meta["redis_uid"], 64002)
+            host_cfg = json.loads(Path(meta["host_config"]).read_text(encoding="utf-8"))
+            svc_owners = {
+                Path(entry["root"]).name: entry["owner_uid"]
+                for entry in host_cfg["native"]["bounded_host"]["physical_storage"]["service_data"]
+            }
+            self.assertEqual(svc_owners["center"], 64001)
+            self.assertEqual(svc_owners["redis"], 64002)
+            self.assertEqual(svc_owners["control"], 0)
+            self.assertEqual(svc_owners["s"], 0)
+
+    def test_cli_data_dir_slots_inbox_template_and_up_flags(self):
+        with tempfile.TemporaryDirectory(prefix="cb-cli-") as tmp:
+            tmp_path = Path(tmp)
+            tpl_dir = tmp_path / "tpl"
+            tpl_dir.mkdir()
+            (tpl_dir / "kernel").write_bytes(b"k" * 4096)
+            (tpl_dir / "rootfs.ext4").write_bytes(b"r" * 8192)
+
+            # 1. --data-dir AFTER subcommand with --slots / --inbox-sessions / --vcpu / --memory-mib / --template
+            # Use a short /tmp path so sun_path fits directly without requiring root /run/cb access.
+            short_dir_1 = Path("/tmp") / f"cb{os.getpid() % 1000}a"
+            self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(short_dir_1)], check=False))
+            buf1 = io.StringIO()
+            with contextlib.redirect_stdout(buf1):
+                code1 = cli_main(
+                    [
+                        "init",
+                        "--data-dir",
+                        str(short_dir_1),
+                        "--template",
+                        str(tpl_dir),
+                        "--slots",
+                        "3",
+                        "--inbox-sessions",
+                        "6",
+                        "--vcpu",
+                        "2",
+                        "--memory-mib",
+                        "1024",
+                        "--project-id",
+                        "63809",
+                        "--center-uid",
+                        "64011",
+                        "--redis-uid",
+                        "64012",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(code1, 0, buf1.getvalue())
+            meta1 = json.loads(buf1.getvalue())
+            host_cfg1 = json.loads(Path(meta1["host_config"]).read_text(encoding="utf-8"))
+            self.assertEqual(host_cfg1["native"]["max_active_global"], 3)
+            self.assertEqual(host_cfg1["inbox"]["max_sessions"], 6)
+            self.assertEqual(host_cfg1["native"]["vcpu_count"], 2)
+            self.assertEqual(host_cfg1["native"]["memory_mib"], 1024)
+            self.assertEqual(host_cfg1["native"]["host_resources"]["memory_max_bytes"], (1024 + 256) * MIB)
+            self.assertEqual(host_cfg1["capture"]["material_project"]["project_id"], 63809)
+            self.assertEqual(meta1["center_uid"], 64011)
+            self.assertEqual(meta1["redis_uid"], 64012)
+
+            # 2. --data-dir BEFORE subcommand (`certibox --data-dir DIR init ...`)
+            short_dir_2 = Path("/tmp") / f"cb{os.getpid() % 1000}b"
+            self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(short_dir_2)], check=False))
+            buf2 = io.StringIO()
+            with contextlib.redirect_stdout(buf2):
+                code2 = cli_main(
+                    [
+                        "--data-dir",
+                        str(short_dir_2),
+                        "init",
+                        "--template",
+                        str(tpl_dir),
+                        "--slots",
+                        "2",
+                        "--inbox-sessions",
+                        "5",
+                        "--vcpu",
+                        "1",
+                        "--memory-mib",
+                        "512",
+                        "--center-uid",
+                        "64021",
+                        "--redis-uid",
+                        "64022",
+                        "--json",
+                    ]
+                )
+            self.assertEqual(code2, 0, buf2.getvalue())
+            meta2 = json.loads(buf2.getvalue())
+            host_cfg2 = json.loads(Path(meta2["host_config"]).read_text(encoding="utf-8"))
+            self.assertEqual(host_cfg2["native"]["max_active_global"], 2)
+            self.assertEqual(host_cfg2["inbox"]["max_sessions"], 5)
+            self.assertEqual(host_cfg2["native"]["host_resources"]["memory_max_bytes"], (512 + 256) * MIB)
+            self.assertEqual(meta2["center_uid"], 64021)
+            self.assertEqual(meta2["redis_uid"], 64022)
+
+            # 3. Both top-level and subcommand --data-dir + all init flags parse cleanly on `up`
+            parser = build_parser()
+            ns_before = parser.parse_args(
+                [
+                    "--data-dir",
+                    "/e2/cb",
+                    "up",
+                    "--template",
+                    "/opt/tpl",
+                    "--slots",
+                    "4",
+                    "--inbox-sessions",
+                    "8",
+                    "--vcpu",
+                    "2",
+                    "--memory-mib",
+                    "1024",
+                    "--project-id",
+                    "63801",
+                    "--center-uid",
+                    "64001",
+                    "--redis-uid",
+                    "64002",
+                ]
+            )
+            self.assertEqual(ns_before.state_dir, Path("/e2/cb"))
+            self.assertEqual(ns_before.slots, 4)
+            self.assertEqual(ns_before.inbox_sessions, 8)
+            self.assertEqual(ns_before.vcpu, 2)
+            self.assertEqual(ns_before.memory_mib, 1024)
+            self.assertEqual(ns_before.template_dir, Path("/opt/tpl"))
+
+            ns_after = parser.parse_args(["up", "--data-dir", "/e2/cb2", "--slots", "2"])
+            self.assertEqual(ns_after.cmd_state_dir, Path("/e2/cb2"))
+            self.assertEqual(ns_after.slots, 2)
+
+    def test_down_deployment_cgroup_cleanup_delegation_and_residue(self):
+        with tempfile.TemporaryDirectory(prefix="cb-cg-") as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
+            (state_dir / "run").mkdir(parents=True, mode=0o700)
+            cg_root = tmp_path / "cgroup"
+            cg_root.mkdir()
+            (cg_root / "cgroup.subtree_control").write_text("", encoding="utf-8")
+            cg_parent = cg_root / "sandproof-vms"
+            cg_parent.mkdir(mode=0o700)
+            (cg_parent / "cgroup.subtree_control").write_text("", encoding="utf-8")
+
+            # Verify cgroup parent delegation writes +cpu +memory
+            _ensure_cgroup_parent_delegated(cg_parent)
+            self.assertEqual(
+                (cg_parent / "cgroup.subtree_control").read_text(encoding="utf-8"),
+                "+cpu +memory",
+            )
+            self.assertEqual(
+                (cg_root / "cgroup.subtree_control").read_text(encoding="utf-8"),
+                "+cpu +memory",
+            )
+
+            # Empty VM sub-cgroup gets removed; non-empty sub-cgroup is reported as residue
+            empty_vm = cg_parent / "vm-empty"
+            empty_vm.mkdir(mode=0o700)
+            busy_vm = cg_parent / "vm-busy"
+            busy_vm.mkdir(mode=0o700)
+            (busy_vm / "cgroup.procs").write_text("4242\n", encoding="utf-8")
+
+            res1 = down_deployment(state_dir, cgroup_parent=cg_parent)
+            self.assertFalse(empty_vm.exists())
+            self.assertEqual(res1["removed_cgroups"], [str(empty_vm)])
+            self.assertFalse(res1["residue"]["clean"])
+            self.assertEqual(res1["residue"]["leftover_cgroups"], [str(busy_vm)])
+
+            # Once busy sub-cgroup exits and is removed, verify_zero_residue reports clean=True
+            (busy_vm / "cgroup.procs").unlink()
+            res2 = down_deployment(state_dir, cgroup_parent=cg_parent)
+            self.assertFalse(busy_vm.exists())
+            self.assertTrue(res2["residue"]["clean"])
+            self.assertEqual(res2["residue"]["leftover_cgroups"], [])
 
 
 if __name__ == "__main__":

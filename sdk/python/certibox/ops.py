@@ -14,11 +14,13 @@ import json
 import os
 from pathlib import Path
 import platform
+import pwd
 import re
 import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import tempfile
@@ -39,6 +41,9 @@ DEFAULT_TLS_DAYS = 365
 DEFAULT_NAMESPACE = "0123456789abcdef"
 DEFAULT_PROJECT_ID = 63801
 DEFAULT_UID_BASE = 3200000
+DEFAULT_CENTER_UID = 64001
+DEFAULT_REDIS_UID = 64002
+DEFAULT_REDIS_OPERATION_TIMEOUT_MS = 5000
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
 
@@ -291,6 +296,207 @@ class DoctorReport:
 
 
 # ----------------------------------------------------------------------
+# Service identity, ownership, and staging helpers
+# ----------------------------------------------------------------------
+
+
+def resolve_service_identities(
+    *,
+    center_uid: int | None = None,
+    center_gid: int | None = None,
+    redis_uid: int | None = None,
+    redis_gid: int | None = None,
+    uid_base: int = DEFAULT_UID_BASE,
+    effective_euid: int | None = None,
+) -> dict[str, tuple[int, int]]:
+    """Resolve ``center`` and ``redis`` ``(uid, gid)`` pairs.
+
+    ``sandproof-center`` strictly refuses to run as ``uid == 0``. When running as
+    root, auto-detects ``sandproof-center`` / ``sandproof-redis`` accounts via
+    ``pwd.getpwnam`` and falls back to ``64001:64001`` and ``64002:64002``.
+    When not root (unit tests / macOS), defaults to the caller's ``euid:egid``
+    unless explicit UID overrides are supplied.
+    """
+    euid = os.geteuid() if effective_euid is None else effective_euid
+
+    def _lookup_account(name: str, fallback: int) -> tuple[int, int]:
+        try:
+            entry = pwd.getpwnam(name)
+            return int(entry.pw_uid), int(entry.pw_gid)
+        except KeyError:
+            return fallback, fallback
+
+    if euid == 0:
+        if center_uid is None:
+            c_uid, c_gid_default = _lookup_account("sandproof-center", DEFAULT_CENTER_UID)
+        else:
+            c_uid, c_gid_default = int(center_uid), int(center_uid)
+        c_gid = c_gid_default if center_gid is None else int(center_gid)
+
+        if redis_uid is None:
+            r_uid, r_gid_default = _lookup_account("sandproof-redis", DEFAULT_REDIS_UID)
+        else:
+            r_uid, r_gid_default = int(redis_uid), int(redis_uid)
+        r_gid = r_gid_default if redis_gid is None else int(redis_gid)
+
+        if c_uid == 0 or r_uid == 0:
+            raise OpsError("center_uid and redis_uid must be non-zero unprivileged UIDs")
+        if c_uid == r_uid:
+            raise OpsError("center_uid and redis_uid must be distinct")
+        if c_uid >= uid_base or r_uid >= uid_base:
+            raise OpsError(
+                f"service UIDs ({c_uid}, {r_uid}) must be below VM uid_base ({uid_base})"
+            )
+        return {"host": (0, 0), "center": (c_uid, c_gid), "redis": (r_uid, r_gid)}
+
+    egid = os.getegid()
+    c_uid = euid if center_uid is None else int(center_uid)
+    c_gid = egid if center_gid is None else int(center_gid)
+    r_uid = euid if redis_uid is None else int(redis_uid)
+    r_gid = egid if redis_gid is None else int(redis_gid)
+    return {"host": (euid, egid), "center": (c_uid, c_gid), "redis": (r_uid, r_gid)}
+
+
+def _maybe_chown(path: Path, uid: int | None, gid: int | None) -> None:
+    if os.geteuid() == 0 and uid is not None and gid is not None:
+        os.chown(path, uid, gid)
+
+
+def _chown_tree(root: Path, uid: int, gid: int) -> None:
+    if os.geteuid() != 0:
+        return
+    os.chown(root, uid, gid)
+    for dirpath, dirnames, filenames in os.walk(root):
+        dp = Path(dirpath)
+        for d in dirnames:
+            os.chown(dp / d, uid, gid, follow_symlinks=False)
+        for f in filenames:
+            os.chown(dp / f, uid, gid, follow_symlinks=False)
+
+
+def _is_trusted_root_file(path: Path) -> bool:
+    """Return True if ``path`` satisfies Rust ``check_trusted_path`` + regular single-link file."""
+    if not path.is_absolute():
+        return False
+    try:
+        current = Path("/")
+        for part in path.parts[1:]:
+            current = current / part
+            st = current.lstat()
+            if stat.S_ISLNK(st.st_mode) or st.st_uid != 0 or (st.st_mode & 0o022) != 0:
+                return False
+        leaf = path.lstat()
+        return stat.S_ISREG(leaf.st_mode) and leaf.st_nlink == 1
+    except OSError:
+        return False
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _stage_immutable_file(
+    source: Path,
+    target: Path,
+    *,
+    uid: int | None = None,
+    gid: int | None = None,
+    mode: int = 0o400,
+) -> tuple[str, int]:
+    """Copy ``source`` to ``target`` with ``st_nlink == 1``, exact ``mode``, and optional ownership.
+
+    Preserves sparse allocation via ``cp --reflink=auto --sparse=always`` on Linux
+    when available, falling back cleanly to ``shutil.copyfile``.
+    """
+    src = Path(source)
+    if not src.is_file():
+        raise OpsError(f"cannot stage missing file: {src}")
+    target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    tmp_path = target.parent / f".{target.name}.{secrets.token_hex(6)}.tmp"
+    try:
+        used_cp = False
+        if sys.platform == "linux" and Path("/usr/bin/cp").is_file():
+            proc = subprocess.run(
+                [
+                    "/usr/bin/cp",
+                    "--reflink=auto",
+                    "--sparse=always",
+                    "--no-clobber",
+                    str(src),
+                    str(tmp_path),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            used_cp = proc.returncode == 0
+        if not used_cp:
+            if tmp_path.exists():
+                tmp_path.unlink()
+            shutil.copyfile(src, tmp_path)
+        _maybe_chown(tmp_path, uid, gid)
+        os.chmod(tmp_path, mode)
+        with tmp_path.open("rb") as fh:
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return _file_sha256(target), target.stat().st_size
+
+
+def resolve_template_artifacts(
+    template_dir: str | Path,
+    *,
+    kernel: Path | None = None,
+    rootfs: Path | None = None,
+) -> tuple[Path, Path]:
+    """Auto-detect ``kernel`` and ``rootfs`` artifacts inside ``template_dir``."""
+    base = Path(template_dir)
+    if not base.is_dir():
+        raise OpsError(f"template directory does not exist: {base}")
+
+    resolved_kernel = kernel
+    if resolved_kernel is None:
+        for candidate in ("vmlinux", "kernel", "vmlinux.bin", "bzImage"):
+            path = base / candidate
+            if path.is_file():
+                resolved_kernel = path
+                break
+    if resolved_kernel is None:
+        raise OpsError(
+            f"no kernel artifact found in {base} (expected one of vmlinux, kernel, vmlinux.bin, bzImage)"
+        )
+
+    resolved_rootfs = rootfs
+    if resolved_rootfs is None:
+        for candidate in ("rootfs.ext4", "rootfs.img", "rootfs"):
+            path = base / candidate
+            if path.is_file():
+                resolved_rootfs = path
+                break
+    if resolved_rootfs is None:
+        raise OpsError(
+            f"no rootfs artifact found in {base} (expected one of rootfs.ext4, rootfs.img, rootfs)"
+        )
+
+    return resolved_kernel, resolved_rootfs
+
+
+def _resolve_tool_binary(name: str, default_path: str) -> Path:
+    found = shutil.which(name)
+    if found:
+        return Path(found).resolve(strict=False)
+    return Path(default_path)
+
+
+# ----------------------------------------------------------------------
 # 1. Static sun_path <= 108 bytes validator & /run/cb/<4-char> alias
 # ----------------------------------------------------------------------
 
@@ -350,14 +556,9 @@ def allocate_short_alias(
 ) -> ShortPathAlias:
     """Create or plan a short ``/run/cb/<4-char>`` alias for ``capture.layout_parent``.
 
-    When ``target_capture_parent / "v"`` already fits within ``sun_path`` and
-    ``alias_id`` is not explicitly forced, callers may still call this helper
-    to guarantee a short deterministic path under ``alias_root`` (default
-    ``/run/cb``).
-
     On Linux as root with ``prefer_bind_mount=True``, uses ``mount --bind`` so
-    ``sandproof-host`` sees a real non-symlink directory; otherwise falls back
-    to a symlink (usable for non-root staging and cross-platform tests).
+    ``sandproof-host`` sees a real non-symlink directory on the same XFS device;
+    otherwise falls back to a symlink (usable for non-root staging and tests).
     """
     target = Path(target_capture_parent).resolve(strict=False)
     root = Path(alias_root)
@@ -388,9 +589,11 @@ def allocate_short_alias(
     target.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(target, 0o700)
     root.mkdir(parents=True, exist_ok=True, mode=0o711)
+    os.chmod(root, 0o711)
 
     if prefer_bind_mount and sys.platform == "linux" and os.geteuid() == 0:
         alias_path.mkdir(exist_ok=True, mode=0o700)
+        os.chmod(alias_path, 0o700)
         if not _is_mountpoint(alias_path):
             subprocess.run(
                 ["mount", "--bind", str(target), str(alias_path)],
@@ -447,7 +650,14 @@ def _is_mountpoint(path: Path) -> bool:
 # ----------------------------------------------------------------------
 
 
-def _write_private_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
+def _write_private_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    uid: int | None = None,
+    gid: int | None = None,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
     try:
@@ -456,6 +666,7 @@ def _write_private_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
             handle.write(data)
             handle.flush()
             os.fsync(handle.fileno())
+        _maybe_chown(Path(tmp_name), uid, gid)
         os.replace(tmp_name, path)
     except BaseException:
         try:
@@ -682,6 +893,7 @@ def generate_tls_material(
     days: int = DEFAULT_TLS_DAYS,
     center_server_name: str = "center.test",
     host_server_name: str = "host.test",
+    center_owner: tuple[int, int] | None = None,
     openssl_bin: str = "openssl",
 ) -> TlsBundleInfo:
     """Generate a 365-day self-signed local CA and dual-role DER certs for center & host."""
@@ -691,9 +903,13 @@ def generate_tls_material(
     ca_dir = root / "tls-ca"
     center_tls = root / "center" / "control" / "tls"
     host_tls = root / "host" / "control" / "tls"
-    for directory in (root, ca_dir, center_tls, host_tls):
+    root.mkdir(parents=True, exist_ok=True, mode=0o711 if os.geteuid() == 0 else 0o700)
+    for directory in (ca_dir, center_tls, host_tls):
         directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         os.chmod(directory, 0o700)
+
+    c_uid, c_gid = center_owner if center_owner is not None else (None, None)
+    _maybe_chown(center_tls, c_uid, c_gid)
 
     ca_key_pem, ca_cert_pem, ca_cert_der = _issue_ca(ca_dir, days=days, openssl_bin=openssl_bin)
     ca_bytes = ca_cert_der.read_bytes()
@@ -723,17 +939,17 @@ def generate_tls_material(
     if hashlib.sha256(center_cert).digest() == hashlib.sha256(host_cert).digest():
         raise OpsError("center and host leaf pins unexpectedly collided")
 
-    # Stage center TLS directory (center owns ca.der, center.der, center-key.der, host.der)
-    _write_private_bytes(center_tls / "ca.der", ca_bytes)
-    _write_private_bytes(center_tls / "center.der", center_cert)
-    _write_private_bytes(center_tls / "center-key.der", center_key)
-    _write_private_bytes(center_tls / "host.der", host_cert)
+    # Stage center TLS directory (owned by center_uid:center_gid when root)
+    _write_private_bytes(center_tls / "ca.der", ca_bytes, uid=c_uid, gid=c_gid)
+    _write_private_bytes(center_tls / "center.der", center_cert, uid=c_uid, gid=c_gid)
+    _write_private_bytes(center_tls / "center-key.der", center_key, uid=c_uid, gid=c_gid)
+    _write_private_bytes(center_tls / "host.der", host_cert, uid=c_uid, gid=c_gid)
 
-    # Stage host TLS directory (host owns ca.der, host.der, host-key.der, center.der)
-    _write_private_bytes(host_tls / "ca.der", ca_bytes)
-    _write_private_bytes(host_tls / "host.der", host_cert)
-    _write_private_bytes(host_tls / "host-key.der", host_key)
-    _write_private_bytes(host_tls / "center.der", center_cert)
+    # Stage host TLS directory (owned by root when root)
+    _write_private_bytes(host_tls / "ca.der", ca_bytes, uid=0, gid=0)
+    _write_private_bytes(host_tls / "host.der", host_cert, uid=0, gid=0)
+    _write_private_bytes(host_tls / "host-key.der", host_key, uid=0, gid=0)
+    _write_private_bytes(host_tls / "center.der", center_cert, uid=0, gid=0)
 
     center_info = inspect_tls_cert(center_tls / "center.der", openssl_bin=openssl_bin)
     host_info = inspect_tls_cert(host_tls / "host.der", openssl_bin=openssl_bin)
@@ -765,20 +981,22 @@ def renew_tls_material(
     host_server_name: str = "host.test",
     openssl_bin: str = "openssl",
 ) -> TlsBundleInfo:
-    """Smoothly renew center and host mTLS leaf certificates under the local CA.
-
-    When ``keep_previous_pin=True`` (default), preserves the prior leaf as
-    ``*-prev.der`` and updates ``center.json`` / ``host.json`` (if present) to
-    pin both new and previous leaves (the 2-pin rotation window supported by
-    ``sandproof-internal``). Pass ``keep_previous_pin=False`` (``--finalize``)
-    to prune previous pins back to single-leaf mode.
-    """
+    """Smoothly renew center and host mTLS leaf certificates under the local CA."""
     if days <= 0:
         raise ValueError(f"days must be positive, got {days}")
     root = Path(state_dir)
     ca_dir = root / "tls-ca"
     center_tls = root / "center" / "control" / "tls"
     host_tls = root / "host" / "control" / "tls"
+
+    c_uid: int | None = None
+    c_gid: int | None = None
+    meta_path = root / "run" / "deployment.json"
+    if meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        if isinstance(meta.get("center_uid"), int) and isinstance(meta.get("center_gid"), int):
+            c_uid = meta["center_uid"]
+            c_gid = meta["center_gid"]
 
     ca_key_pem = ca_dir / "ca-key.pem"
     ca_cert_pem = ca_dir / "ca.pem"
@@ -790,13 +1008,13 @@ def renew_tls_material(
         ca_key_pem, ca_cert_pem, ca_cert_der = _issue_ca(
             ca_dir, days=days, openssl_bin=openssl_bin
         )
-        # Rotating CA invalidates old-CA leaves, so disable previous-pin dual mode.
         keep_previous_pin = False
 
     center_tls.mkdir(parents=True, exist_ok=True, mode=0o700)
     host_tls.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(center_tls, 0o700)
     os.chmod(host_tls, 0o700)
+    _maybe_chown(center_tls, c_uid, c_gid)
 
     old_center_bytes = (
         (center_tls / "center.der").read_bytes()
@@ -835,33 +1053,31 @@ def renew_tls_material(
     prev_center_pin: str | None = None
     prev_host_pin: str | None = None
 
-    # Archive previous peer certs for dual-pin overlap or clean them up on finalize.
     center_prev_host = center_tls / "host-prev.der"
     host_prev_center = host_tls / "center-prev.der"
 
     if keep_previous_pin and old_host_bytes and old_host_bytes != host_cert:
-        _write_private_bytes(center_prev_host, old_host_bytes)
+        _write_private_bytes(center_prev_host, old_host_bytes, uid=c_uid, gid=c_gid)
         prev_host_pin = hashlib.sha256(old_host_bytes).hexdigest()
     elif center_prev_host.exists():
         center_prev_host.unlink()
 
     if keep_previous_pin and old_center_bytes and old_center_bytes != center_cert:
-        _write_private_bytes(host_prev_center, old_center_bytes)
+        _write_private_bytes(host_prev_center, old_center_bytes, uid=0, gid=0)
         prev_center_pin = hashlib.sha256(old_center_bytes).hexdigest()
     elif host_prev_center.exists():
         host_prev_center.unlink()
 
-    _write_private_bytes(center_tls / "ca.der", ca_bytes)
-    _write_private_bytes(center_tls / "center.der", center_cert)
-    _write_private_bytes(center_tls / "center-key.der", center_key)
-    _write_private_bytes(center_tls / "host.der", host_cert)
+    _write_private_bytes(center_tls / "ca.der", ca_bytes, uid=c_uid, gid=c_gid)
+    _write_private_bytes(center_tls / "center.der", center_cert, uid=c_uid, gid=c_gid)
+    _write_private_bytes(center_tls / "center-key.der", center_key, uid=c_uid, gid=c_gid)
+    _write_private_bytes(center_tls / "host.der", host_cert, uid=c_uid, gid=c_gid)
 
-    _write_private_bytes(host_tls / "ca.der", ca_bytes)
-    _write_private_bytes(host_tls / "host.der", host_cert)
-    _write_private_bytes(host_tls / "host-key.der", host_key)
-    _write_private_bytes(host_tls / "center.der", center_cert)
+    _write_private_bytes(host_tls / "ca.der", ca_bytes, uid=0, gid=0)
+    _write_private_bytes(host_tls / "host.der", host_cert, uid=0, gid=0)
+    _write_private_bytes(host_tls / "host-key.der", host_key, uid=0, gid=0)
+    _write_private_bytes(host_tls / "center.der", center_cert, uid=0, gid=0)
 
-    # Update center.json & host.json peer pin lists if those configs exist.
     center_cfg_path = root / "center" / "control" / "center.json"
     if center_cfg_path.is_file():
         cfg = json.loads(center_cfg_path.read_text(encoding="utf-8"))
@@ -873,6 +1089,8 @@ def renew_tls_material(
         _write_private_bytes(
             center_cfg_path,
             json.dumps(cfg, indent=2).encode("utf-8"),
+            uid=c_uid,
+            gid=c_gid,
         )
 
     host_cfg_path = root / "host" / "control" / "host.json"
@@ -890,6 +1108,8 @@ def renew_tls_material(
         _write_private_bytes(
             host_cfg_path,
             json.dumps(cfg, indent=2).encode("utf-8"),
+            uid=0,
+            gid=0,
         )
 
     center_info = inspect_tls_cert(center_tls / "center.der", openssl_bin=openssl_bin)
@@ -919,14 +1139,10 @@ def renew_tls_material(
 # ----------------------------------------------------------------------
 
 
-def _sha256_or_zero(path: Path) -> tuple[str, int]:
+def _sha256_and_size(path: Path) -> tuple[str, int | None]:
     if path.is_file():
-        h = hashlib.sha256()
-        with path.open("rb") as fh:
-            for chunk in iter(lambda: fh.read(1024 * 1024), b""):
-                h.update(chunk)
-        return h.hexdigest(), path.stat().st_size
-    return "0" * 64, 0
+        return _file_sha256(path), path.stat().st_size
+    return "0" * 64, None
 
 
 def _sha256_bytes_or_default(path: Path, fill: int) -> list[int]:
@@ -994,17 +1210,29 @@ def build_host_config(
     cgroup_parent: Path = Path("/sys/fs/cgroup/sandproof-vms"),
     uid_base: int = DEFAULT_UID_BASE,
     vcpu_count: int = 1,
-    memory_mib: int = 128,
+    memory_mib: int = 512,
     max_active: int = 2,
-    retention_slots: int = 4,
+    retention_slots: int | None = None,
     center_uid: int | None = None,
     redis_uid: int | None = None,
-    chattr_path: Path = Path("/usr/bin/chattr"),
-    lsattr_path: Path = Path("/usr/bin/lsattr"),
+    chattr_path: Path | None = None,
+    lsattr_path: Path | None = None,
     project_id: int = DEFAULT_PROJECT_ID,
     public_ipv4_enabled: bool = False,
 ) -> dict[str, Any]:
     """Generate a complete ``host.json`` matching ``crates/host/server/src/linux/host_entry/configuration.rs``."""
+    if max_active <= 0:
+        raise ValueError(f"max_active (--slots) must be positive, got {max_active}")
+    effective_retention = max(max_active, 4) if retention_slots is None else int(retention_slots)
+    if effective_retention < max_active:
+        raise ValueError(
+            f"retention_slots ({effective_retention}) must be >= max_active ({max_active})"
+        )
+    if vcpu_count <= 0:
+        raise ValueError(f"vcpu_count must be positive, got {vcpu_count}")
+    if memory_mib < 128:
+        raise ValueError(f"memory_mib must be >= 128, got {memory_mib}")
+
     host_root = state_dir / "host"
     host_control = host_root / "control"
     host_tls = host_control / "tls"
@@ -1024,30 +1252,49 @@ def build_host_config(
             "use allocate_short_alias('/run/cb/<4-char>')"
         )
 
-    kernel_sha, kernel_size = _sha256_or_zero(kernel)
-    rootfs_sha, rootfs_size = _sha256_or_zero(rootfs)
-    kernel_bytes = max(kernel_size, 64 * MIB)
-    rootfs_bytes = max(rootfs_size, 1 * GIB)
-    rootfs_budget_bytes = max(rootfs_bytes * max_active, 2 * GIB)
-    host_mem_per_vm = (memory_mib + 1) * MIB + 1 * MIB  # >= (memory_mib * MiB) + overhead
-    max_memory_total = host_mem_per_vm * max_active
-    cleanup_reserve = 9498001408  # covers full 8.69 GiB online SQLite/WAL/SHM envelope
-    max_disk_global = rootfs_budget_bytes + cleanup_reserve
-    material_hard_bytes = 16 * GIB
-    material_hard_inodes = 65536
-    max_transfers = 8
+    resolved_chattr = chattr_path or _resolve_tool_binary("chattr", "/usr/bin/chattr")
+    resolved_lsattr = lsattr_path or _resolve_tool_binary("lsattr", "/usr/bin/lsattr")
 
-    effective_center_uid = center_uid if center_uid is not None else os.geteuid()
-    effective_redis_uid = redis_uid if redis_uid is not None else os.geteuid()
+    # Use EXACT st_size whenever real files exist (sandproof-center/host check exact size_bytes).
+    kernel_sha, actual_kernel_size = _sha256_and_size(kernel)
+    rootfs_sha, actual_rootfs_size = _sha256_and_size(rootfs)
+    kernel_bytes = actual_kernel_size if actual_kernel_size is not None else 64 * MIB
+    rootfs_bytes = actual_rootfs_size if actual_rootfs_size is not None else 1 * GIB
+    fc_size = firecracker.stat().st_size if firecracker.is_file() else 0
+
+    kernel_copy_bytes = max(kernel_bytes, 64 * MIB)
+    runtime_copy_bytes = max(fc_size, 16 * MIB)
+    rootfs_budget_bytes = max(rootfs_bytes * max_active, 2 * GIB)
+    host_mem_per_vm = memory_mib * MIB + 256 * MIB
+    max_memory_total = host_mem_per_vm * max_active
+    cleanup_reserve = 9498001408  # covers full 8.69 GiB online SQLite/WAL/SHM + 768 MiB metadata
+    max_disk_global = rootfs_budget_bytes + cleanup_reserve
+    memory_copy_bytes = max(4 * GIB, (memory_mib + 512) * MIB)
+    disk_copy_bytes = max(rootfs_bytes, 1 * GIB)
+    material_hard_bytes = max(16 * GIB, memory_copy_bytes + disk_copy_bytes + 1 * GIB)
+    material_hard_inodes = 65536
+    max_transfers = max(8, max_active * 4)
+
+    max_entry_bytes = max(rootfs_bytes + kernel_bytes, 2 * GIB)
+    center_peak_bytes = max(12 * GIB, (rootfs_bytes + kernel_bytes) * 3 + 4 * GIB)
+    host_control_peak_bytes = max(2 * GIB, (rootfs_bytes + kernel_bytes) + 1 * GIB)
+
+    ids = resolve_service_identities(
+        center_uid=center_uid,
+        redis_uid=redis_uid,
+        uid_base=uid_base,
+    )
+    effective_center_uid = ids["center"][0]
+    effective_redis_uid = ids["redis"][0]
 
     template_cache = {
         "namespace": namespace,
         "root": str(host_root / "template-cache"),
         "max_entries": 2,
         "max_downloads": 1,
-        "max_entry_bytes": rootfs_budget_bytes,
-        "artifact_bytes": rootfs_budget_bytes * 2,
-        "temporary_bytes": rootfs_budget_bytes,
+        "max_entry_bytes": max_entry_bytes,
+        "artifact_bytes": max_entry_bytes * 2,
+        "temporary_bytes": max_entry_bytes,
         "metadata_bytes": 282624,
         "inode_budget": 19,
     }
@@ -1119,8 +1366,8 @@ def build_host_config(
                             "chroot_base": str(chroot_base),
                             "rootfs_budget_bytes": rootfs_budget_bytes,
                             "max_host_slots": max_active,
-                            "kernel_copy_bytes": kernel_bytes,
-                            "runtime_copy_bytes": 16 * MIB,
+                            "kernel_copy_bytes": kernel_copy_bytes,
+                            "runtime_copy_bytes": runtime_copy_bytes,
                             "cleanup_reserve_bytes": cleanup_reserve,
                             "host_metadata_bytes": 768 * MIB,
                             "host_metadata_inodes": 2048,
@@ -1133,7 +1380,7 @@ def build_host_config(
                         {
                             "root": str(state_dir / "center"),
                             "owner_uid": effective_center_uid,
-                            "peak_bytes": 12 * GIB,
+                            "peak_bytes": center_peak_bytes,
                             "inode_budget": 4096,
                         },
                         {
@@ -1145,7 +1392,7 @@ def build_host_config(
                         {
                             "root": str(host_control),
                             "owner_uid": 0,
-                            "peak_bytes": 2 * GIB,
+                            "peak_bytes": host_control_peak_bytes,
                             "inode_budget": 1024,
                         },
                         {
@@ -1156,12 +1403,13 @@ def build_host_config(
                             "on_demand_capture": True,
                         },
                     ],
-                    "filesystem_overhead_bytes": 32 * MIB,
-                    "filesystem_overhead_inodes": 131072,
+                    # 8192 inodes * 4096B = 32 MiB <= 64 MiB overhead (passes preflight.rs check).
+                    "filesystem_overhead_bytes": 64 * MIB,
+                    "filesystem_overhead_inodes": 8192,
                 },
                 "console_policy": "discard",
                 "maintenance": {
-                    "max_retained_results": 128,
+                    "max_retained_results": max(128, effective_retention * 8),
                     "max_host_slots": max_active,
                     "windows": {
                         "max_open_windows": 2,
@@ -1173,7 +1421,7 @@ def build_host_config(
             },
             "maintenance": {
                 "capacity": {
-                    "max_live_sandboxes": 64,
+                    "max_live_sandboxes": max(64, effective_retention * 2),
                     "max_sql_rows": 8192,
                     "max_sql_bytes": 256 * MIB,
                     "max_sql_value_bytes": 16 * MIB,
@@ -1237,7 +1485,7 @@ def build_host_config(
                 "node_generation": 1,
             },
             "host_epoch": None,
-            "max_sessions": retention_slots,
+            "max_sessions": effective_retention,
             "max_operations_per_session": 8,
             "max_options_bytes": 4096,
             "max_profile_bytes": 4096,
@@ -1247,9 +1495,9 @@ def build_host_config(
         "source_observation": {
             "max_work_bytes": 65536,
             "max_configuration_bytes": 16384,
-            "max_executable_bytes": 64 * MIB,
-            "max_kernel_bytes": 256 * MIB,
-            "max_disk_bytes": rootfs_budget_bytes,
+            "max_executable_bytes": max(64 * MIB, runtime_copy_bytes),
+            "max_kernel_bytes": max(256 * MIB, kernel_copy_bytes),
+            "max_disk_bytes": max(rootfs_budget_bytes, disk_copy_bytes),
             "max_material_bytes": material_hard_bytes,
         },
         "internal": {
@@ -1284,8 +1532,8 @@ def build_host_config(
             "layout_parent": str(capture_layout_parent),
             "layout_binding": list(hashlib.sha256(f"{deployment_id}:{node_id}".encode()).digest()),
             "state_copy_bytes": 10_000_000,
-            "memory_copy_bytes": 4 * GIB,
-            "disk_copy_bytes": rootfs_budget_bytes,
+            "memory_copy_bytes": memory_copy_bytes,
+            "disk_copy_bytes": disk_copy_bytes,
             "api_timeout_ms": 30000,
             "worker_timeout_ms": 300000,
             "material_project": {
@@ -1293,12 +1541,12 @@ def build_host_config(
                 "hard_bytes": material_hard_bytes,
                 "hard_inodes": material_hard_inodes,
                 "chattr": {
-                    "path": str(chattr_path),
-                    "sha256": _sha256_bytes_or_default(chattr_path, 2),
+                    "path": str(resolved_chattr),
+                    "sha256": _sha256_bytes_or_default(resolved_chattr, 2),
                 },
                 "lsattr": {
-                    "path": str(lsattr_path),
-                    "sha256": _sha256_bytes_or_default(lsattr_path, 3),
+                    "path": str(resolved_lsattr),
+                    "sha256": _sha256_bytes_or_default(resolved_lsattr, 3),
                 },
             },
         },
@@ -1316,6 +1564,7 @@ def build_center_config(
     public_bind: str = "127.0.0.1:3000",
     redis_address: str = "127.0.0.1:6379",
     redis_username: str = "default",
+    redis_operation_timeout_ms: int = DEFAULT_REDIS_OPERATION_TIMEOUT_MS,
     domain: str = "certibox.local",
 ) -> dict[str, Any]:
     """Generate a complete ``center.json`` matching ``crates/center/service/src/deployment.rs``."""
@@ -1351,10 +1600,14 @@ def build_center_config(
 
     center_templates: list[dict[str, Any]] = []
     registrations: list[dict[str, str]] = []
+    total_template_bytes = 0
     for item in native["templates"]["templates"]:
         copied = json.loads(json.dumps(item))
         copied["kernel"]["path"] = str(center_root / "assets" / "kernel")
         copied["rootfs"]["path"] = str(center_root / "assets" / "rootfs.ext4")
+        total_template_bytes += int(copied["kernel"]["size_bytes"]) + int(
+            copied["rootfs"]["size_bytes"]
+        )
         center_templates.append(copied)
         registrations.append(
             {
@@ -1362,6 +1615,9 @@ def build_center_config(
                 "template_id": item["template_id"],
             }
         )
+
+    max_artifact_per_tenant = max(8 * GIB, total_template_bytes * 4)
+    max_artifact_global = max_artifact_per_tenant * 2
 
     common_tls = {
         "certificate_chain_der": [str(center_tls / "center.der")],
@@ -1398,7 +1654,7 @@ def build_center_config(
             "password": redis_password,
             "max_block_bytes": 16 * MIB,
             "memory_bytes": 128 * MIB,
-            "operation_timeout_ms": 1000,
+            "operation_timeout_ms": int(redis_operation_timeout_ms),
             "writer_root": str(center_root / "writer"),
         },
         "tls": {
@@ -1444,8 +1700,8 @@ def build_center_config(
             "root": str(center_root / "registry"),
             "max_templates_global": 2,
             "max_templates_per_tenant": 2,
-            "max_artifact_bytes_global": 8 * GIB,
-            "max_artifact_bytes_per_tenant": 8 * GIB,
+            "max_artifact_bytes_global": max_artifact_global,
+            "max_artifact_bytes_per_tenant": max_artifact_per_tenant,
             "validation_timeout_secs": 300,
         },
         "metadata_budget": {
@@ -1604,7 +1860,6 @@ def run_doctor(
     checks: list[DoctorCheck] = []
     sys_plat = platform.system().lower()
 
-    # 1. Platform
     if sys_plat == "linux":
         checks.append(DoctorCheck("platform", "ok", f"Linux ({platform.release()})"))
     else:
@@ -1617,7 +1872,6 @@ def run_doctor(
             )
         )
 
-    # 2. /dev/kvm
     if sys_plat == "linux":
         kvm = Path("/dev/kvm")
         if kvm.exists() and os.access(kvm, os.R_OK | os.W_OK):
@@ -1641,8 +1895,18 @@ def run_doctor(
                 )
             )
 
-    # 3. Required binaries
-    required_bins = ["openssl"]
+    if not shutil.which(openssl_bin):
+        checks.append(
+            DoctorCheck(
+                "openssl",
+                "fail",
+                f"missing required binary: {openssl_bin}",
+                remediation="Install OpenSSL CLI (`openssl`) for mTLS DER certificate generation.",
+            )
+        )
+    else:
+        checks.append(DoctorCheck("openssl", "ok", f"found {shutil.which(openssl_bin)}"))
+
     runtime_bins = [
         "sandproof-center",
         "sandproof-host",
@@ -1654,22 +1918,7 @@ def run_doctor(
         "chattr",
         "lsattr",
     ]
-    found_req = [b for b in required_bins if shutil.which(b)]
-    missing_req = [b for b in required_bins if b not in found_req]
-    if missing_req:
-        checks.append(
-            DoctorCheck(
-                "openssl",
-                "fail",
-                f"missing required binary: {', '.join(missing_req)}",
-                remediation="Install OpenSSL CLI (`openssl`) for mTLS DER certificate generation.",
-            )
-        )
-    else:
-        checks.append(DoctorCheck("openssl", "ok", f"found {shutil.which('openssl')}"))
-
-    found_rt = [b for b in runtime_bins if shutil.which(b)]
-    missing_rt = [b for b in runtime_bins if b not in found_rt]
+    missing_rt = [b for b in runtime_bins if not shutil.which(b)]
     if not missing_rt:
         checks.append(DoctorCheck("runtime_binaries", "ok", "all runtime binaries found in PATH"))
     else:
@@ -1683,7 +1932,6 @@ def run_doctor(
             )
         )
 
-    # 4. sun_path 108-byte static budget check
     effective_chroot = chroot_base or (
         (state_dir / "host" / "capture" / "v") if state_dir else Path("/run/cb/0000/v")
     )
@@ -1713,7 +1961,6 @@ def run_doctor(
             )
         )
 
-    # 5. Linux XFS prjquota & cgroup v2
     if sys_plat == "linux":
         probe_dir = state_dir or Path("/var/lib")
         mount_info = _detect_mount_info(probe_dir)
@@ -1744,7 +1991,6 @@ def run_doctor(
                 )
             )
 
-    # 6. Existing TLS material expiry check (if state_dir already initialized)
     if state_dir is not None:
         center_cert = state_dir / "center" / "control" / "tls" / "center.der"
         if center_cert.is_file() and shutil.which(openssl_bin):
@@ -1793,7 +2039,7 @@ def format_doctor_report(report: DoctorReport) -> str:
 
 
 def default_state_dir() -> Path:
-    env = os.environ.get("CERTIBOX_STATE_DIR")
+    env = os.environ.get("CERTIBOX_STATE_DIR") or os.environ.get("CERTIBOX_DATA_DIR")
     if env:
         return Path(env)
     if os.geteuid() == 0:
@@ -1815,38 +2061,89 @@ def init_deployment(
     artifact_bind: str | None = None,
     redis_port: int | None = None,
     alias_root: Path = DEFAULT_ALIAS_ROOT,
+    template_dir: Path | None = None,
     firecracker: Path | None = None,
     jailer: Path | None = None,
     kernel: Path | None = None,
     rootfs: Path | None = None,
     cgroup_parent: Path = Path("/sys/fs/cgroup/sandproof-vms"),
     namespace: str = DEFAULT_NAMESPACE,
+    vcpu_count: int = 1,
+    memory_mib: int = 512,
+    max_active: int = 2,
+    retention_slots: int | None = None,
+    project_id: int = DEFAULT_PROJECT_ID,
+    center_uid: int | None = None,
+    center_gid: int | None = None,
+    redis_uid: int | None = None,
+    redis_gid: int | None = None,
+    uid_base: int = DEFAULT_UID_BASE,
     tls_days: int = DEFAULT_TLS_DAYS,
     prefer_bind_mount: bool = True,
     openssl_bin: str = "openssl",
 ) -> dict[str, Any]:
-    """Initialize a private CertiBox local deployment directory, mTLS certs, and configs."""
+    """Initialize a private CertiBox local deployment directory, mTLS certs, staged assets, and configs."""
     root = Path(state_dir).resolve(strict=False)
-    for sub in (
-        root,
+    is_root = os.geteuid() == 0
+    ids = resolve_service_identities(
+        center_uid=center_uid,
+        center_gid=center_gid,
+        redis_uid=redis_uid,
+        redis_gid=redis_gid,
+        uid_base=uid_base,
+    )
+    c_uid, c_gid = ids["center"]
+    r_uid, r_gid = ids["redis"]
+
+    # Root traversal: 0o711 when root so unprivileged center/redis can traverse into their private 0o700 dirs.
+    root.mkdir(parents=True, exist_ok=True, mode=0o711 if is_root else 0o700)
+    os.chmod(root, 0o711 if is_root else 0o700)
+
+    # IMPORTANT: Do NOT pre-create host/capture/v or host/capture/s!
+    # SnapshotLayout::initialize calls mkdirat("v") and mkdirat("s") on an EMPTY parent.
+    center_dirs = (
+        root / "center",
         root / "center" / "control",
+        root / "center" / "registry",
         root / "center" / "registry" / "inbox",
         root / "center" / "registry" / "artifacts",
         root / "center" / "assets",
         root / "center" / "writer",
+    )
+    redis_dirs = (
+        root / "redis",
+        root / "redis" / "data",
+    )
+    host_dirs = (
+        root / "host",
         root / "host" / "control",
+        root / "host" / "control" / "bootstrap",
         root / "host" / "db",
         root / "host" / "state",
-        root / "host" / "capture" / "v",
-        root / "host" / "capture" / "s",
+        root / "host" / "capture",
+        root / "host" / "template-cache",
         root / "host" / "template-cache" / "inbox",
         root / "host" / "template-cache" / "artifacts",
-        root / "redis" / "data",
-        root / "logs",
-        root / "run",
+    )
+    for directory in (*center_dirs, *redis_dirs, *host_dirs, root / "run"):
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(directory, 0o700)
+
+    # Shared logs dir: 0o711 when root with per-role chowned 0o600 log files.
+    logs_dir = root / "logs"
+    logs_dir.mkdir(parents=True, exist_ok=True, mode=0o711 if is_root else 0o700)
+    os.chmod(logs_dir, 0o711 if is_root else 0o700)
+    for log_name, owner in (
+        ("center.log", (c_uid, c_gid)),
+        ("redis.log", (r_uid, r_gid)),
+        ("host.log", (0, 0)),
     ):
-        sub.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(sub, 0o700)
+        log_file = logs_dir / log_name
+        if not log_file.exists():
+            _write_private_bytes(log_file, b"", mode=0o600, uid=owner[0], gid=owner[1])
+        else:
+            _maybe_chown(log_file, owner[0], owner[1])
+            os.chmod(log_file, 0o600)
 
     # Touch empty .cache.lock and physical-profile coordination file if absent.
     for empty_file in (
@@ -1854,12 +2151,51 @@ def init_deployment(
         root / "host" / "physical-profile",
     ):
         if not empty_file.exists():
-            _write_private_bytes(empty_file, b"")
+            _write_private_bytes(empty_file, b"", mode=0o600, uid=0, gid=0)
 
-    fc_path = firecracker or Path(shutil.which("firecracker") or "/usr/bin/firecracker")
-    jailer_path = jailer or Path(shutil.which("jailer") or "/usr/bin/jailer")
-    kernel_path = kernel or (root / "host" / "control" / "bootstrap" / "kernel")
-    rootfs_path = rootfs or (root / "host" / "control" / "bootstrap" / "rootfs.ext4")
+    if template_dir is not None:
+        kernel, rootfs = resolve_template_artifacts(template_dir, kernel=kernel, rootfs=rootfs)
+
+    fc_path = (firecracker or Path(shutil.which("firecracker") or "/usr/bin/firecracker")).resolve(strict=False)
+    jailer_path = (jailer or Path(shutil.which("jailer") or "/usr/bin/jailer")).resolve(strict=False)
+    raw_kernel = kernel or (root / "host" / "control" / "bootstrap" / "kernel")
+    raw_rootfs = rootfs or (root / "host" / "control" / "bootstrap" / "rootfs.ext4")
+
+    # Stage immutable 0o400 (st_nlink == 1) copies into center/assets (and host/control/bootstrap when needed).
+    host_kernel = raw_kernel
+    host_rootfs = raw_rootfs
+    if raw_kernel.is_file():
+        _stage_immutable_file(
+            raw_kernel,
+            root / "center" / "assets" / "kernel",
+            uid=c_uid,
+            gid=c_gid,
+            mode=0o400,
+        )
+        bootstrap_kernel = root / "host" / "control" / "bootstrap" / "kernel"
+        if raw_kernel.resolve(strict=False) == bootstrap_kernel.resolve(strict=False):
+            _maybe_chown(bootstrap_kernel, 0, 0)
+            os.chmod(bootstrap_kernel, 0o400)
+            host_kernel = bootstrap_kernel
+        elif not _is_trusted_root_file(raw_kernel):
+            host_kernel = bootstrap_kernel
+            _stage_immutable_file(raw_kernel, host_kernel, uid=0, gid=0, mode=0o400)
+    if raw_rootfs.is_file():
+        _stage_immutable_file(
+            raw_rootfs,
+            root / "center" / "assets" / "rootfs.ext4",
+            uid=c_uid,
+            gid=c_gid,
+            mode=0o400,
+        )
+        bootstrap_rootfs = root / "host" / "control" / "bootstrap" / "rootfs.ext4"
+        if raw_rootfs.resolve(strict=False) == bootstrap_rootfs.resolve(strict=False):
+            _maybe_chown(bootstrap_rootfs, 0, 0)
+            os.chmod(bootstrap_rootfs, 0o400)
+            host_rootfs = bootstrap_rootfs
+        elif not _is_trusted_root_file(raw_rootfs):
+            host_rootfs = bootstrap_rootfs
+            _stage_immutable_file(raw_rootfs, host_rootfs, uid=0, gid=0, mode=0o400)
 
     raw_capture_parent = root / "host" / "capture"
     direct_budget = validate_sun_path(
@@ -1883,12 +2219,17 @@ def init_deployment(
             materialize=True,
         )
 
-    tls_bundle = generate_tls_material(root, days=tls_days, openssl_bin=openssl_bin)
+    tls_bundle = generate_tls_material(
+        root,
+        days=tls_days,
+        center_owner=(c_uid, c_gid),
+        openssl_bin=openssl_bin,
+    )
 
     api_key = "cb_" + secrets.token_hex(24)  # 51 chars, printable ASCII
     redis_password = secrets.token_hex(24)
     token_key_path = root / "center" / "control" / "token.key"
-    _write_private_bytes(token_key_path, secrets.token_bytes(32))
+    _write_private_bytes(token_key_path, secrets.token_bytes(32), uid=c_uid, gid=c_gid)
 
     resolved_host_bind = host_bind or f"127.0.0.1:{_free_loopback_port()}"
     resolved_artifact_bind = artifact_bind or f"127.0.0.1:{_free_loopback_port()}"
@@ -1906,9 +2247,17 @@ def init_deployment(
         artifact_address=resolved_artifact_bind,
         firecracker=fc_path,
         jailer=jailer_path,
-        kernel=kernel_path,
-        rootfs=rootfs_path,
+        kernel=host_kernel,
+        rootfs=host_rootfs,
         cgroup_parent=cgroup_parent,
+        uid_base=uid_base,
+        vcpu_count=vcpu_count,
+        memory_mib=memory_mib,
+        max_active=max_active,
+        retention_slots=retention_slots,
+        center_uid=c_uid,
+        redis_uid=r_uid,
+        project_id=project_id,
     )
     center_cfg = build_center_config(
         state_dir=root,
@@ -1922,7 +2271,7 @@ def init_deployment(
         root / "redis",
         port=resolved_redis_port,
         password=redis_password,
-        log_file=root / "logs" / "redis.log",
+        log_file=logs_dir / "redis.log",
     )
 
     host_cfg_path = root / "host" / "control" / "host.json"
@@ -1931,10 +2280,17 @@ def init_deployment(
     api_key_path = root / "run" / "api.key"
     meta_path = root / "run" / "deployment.json"
 
-    _write_private_bytes(host_cfg_path, json.dumps(host_cfg, indent=2).encode("utf-8"))
-    _write_private_bytes(center_cfg_path, json.dumps(center_cfg, indent=2).encode("utf-8"))
-    _write_private_bytes(redis_conf_path, redis_conf.encode("utf-8"))
+    _write_private_bytes(host_cfg_path, json.dumps(host_cfg, indent=2).encode("utf-8"), uid=0, gid=0)
+    _write_private_bytes(
+        center_cfg_path, json.dumps(center_cfg, indent=2).encode("utf-8"), uid=c_uid, gid=c_gid
+    )
+    _write_private_bytes(redis_conf_path, redis_conf.encode("utf-8"), uid=r_uid, gid=r_gid)
     _write_private_bytes(api_key_path, (api_key + "\n").encode("utf-8"))
+
+    # Enforce strict per-role ownership across each service subtree when root.
+    _chown_tree(root / "center", c_uid, c_gid)
+    _chown_tree(root / "redis", r_uid, r_gid)
+    _chown_tree(root / "host", 0, 0)
 
     metadata = {
         "schema_version": 1,
@@ -1946,6 +2302,11 @@ def init_deployment(
         "host_config": str(host_cfg_path),
         "redis_config": str(redis_conf_path),
         "redis_address": f"127.0.0.1:{resolved_redis_port}",
+        "center_uid": c_uid,
+        "center_gid": c_gid,
+        "redis_uid": r_uid,
+        "redis_gid": r_gid,
+        "cgroup_parent": str(cgroup_parent),
         "short_alias": alias.to_dict(),
         "sun_path": validate_sun_path(
             alias.chroot_base,
@@ -2046,15 +2407,63 @@ def _load_deployment_meta(state_dir: Path) -> dict[str, Any]:
     meta_path = state_dir / "run" / "deployment.json"
     if not meta_path.is_file():
         raise OpsError(
-            f"deployment not initialized in {state_dir}; run `certibox init --state-dir {state_dir}` first"
+            f"deployment not initialized in {state_dir}; run `certibox init --data-dir {state_dir}` first"
         )
     return json.loads(meta_path.read_text(encoding="utf-8"))
+
+
+def _stage_binary_if_needed(
+    source: Path,
+    target: Path,
+    *,
+    uid: int,
+    gid: int,
+) -> Path:
+    """Stage a private ``0o500`` copy of a service binary if absent or updated."""
+    src = source.resolve(strict=False)
+    if target.is_file():
+        st = target.lstat()
+        if (
+            stat.S_ISREG(st.st_mode)
+            and st.st_nlink == 1
+            and (st.st_mode & 0o7777) == 0o500
+            and (os.geteuid() != 0 or (st.st_uid == uid and st.st_gid == gid))
+            and _file_sha256(target) == _file_sha256(src)
+        ):
+            return target
+    _stage_immutable_file(src, target, uid=uid, gid=gid, mode=0o500)
+    return target
+
+
+def _ensure_cgroup_parent_delegated(cg_path: Path) -> None:
+    """Create ``cg_path`` (0o700) and delegate ``+cpu +memory`` in ``cgroup.subtree_control``."""
+    cg_path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(cg_path, 0o700)
+    subtree = cg_path / "cgroup.subtree_control"
+    if not subtree.is_file():
+        return
+    current = set(subtree.read_text(encoding="utf-8", errors="replace").split())
+    if {"cpu", "memory"} <= current:
+        return
+    parent_subtree = cg_path.parent / "cgroup.subtree_control"
+    if parent_subtree.is_file():
+        parent_current = set(parent_subtree.read_text(encoding="utf-8", errors="replace").split())
+        missing_parent = [c for c in ("cpu", "memory") if c not in parent_current]
+        if missing_parent:
+            try:
+                parent_subtree.write_text(" ".join(f"+{c}" for c in missing_parent), encoding="utf-8")
+            except OSError:
+                pass
+    missing = [c for c in ("cpu", "memory") if c not in current]
+    if missing:
+        subtree.write_text(" ".join(f"+{c}" for c in missing), encoding="utf-8")
 
 
 def up_deployment(
     state_dir: str | Path,
     *,
     auto_init: bool = False,
+    init_kwargs: dict[str, Any] | None = None,
     wait_ready_timeout: float = 30.0,
     center_bin: str | None = None,
     host_bin: str | None = None,
@@ -2064,8 +2473,8 @@ def up_deployment(
     root = Path(state_dir).resolve(strict=False)
     meta_path = root / "run" / "deployment.json"
     if not meta_path.is_file():
-        if auto_init:
-            init_deployment(root)
+        if auto_init or init_kwargs:
+            init_deployment(root, **(init_kwargs or {}))
         else:
             raise OpsError(
                 f"deployment not initialized in {root}; run `certibox init` or pass --auto-init"
@@ -2087,13 +2496,45 @@ def up_deployment(
     if missing:
         raise OpsError(f"cannot start CertiBox; missing binaries: {', '.join(missing)}")
 
+    is_root = os.geteuid() == 0
+    c_uid = int(meta.get("center_uid", DEFAULT_CENTER_UID if is_root else os.geteuid()))
+    c_gid = int(meta.get("center_gid", DEFAULT_CENTER_UID if is_root else os.getegid()))
+    r_uid = int(meta.get("redis_uid", DEFAULT_REDIS_UID if is_root else os.geteuid()))
+    r_gid = int(meta.get("redis_gid", DEFAULT_REDIS_UID if is_root else os.getegid()))
+
+    # Stage private 0o500 binaries when running as root on Linux so private_root_path passes.
+    if is_root and sys.platform == "linux":
+        exec_host = _stage_binary_if_needed(
+            Path(str(resolved_host)), root / "host" / "control" / "sandproof-host", uid=0, gid=0
+        )
+        exec_center = _stage_binary_if_needed(
+            Path(str(resolved_center)),
+            root / "center" / "control" / "sandproof-center",
+            uid=c_uid,
+            gid=c_gid,
+        )
+        exec_redis = _stage_binary_if_needed(
+            Path(str(resolved_redis)), root / "redis" / "redis-server", uid=r_uid, gid=r_gid
+        )
+    else:
+        exec_host = Path(str(resolved_host))
+        exec_center = Path(str(resolved_center))
+        exec_redis = Path(str(resolved_redis))
+
     center_cfg_path = Path(meta["center_config"])
     host_cfg_path = Path(meta["host_config"])
     redis_conf_path = Path(meta["redis_config"])
     center_cfg = json.loads(center_cfg_path.read_text(encoding="utf-8"))
     host_cfg = json.loads(host_cfg_path.read_text(encoding="utf-8"))
     logs_dir = root / "logs"
-    logs_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    logs_dir.mkdir(parents=True, exist_ok=True, mode=0o711 if is_root else 0o700)
+
+    # Ensure VM cgroup parent exists with 0o700 and cpu/memory delegated on Linux root.
+    cgroup_parent_str = meta.get("cgroup_parent") or host_cfg["native"].get("host_resources", {}).get(
+        "cgroup_parent"
+    )
+    if is_root and sys.platform == "linux" and cgroup_parent_str:
+        _ensure_cgroup_parent_delegated(Path(cgroup_parent_str))
 
     state_file = root / "run" / "state.json"
     if state_file.is_file():
@@ -2111,6 +2552,18 @@ def up_deployment(
     pids: dict[str, int] = {}
     started_procs: list[tuple[str, subprocess.Popen[bytes]]] = []
 
+    def _priv_kwargs(role: str) -> dict[str, Any]:
+        # umask=0o077 ensures Redis AOF/appendonlydir and center writer/registry files
+        # satisfy sandproof-host's strict mode & 0o077 == 0 service_data invariant.
+        base: dict[str, Any] = {"umask": 0o077}
+        if not is_root:
+            return base
+        if role == "center":
+            return {**base, "user": c_uid, "group": c_gid, "extra_groups": []}
+        if role == "redis":
+            return {**base, "user": r_uid, "group": r_gid, "extra_groups": []}
+        return base
+
     def _spawn(role: str, cmd: list[str]) -> subprocess.Popen[bytes]:
         log_path = logs_dir / f"{role}.log"
         with log_path.open("ab") as log_handle:
@@ -2120,62 +2573,71 @@ def up_deployment(
                 stdout=log_handle,
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
+                **_priv_kwargs(role),
             )
         pids[role] = proc.pid
         started_procs.append((role, proc))
         return proc
 
+    def _run_step(cmd: list[str], *, role: str) -> subprocess.CompletedProcess[str]:
+        try:
+            return subprocess.run(
+                cmd,
+                check=True,
+                capture_output=True,
+                text=True,
+                timeout=30,
+                **_priv_kwargs(role),
+            )
+        except subprocess.CalledProcessError as exc:
+            detail = (exc.stderr or exc.stdout or "").strip()
+            raise OpsError(
+                f"{Path(cmd[0]).name} {cmd[1] if len(cmd) > 1 else ''} failed "
+                f"(exit {exc.returncode}): {detail}"
+            ) from exc
+
     try:
-        # 1. Start Redis and wait for AUTH+PING
-        _spawn("redis", [str(resolved_redis), str(redis_conf_path)])
+        # 1. First-boot explicit host provisioning & initialization BEFORE starting Redis
+        # so service_data validation sees completely quiescent redis/ and center/ subtrees.
+        if not meta.get("initialized_services", False):
+            _run_step(
+                [str(exec_host), "provision-capture-layout", "--config", str(host_cfg_path)],
+                role="host",
+            )
+            boot = _run_step(
+                [str(exec_host), "provision-bootstrap", "--config", str(host_cfg_path)],
+                role="host",
+            )
+            host_cfg["inbox"]["host_epoch"] = json.loads(boot.stdout)
+            _write_private_bytes(
+                host_cfg_path, json.dumps(host_cfg, indent=2).encode("utf-8"), uid=0, gid=0
+            )
+            _run_step(
+                [str(exec_host), "initialize", "--config", str(host_cfg_path)],
+                role="host",
+            )
+
+        # 2. Start Redis as unprivileged redis_uid (umask 0o077) and wait for AUTH+PING
+        _spawn("redis", [str(exec_redis), str(redis_conf_path)])
         _wait_redis_pong(
             center_cfg["redis"]["address"],
             center_cfg["redis"]["password"],
             timeout=min(10.0, wait_ready_timeout),
         )
 
-        # 2. First-boot explicit provisioning & initialization
-        if not meta.get("initialized_services", False):
-            subprocess.run(
-                [str(resolved_host), "provision-capture-layout", "--config", str(host_cfg_path)],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            boot = subprocess.run(
-                [str(resolved_host), "provision-bootstrap", "--config", str(host_cfg_path)],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-            host_cfg["inbox"]["host_epoch"] = json.loads(boot.stdout)
-            _write_private_bytes(host_cfg_path, json.dumps(host_cfg, indent=2).encode("utf-8"))
-            subprocess.run(
-                [str(resolved_host), "initialize", "--config", str(host_cfg_path)],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+        # 3. Start host (root, umask 0o077)
+        _spawn("host", [str(exec_host), "serve", "--config", str(host_cfg_path)])
 
-        # 3. Start host
-        _spawn("host", [str(resolved_host), "serve", "--config", str(host_cfg_path)])
-
-        # 4. Initialize center on first boot, then start center
+        # 4. Initialize center as unprivileged center_uid on first boot, then start center
         if not meta.get("initialized_services", False):
-            subprocess.run(
-                [str(resolved_center), "initialize", "--config", str(center_cfg_path)],
-                check=True,
-                capture_output=True,
-                text=True,
-                timeout=30,
+            _run_step(
+                [str(exec_center), "initialize", "--config", str(center_cfg_path)],
+                role="center",
             )
             meta["initialized_services"] = True
             _write_private_bytes(meta_path, json.dumps(meta, indent=2).encode("utf-8"))
 
-        _spawn("center", [str(resolved_center), "serve", "--config", str(center_cfg_path)])
+        _spawn("center", [str(exec_center), "serve", "--config", str(center_cfg_path)])
 
         runtime_state = {
             "schema_version": 1,
@@ -2183,6 +2645,7 @@ def up_deployment(
             "api_url": meta["api_url"],
             "pids": pids,
             "short_alias": meta.get("short_alias"),
+            "cgroup_parent": cgroup_parent_str,
             "started_at": datetime.now(timezone.utc).isoformat(),
         }
         _write_private_bytes(state_file, json.dumps(runtime_state, indent=2).encode("utf-8"))
@@ -2206,7 +2669,6 @@ def up_deployment(
                     break
             except CertiBoxError as exc:
                 if exc.status_code == 404:
-                    # Older center without /sandproof/readyz: verify management listener responds.
                     try:
                         client.list(limit=1)
                         ready_payload = {"ready": True, "fallback": "/v2/sandboxes"}
@@ -2224,12 +2686,51 @@ def up_deployment(
         raise
 
 
-def verify_zero_residue(state_dir: str | Path) -> dict[str, Any]:
-    """Verify no tracked processes, stale aliases, or orphaned PID state remain."""
+def _cleanup_empty_subcgroups(cgroup_parent: Path) -> list[str]:
+    """Remove empty child cgroup directories under ``cgroup_parent``; return removed names."""
+    removed: list[str] = []
+    if not cgroup_parent.is_dir():
+        return removed
+    for child in sorted(cgroup_parent.iterdir()):
+        if not child.is_dir() or child.is_symlink():
+            continue
+        procs_file = child / "cgroup.procs"
+        if procs_file.is_file():
+            try:
+                if procs_file.read_text(encoding="utf-8", errors="replace").strip():
+                    continue
+            except OSError:
+                continue
+        try:
+            child.rmdir()
+            removed.append(str(child))
+        except OSError:
+            pass
+    return removed
+
+
+def _list_leftover_subcgroups(cgroup_parent: Path | None) -> list[str]:
+    if cgroup_parent is None or not cgroup_parent.is_dir():
+        return []
+    return [
+        str(child)
+        for child in sorted(cgroup_parent.iterdir())
+        if child.is_dir() and not child.is_symlink()
+    ]
+
+
+def verify_zero_residue(
+    state_dir: str | Path,
+    *,
+    cgroup_parent: Path | None = None,
+) -> dict[str, Any]:
+    """Verify no tracked processes, stale aliases, or leftover VM sub-cgroups remain."""
     root = Path(state_dir).resolve(strict=False)
     state_file = root / "run" / "state.json"
+    meta_file = root / "run" / "deployment.json"
     survivors: dict[str, int] = {}
     alias_leftover: str | None = None
+    resolved_cg = cgroup_parent
 
     if state_file.is_file():
         state = json.loads(state_file.read_text(encoding="utf-8"))
@@ -2241,11 +2742,21 @@ def verify_zero_residue(state_dir: str | Path) -> dict[str, Any]:
             alias_path = Path(alias["alias_path"])
             if alias_path.is_symlink() or _is_mountpoint(alias_path):
                 alias_leftover = str(alias_path)
+        if resolved_cg is None and isinstance(state.get("cgroup_parent"), str):
+            resolved_cg = Path(state["cgroup_parent"])
+
+    if resolved_cg is None and meta_file.is_file():
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        if isinstance(meta.get("cgroup_parent"), str):
+            resolved_cg = Path(meta["cgroup_parent"])
+
+    leftover_cgroups = _list_leftover_subcgroups(resolved_cg)
 
     return {
-        "clean": not survivors and alias_leftover is None,
+        "clean": not survivors and alias_leftover is None and not leftover_cgroups,
         "surviving_pids": survivors,
         "alias_leftover": alias_leftover,
+        "leftover_cgroups": leftover_cgroups,
     }
 
 
@@ -2254,13 +2765,17 @@ def down_deployment(
     *,
     force: bool = False,
     cleanup_alias: bool = True,
+    cgroup_parent: Path | None = None,
 ) -> dict[str, Any]:
-    """Stop tracked center/host/redis processes, clean short aliases, and verify zero residue."""
+    """Stop tracked center/host/redis processes, clean aliases & empty cgroups, and verify zero residue."""
     root = Path(state_dir).resolve(strict=False)
     state_file = root / "run" / "state.json"
+    meta_path = root / "run" / "deployment.json"
     stopped: dict[str, bool] = {}
     alias_removed = False
+    removed_cgroups: list[str] = []
 
+    resolved_cg = cgroup_parent
     if state_file.is_file():
         state = json.loads(state_file.read_text(encoding="utf-8"))
         pids = state.get("pids", {})
@@ -2271,27 +2786,29 @@ def down_deployment(
         alias = state.get("short_alias")
         if cleanup_alias and isinstance(alias, dict):
             alias_removed = cleanup_short_alias(alias)
-        residue = verify_zero_residue(root)
-        if residue["clean"]:
-            state_file.unlink(missing_ok=True)
-        return {
-            "stopped": stopped,
-            "alias_removed": alias_removed,
-            "residue": residue,
-        }
-
-    # Even if state.json is absent, clean any recorded short alias from deployment.json if requested.
-    meta_path = root / "run" / "deployment.json"
-    if cleanup_alias and meta_path.is_file():
+        if resolved_cg is None and isinstance(state.get("cgroup_parent"), str):
+            resolved_cg = Path(state["cgroup_parent"])
+    elif meta_path.is_file():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         alias = meta.get("short_alias")
-        if isinstance(alias, dict):
+        if cleanup_alias and isinstance(alias, dict):
             alias_removed = cleanup_short_alias(alias)
+        if resolved_cg is None and isinstance(meta.get("cgroup_parent"), str):
+            resolved_cg = Path(meta["cgroup_parent"])
+
+    if resolved_cg is not None and resolved_cg.is_dir():
+        if (sys.platform == "linux" and os.geteuid() == 0) or cgroup_parent is not None:
+            removed_cgroups = _cleanup_empty_subcgroups(resolved_cg)
+
+    residue = verify_zero_residue(root, cgroup_parent=resolved_cg)
+    if residue["clean"] and state_file.is_file():
+        state_file.unlink(missing_ok=True)
 
     return {
         "stopped": stopped,
         "alias_removed": alias_removed,
-        "residue": verify_zero_residue(root),
+        "removed_cgroups": removed_cgroups,
+        "residue": residue,
     }
 
 

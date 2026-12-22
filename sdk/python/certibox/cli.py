@@ -14,6 +14,7 @@ from .client import CertiBoxClient
 from .mcp_server import CertiBoxMcpServer
 from .ops import (
     DEFAULT_NAMESPACE,
+    DEFAULT_PROJECT_ID,
     DEFAULT_TLS_DAYS,
     OpsError,
     default_state_dir,
@@ -39,6 +40,12 @@ def _parse_kv_pairs(items: list[str] | None, *, flag: str) -> dict[str, str]:
     return result
 
 
+def _effective_state_dir(args: argparse.Namespace) -> Path:
+    cmd_dir = getattr(args, "cmd_state_dir", None)
+    top_dir = getattr(args, "state_dir", None)
+    return Path(cmd_dir or top_dir or default_state_dir())
+
+
 def _resolve_client(args: argparse.Namespace) -> CertiBoxClient:
     url = getattr(args, "url", None) or os.environ.get("CERTIBOX_URL") or os.environ.get("SANDPROOF_URL")
     api_key = (
@@ -46,7 +53,7 @@ def _resolve_client(args: argparse.Namespace) -> CertiBoxClient:
         or os.environ.get("CERTIBOX_API_KEY")
         or os.environ.get("SANDPROOF_API_KEY")
     )
-    state_dir = Path(getattr(args, "state_dir", None) or default_state_dir())
+    state_dir = _effective_state_dir(args)
     meta_path = state_dir / "run" / "deployment.json"
     if (not url or not api_key) and meta_path.is_file():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -69,6 +76,94 @@ def _emit(payload: Any, *, as_json: bool, text_formatter: Any = None) -> None:
         print(json.dumps(payload, indent=2, ensure_ascii=False))
 
 
+def _add_data_dir_arg(subparser: argparse.ArgumentParser) -> None:
+    subparser.add_argument(
+        "--state-dir",
+        "--data-dir",
+        dest="cmd_state_dir",
+        type=Path,
+        default=None,
+        help="Local deployment state/data directory (env: CERTIBOX_STATE_DIR / CERTIBOX_DATA_DIR)",
+    )
+
+
+def _add_deployment_init_args(subparser: argparse.ArgumentParser) -> None:
+    _add_data_dir_arg(subparser)
+    subparser.add_argument("--bind", default=None, help="Center public HTTP bind address (default: 127.0.0.1:3000)")
+    subparser.add_argument("--host-bind", default=None, help="Host internal mTLS bind address")
+    subparser.add_argument("--artifact-bind", default=None, help="Center artifact service mTLS bind address")
+    subparser.add_argument("--redis-port", type=int, default=None)
+    subparser.add_argument(
+        "--template",
+        dest="template_dir",
+        type=Path,
+        default=None,
+        help="Template directory containing kernel (vmlinux/kernel) and rootfs (rootfs.ext4)",
+    )
+    subparser.add_argument("--firecracker", type=Path, default=None)
+    subparser.add_argument("--jailer", type=Path, default=None)
+    subparser.add_argument("--kernel", type=Path, default=None)
+    subparser.add_argument("--rootfs", type=Path, default=None)
+    subparser.add_argument("--cgroup-parent", type=Path, default=None)
+    subparser.add_argument("--slots", type=int, default=None, help="Concurrent VM execution slots (default: 2)")
+    subparser.add_argument(
+        "--inbox-sessions",
+        type=int,
+        default=None,
+        help="Retained session inbox capacity (default: max(slots, 4))",
+    )
+    subparser.add_argument("--vcpu", type=int, default=None, help="vCPU count per VM (default: 1)")
+    subparser.add_argument("--memory-mib", type=int, default=None, help="Guest RAM in MiB (default: 512)")
+    subparser.add_argument("--project-id", type=int, default=None, help="XFS project quota ID")
+    subparser.add_argument("--center-uid", type=int, default=None, help="Unprivileged UID for sandproof-center")
+    subparser.add_argument("--redis-uid", type=int, default=None, help="Unprivileged UID for redis-server")
+    subparser.add_argument("--namespace", default=None, help="16-hex-char host namespace")
+    subparser.add_argument("--tls-days", type=int, default=None, help="mTLS certificate validity days (default: 365)")
+
+
+def _collect_init_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    kwargs: dict[str, Any] = {}
+    if args.bind is not None:
+        kwargs["public_bind"] = args.bind
+    if args.host_bind is not None:
+        kwargs["host_bind"] = args.host_bind
+    if args.artifact_bind is not None:
+        kwargs["artifact_bind"] = args.artifact_bind
+    if args.redis_port is not None:
+        kwargs["redis_port"] = args.redis_port
+    if args.template_dir is not None:
+        kwargs["template_dir"] = args.template_dir
+    if args.firecracker is not None:
+        kwargs["firecracker"] = args.firecracker
+    if args.jailer is not None:
+        kwargs["jailer"] = args.jailer
+    if args.kernel is not None:
+        kwargs["kernel"] = args.kernel
+    if args.rootfs is not None:
+        kwargs["rootfs"] = args.rootfs
+    if args.cgroup_parent is not None:
+        kwargs["cgroup_parent"] = args.cgroup_parent
+    if args.slots is not None:
+        kwargs["max_active"] = args.slots
+    if args.inbox_sessions is not None:
+        kwargs["retention_slots"] = args.inbox_sessions
+    if args.vcpu is not None:
+        kwargs["vcpu_count"] = args.vcpu
+    if args.memory_mib is not None:
+        kwargs["memory_mib"] = args.memory_mib
+    if args.project_id is not None:
+        kwargs["project_id"] = args.project_id
+    if args.center_uid is not None:
+        kwargs["center_uid"] = args.center_uid
+    if args.redis_uid is not None:
+        kwargs["redis_uid"] = args.redis_uid
+    if args.namespace is not None:
+        kwargs["namespace"] = args.namespace
+    if args.tls_days is not None:
+        kwargs["tls_days"] = args.tls_days
+    return kwargs
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="certibox",
@@ -78,9 +173,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-key", help="API key (env: CERTIBOX_API_KEY / SANDPROOF_API_KEY)")
     parser.add_argument(
         "--state-dir",
+        "--data-dir",
+        dest="state_dir",
         type=Path,
         default=None,
-        help="Local deployment state directory (env: CERTIBOX_STATE_DIR)",
+        help="Local deployment state/data directory (env: CERTIBOX_STATE_DIR / CERTIBOX_DATA_DIR)",
     )
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
@@ -88,26 +185,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     # --- Ops subcommands ---
     p_doctor = sub.add_parser("doctor", help="Check host KVM, XFS, binaries, sun_path budget, and TLS")
+    _add_data_dir_arg(p_doctor)
     p_doctor.add_argument("--chroot-base", type=Path, default=None)
     p_doctor.add_argument("--namespace", default=DEFAULT_NAMESPACE)
     p_doctor.add_argument("--firecracker-name", default="firecracker")
     p_doctor.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_init = sub.add_parser("init", help="Initialize local mTLS certs, configs, and short socket alias")
-    p_init.add_argument("--bind", default="127.0.0.1:3000", help="Center public HTTP bind address")
-    p_init.add_argument("--host-bind", default=None, help="Host internal mTLS bind address")
-    p_init.add_argument("--artifact-bind", default=None, help="Center artifact service mTLS bind address")
-    p_init.add_argument("--redis-port", type=int, default=None)
-    p_init.add_argument("--firecracker", type=Path, default=None)
-    p_init.add_argument("--jailer", type=Path, default=None)
-    p_init.add_argument("--kernel", type=Path, default=None)
-    p_init.add_argument("--rootfs", type=Path, default=None)
-    p_init.add_argument("--cgroup-parent", type=Path, default=Path("/sys/fs/cgroup/sandproof-vms"))
-    p_init.add_argument("--namespace", default=DEFAULT_NAMESPACE)
-    p_init.add_argument("--tls-days", type=int, default=DEFAULT_TLS_DAYS)
+    _add_deployment_init_args(p_init)
     p_init.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_up = sub.add_parser("up", help="Start Redis, sandproof-host, and sandproof-center")
+    _add_deployment_init_args(p_up)
     p_up.add_argument("--auto-init", action="store_true", help="Run init automatically if needed")
     p_up.add_argument("--timeout", type=float, default=30.0, help="Readiness wait timeout in seconds")
     p_up.add_argument("--center-bin", default=None)
@@ -116,21 +205,25 @@ def build_parser() -> argparse.ArgumentParser:
     p_up.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_down = sub.add_parser("down", help="Stop local services and verify zero residue")
+    _add_data_dir_arg(p_down)
     p_down.add_argument("--force", action="store_true", help="Send SIGKILL immediately")
     p_down.add_argument("--keep-alias", action="store_true", help="Keep /run/cb/<id> alias")
     p_down.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_status = sub.add_parser("status", help="Show cluster readyz / process status or one sandbox status")
+    _add_data_dir_arg(p_status)
     p_status.add_argument("sandbox_id", nargs="?", default=None, help="Optional sandbox ID to query")
     p_status.add_argument("--json", action="store_true", dest="cmd_json")
 
     p_logs = sub.add_parser("logs", help="Display recent service logs")
+    _add_data_dir_arg(p_logs)
     p_logs.add_argument("--service", choices=("all", "center", "host", "redis"), default="all")
     p_logs.add_argument("--tail", type=int, default=100)
 
     p_tls = sub.add_parser("tls", help="Manage local mTLS certificates")
     tls_sub = p_tls.add_subparsers(dest="tls_command", required=True)
     p_tls_renew = tls_sub.add_parser("renew", help="Renew local mTLS leaf certificates smoothly")
+    _add_data_dir_arg(p_tls_renew)
     p_tls_renew.add_argument("--days", type=int, default=DEFAULT_TLS_DAYS)
     p_tls_renew.add_argument(
         "--finalize",
@@ -200,6 +293,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # --- MCP server subcommand ---
     p_mcp = sub.add_parser("mcp", help="Run native JSON-RPC 2.0 stdio MCP server")
+    _add_data_dir_arg(p_mcp)
     p_mcp.add_argument("--url", dest="mcp_url", default=None, help="Center API URL")
     p_mcp.add_argument("--api-key", dest="mcp_api_key", default=None, help="Center API key")
     p_mcp.add_argument("--default-template", default="base")
@@ -212,13 +306,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     as_json = bool(getattr(args, "json", False) or getattr(args, "cmd_json", False))
-    state_dir = args.state_dir or default_state_dir()
+    state_dir = _effective_state_dir(args)
+    explicit_state_dir = getattr(args, "cmd_state_dir", None) or getattr(args, "state_dir", None)
 
     try:
         cmd = args.command
         if cmd == "doctor":
             report = run_doctor(
-                state_dir=args.state_dir,
+                state_dir=explicit_state_dir,
                 chroot_base=args.chroot_base,
                 namespace=args.namespace,
                 firecracker_name=args.firecracker_name,
@@ -230,27 +325,16 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if report.ok else 1
 
         if cmd == "init":
-            meta = init_deployment(
-                state_dir,
-                public_bind=args.bind,
-                host_bind=args.host_bind,
-                artifact_bind=args.artifact_bind,
-                redis_port=args.redis_port,
-                firecracker=args.firecracker,
-                jailer=args.jailer,
-                kernel=args.kernel,
-                rootfs=args.rootfs,
-                cgroup_parent=args.cgroup_parent,
-                namespace=args.namespace,
-                tls_days=args.tls_days,
-            )
+            meta = init_deployment(state_dir, **_collect_init_kwargs(args))
             _emit(meta, as_json=as_json)
             return 0
 
         if cmd == "up":
+            init_kwargs = _collect_init_kwargs(args)
             result = up_deployment(
                 state_dir,
-                auto_init=args.auto_init,
+                auto_init=bool(args.auto_init or init_kwargs),
+                init_kwargs=init_kwargs or None,
                 wait_ready_timeout=args.timeout,
                 center_bin=args.center_bin,
                 host_bin=args.host_bin,
