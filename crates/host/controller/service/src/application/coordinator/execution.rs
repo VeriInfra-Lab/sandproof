@@ -353,7 +353,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         else {
                             // Epoch/unresolved guards in the authoritative claim
                             // may veto the preview. Yield instead of busy-spinning.
-                            return Ok(progressed);
+                            return Ok(false);
                         };
                         action
                     }
@@ -381,7 +381,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                         }
                         return Ok(self
                             .publish_original_continue_if_ready(sandbox, host.as_ref())?
-                            .unwrap_or(progressed));
+                            .unwrap_or(false));
                     }
                 }
             };
@@ -408,7 +408,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     progressed = true;
                     continue;
                 }
-                return Ok(progressed);
+                return Ok(false);
             }
         }
         // A finite turn is a fairness bound, not a failure or a new job queue.
