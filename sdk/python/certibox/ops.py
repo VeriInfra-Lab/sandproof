@@ -37,6 +37,7 @@ MAX_ENCODED_SOCKET_PATH_BYTES = UNIX_SUN_PATH_MAX - 1
 U64_MAX = (1 << 64) - 1  # 18446744073709551615 (20 ASCII digits)
 
 DEFAULT_ALIAS_ROOT = Path("/run/cb")
+NONROOT_FALLBACK_ALIAS_ROOT = Path("/tmp/cb")
 DEFAULT_TLS_DAYS = 365
 DEFAULT_NAMESPACE = "0123456789abcdef"
 DEFAULT_PROJECT_ID = 63801
@@ -544,10 +545,45 @@ def make_short_alias_id(seed: str | Path | None = None) -> str:
     return hashlib.sha256(os.fsencode(str(seed))).hexdigest()[:4]
 
 
+def _path_writable_for_mkdir(path: Path) -> bool:
+    if path.exists():
+        return path.is_dir() and os.access(path, os.W_OK | os.X_OK)
+    parent = path.parent
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    return parent.is_dir() and os.access(parent, os.W_OK | os.X_OK)
+
+
+def resolve_alias_root(
+    alias_root: str | Path | None = None,
+    *,
+    materialize: bool = True,
+    effective_euid: int | None = None,
+) -> Path:
+    """Resolve the short-alias root directory.
+
+    Honors explicit ``alias_root`` or ``CERTIBOX_ALIAS_ROOT`` first. When running
+    as root (or planning with ``materialize=False``), strictly uses ``/run/cb``.
+    When non-root and materializing, falls back to ``/tmp/cb`` if ``/run/cb`` is
+    not writable.
+    """
+    if alias_root is not None:
+        return Path(alias_root)
+    env_root = os.environ.get("CERTIBOX_ALIAS_ROOT")
+    if env_root:
+        return Path(env_root)
+    euid = os.geteuid() if effective_euid is None else effective_euid
+    if euid == 0 or not materialize:
+        return DEFAULT_ALIAS_ROOT
+    if _path_writable_for_mkdir(DEFAULT_ALIAS_ROOT):
+        return DEFAULT_ALIAS_ROOT
+    return NONROOT_FALLBACK_ALIAS_ROOT
+
+
 def allocate_short_alias(
     target_capture_parent: str | Path,
     *,
-    alias_root: str | Path = DEFAULT_ALIAS_ROOT,
+    alias_root: str | Path | None = None,
     alias_id: str | None = None,
     namespace: str = DEFAULT_NAMESPACE,
     firecracker_name: str = "firecracker",
@@ -561,7 +597,7 @@ def allocate_short_alias(
     otherwise falls back to a symlink (usable for non-root staging and tests).
     """
     target = Path(target_capture_parent).resolve(strict=False)
-    root = Path(alias_root)
+    root = resolve_alias_root(alias_root, materialize=materialize)
     short_id = alias_id if alias_id is not None else make_short_alias_id(target)
     if not re.fullmatch(r"[0-9a-z]{4}", short_id):
         raise ValueError(f"short alias ID must be 4 lowercase alphanumeric chars, got {short_id!r}")
@@ -589,7 +625,8 @@ def allocate_short_alias(
     target.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(target, 0o700)
     root.mkdir(parents=True, exist_ok=True, mode=0o711)
-    os.chmod(root, 0o711)
+    if os.geteuid() == 0 or root.stat().st_uid == os.geteuid():
+        os.chmod(root, 0o711)
 
     if prefer_bind_mount and sys.platform == "linux" and os.geteuid() == 0:
         alias_path.mkdir(exist_ok=True, mode=0o700)
@@ -2060,7 +2097,7 @@ def init_deployment(
     host_bind: str | None = None,
     artifact_bind: str | None = None,
     redis_port: int | None = None,
-    alias_root: Path = DEFAULT_ALIAS_ROOT,
+    alias_root: Path | None = None,
     template_dir: Path | None = None,
     firecracker: Path | None = None,
     jailer: Path | None = None,

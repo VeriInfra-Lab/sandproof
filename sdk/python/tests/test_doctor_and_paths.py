@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 _SDK_ROOT = Path(__file__).resolve().parents[1]
 _REPO_ROOT = _SDK_ROOT.parent.parent
@@ -21,10 +22,12 @@ if str(_SDK_ROOT) not in sys.path:
 
 from certibox.cli import build_parser, main as cli_main  # noqa: E402
 from certibox.ops import (  # noqa: E402
+    DEFAULT_ALIAS_ROOT,
     DEFAULT_REDIS_OPERATION_TIMEOUT_MS,
     DEFAULT_UID_BASE,
     MAX_ENCODED_SOCKET_PATH_BYTES,
     MIB,
+    NONROOT_FALLBACK_ALIAS_ROOT,
     UNIX_SUN_PATH_MAX,
     OpsError,
     _ensure_cgroup_parent_delegated,
@@ -37,6 +40,7 @@ from certibox.ops import (  # noqa: E402
     init_deployment,
     inspect_tls_cert,
     renew_tls_material,
+    resolve_alias_root,
     resolve_service_identities,
     run_doctor,
     validate_center_config,
@@ -75,10 +79,12 @@ class SunPathAndAliasTests(unittest.TestCase):
 
     def test_short_run_cb_alias_layout_and_cleanup(self):
         # Verify planned /run/cb/<4-char> path fits comfortably under 108 bytes.
-        planned = allocate_short_alias(
-            "/very/long/operator/workspace/path/exceeding/sun/path/limit/host/capture",
-            materialize=False,
-        )
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CERTIBOX_ALIAS_ROOT", None)
+            planned = allocate_short_alias(
+                "/very/long/operator/workspace/path/exceeding/sun/path/limit/host/capture",
+                materialize=False,
+            )
         self.assertTrue(str(planned.alias_path).startswith("/run/cb/"))
         self.assertEqual(len(planned.alias_path.name), 4)
         budget = validate_sun_path(planned.chroot_base)
@@ -86,11 +92,10 @@ class SunPathAndAliasTests(unittest.TestCase):
         self.assertEqual(budget.encoded_bytes, 83)  # "/run/cb/xxxx/v" (14) + 69 = 83 < 108
 
         # Materialize symlink alias under a short temporary root and clean it up
-        with tempfile.TemporaryDirectory(prefix="cb-") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
             tmp_path = Path(tmp)
             deep_target = tmp_path / "very" / "deep" / "workspace" / "directory" / "host" / "capture"
-            alias_root = Path("/tmp") / f"cb{os.getpid() % 1000}"
-            self.addCleanup(lambda: alias_root.rmdir() if alias_root.exists() and not any(alias_root.iterdir()) else None)
+            alias_root = tmp_path / "a"
             alias = allocate_short_alias(
                 deep_target,
                 alias_root=alias_root,
@@ -105,6 +110,39 @@ class SunPathAndAliasTests(unittest.TestCase):
             self.assertTrue(removed)
             self.assertFalse(alias.alias_path.exists())
             self.assertFalse(alias.alias_path.is_symlink())
+
+    def test_resolve_alias_root_env_and_nonroot_fallback(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("CERTIBOX_ALIAS_ROOT", None)
+            # Root strictly keeps /run/cb
+            self.assertEqual(resolve_alias_root(effective_euid=0), DEFAULT_ALIAS_ROOT)
+            # Planning mode keeps canonical /run/cb
+            self.assertEqual(
+                resolve_alias_root(materialize=False, effective_euid=1000),
+                DEFAULT_ALIAS_ROOT,
+            )
+            # Non-root falls back to /tmp/cb when /run/cb is not writable
+            with mock.patch("certibox.ops._path_writable_for_mkdir", return_value=False):
+                self.assertEqual(
+                    resolve_alias_root(materialize=True, effective_euid=1000),
+                    NONROOT_FALLBACK_ALIAS_ROOT,
+                )
+            # Non-root uses /run/cb if explicitly writable
+            with mock.patch("certibox.ops._path_writable_for_mkdir", return_value=True):
+                self.assertEqual(
+                    resolve_alias_root(materialize=True, effective_euid=1000),
+                    DEFAULT_ALIAS_ROOT,
+                )
+
+        # CERTIBOX_ALIAS_ROOT overrides default for both root and non-root
+        with mock.patch.dict(os.environ, {"CERTIBOX_ALIAS_ROOT": "/tmp/cb-env"}):
+            self.assertEqual(resolve_alias_root(effective_euid=0), Path("/tmp/cb-env"))
+            self.assertEqual(resolve_alias_root(effective_euid=1000), Path("/tmp/cb-env"))
+            # Explicit argument still takes top precedence
+            self.assertEqual(
+                resolve_alias_root(alias_root=Path("/tmp/cb-arg"), effective_euid=1000),
+                Path("/tmp/cb-arg"),
+            )
 
 
 class TlsAndConfigSchemaTests(unittest.TestCase):
@@ -201,16 +239,16 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
         validate_host_config(repo_host)
 
         # 2. Generated init_deployment configs pass strict deny_unknown_fields validators
-        with tempfile.TemporaryDirectory(prefix="cb-init-") as tmp:
-            state_dir = Path(tmp) / "workspace" / "deeply" / "nested" / "certibox-deployment"
-            alias_root = Path("/tmp") / f"cb{os.getpid() % 1000}"
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "workspace" / "deeply" / "nested" / "certibox-deployment"
+            alias_root = tmp_path / "a"
             meta = init_deployment(
                 state_dir,
                 alias_root=alias_root,
+                firecracker=Path("/usr/bin/firecracker"),
                 prefer_bind_mount=False,
             )
-            self.addCleanup(lambda: down_deployment(state_dir, cleanup_alias=True))
-            self.addCleanup(lambda: alias_root.rmdir() if alias_root.exists() and not any(alias_root.iterdir()) else None)
 
             gen_center = json.loads(Path(meta["center_config"]).read_text(encoding="utf-8"))
             gen_host = json.loads(Path(meta["host_config"]).read_text(encoding="utf-8"))
@@ -249,13 +287,13 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
         self.assertEqual(sun_ok.status, "ok")
 
         # Verify down_deployment stops a real tracked child process & cleans alias with zero residue
-        with tempfile.TemporaryDirectory() as tmp:
-            state_dir = Path(tmp) / "state"
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "state"
             (state_dir / "run").mkdir(parents=True, mode=0o700)
             target = state_dir / "host" / "capture"
-            alias_root = Path("/tmp") / f"cb{os.getpid() % 1000}"
+            alias_root = tmp_path / "a"
             alias = allocate_short_alias(target, alias_root=alias_root, prefer_bind_mount=False)
-            self.addCleanup(lambda: alias_root.rmdir() if alias_root.exists() and not any(alias_root.iterdir()) else None)
             child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
             self.addCleanup(lambda: child.kill() if child.poll() is None else None)
             (state_dir / "run" / "state.json").write_text(
@@ -290,7 +328,7 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
         self.assertIn("checks", parsed)
 
     def test_exact_file_size_bytes_staged_assets_and_empty_capture_dir(self):
-        with tempfile.TemporaryDirectory(prefix="cb-tpl-") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
             tmp_path = Path(tmp)
             tpl_dir = tmp_path / "tpl"
             tpl_dir.mkdir(mode=0o755)
@@ -300,16 +338,13 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             (tpl_dir / "rootfs.ext4").write_bytes(rootfs_bytes)
 
             state_dir = tmp_path / "workspace" / "nested" / "cb-data"
-            alias_root = Path("/tmp") / f"cb{os.getpid() % 1000}"
+            alias_root = tmp_path / "a"
             meta = init_deployment(
                 state_dir,
                 template_dir=tpl_dir,
                 alias_root=alias_root,
+                firecracker=Path("/usr/bin/firecracker"),
                 prefer_bind_mount=False,
-            )
-            self.addCleanup(lambda: down_deployment(state_dir, cleanup_alias=True))
-            self.addCleanup(
-                lambda: alias_root.rmdir() if alias_root.exists() and not any(alias_root.iterdir()) else None
             )
 
             # 1. host/capture MUST be empty so SnapshotLayout::initialize can mkdirat("v") & mkdirat("s")
@@ -392,19 +427,17 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             resolve_service_identities(center_uid=DEFAULT_UID_BASE, effective_euid=0)
 
         # Explicit center_uid / redis_uid propagate into deployment.json & host.json service_data
-        with tempfile.TemporaryDirectory(prefix="cb-uids-") as tmp:
-            state_dir = Path(tmp) / "cb"
-            alias_root = Path("/tmp") / f"cb{os.getpid() % 1000}"
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
+            tmp_path = Path(tmp)
+            state_dir = tmp_path / "cb"
+            alias_root = tmp_path / "a"
             meta = init_deployment(
                 state_dir,
                 center_uid=64001,
                 redis_uid=64002,
                 alias_root=alias_root,
+                firecracker=Path("/usr/bin/firecracker"),
                 prefer_bind_mount=False,
-            )
-            self.addCleanup(lambda: down_deployment(state_dir, cleanup_alias=True))
-            self.addCleanup(
-                lambda: alias_root.rmdir() if alias_root.exists() and not any(alias_root.iterdir()) else None
             )
             self.assertEqual(meta["center_uid"], 64001)
             self.assertEqual(meta["redis_uid"], 64002)
@@ -419,90 +452,97 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             self.assertEqual(svc_owners["s"], 0)
 
     def test_cli_data_dir_slots_inbox_template_and_up_flags(self):
-        with tempfile.TemporaryDirectory(prefix="cb-cli-") as tmp:
+        # Isolate both data dirs and CERTIBOX_ALIAS_ROOT inside a short temp directory
+        # so the test never touches /run/cb or /tmp/cb on either macOS or Linux.
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
             tmp_path = Path(tmp)
             tpl_dir = tmp_path / "tpl"
             tpl_dir.mkdir()
             (tpl_dir / "kernel").write_bytes(b"k" * 4096)
             (tpl_dir / "rootfs.ext4").write_bytes(b"r" * 8192)
+            alias_root = tmp_path / "a"
 
-            # 1. --data-dir AFTER subcommand with --slots / --inbox-sessions / --vcpu / --memory-mib / --template
-            # Use a short /tmp path so sun_path fits directly without requiring root /run/cb access.
-            short_dir_1 = Path("/tmp") / f"cb{os.getpid() % 1000}a"
-            self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(short_dir_1)], check=False))
-            buf1 = io.StringIO()
-            with contextlib.redirect_stdout(buf1):
-                code1 = cli_main(
-                    [
-                        "init",
-                        "--data-dir",
-                        str(short_dir_1),
-                        "--template",
-                        str(tpl_dir),
-                        "--slots",
-                        "3",
-                        "--inbox-sessions",
-                        "6",
-                        "--vcpu",
-                        "2",
-                        "--memory-mib",
-                        "1024",
-                        "--project-id",
-                        "63809",
-                        "--center-uid",
-                        "64011",
-                        "--redis-uid",
-                        "64012",
-                        "--json",
-                    ]
-                )
-            self.assertEqual(code1, 0, buf1.getvalue())
-            meta1 = json.loads(buf1.getvalue())
-            host_cfg1 = json.loads(Path(meta1["host_config"]).read_text(encoding="utf-8"))
-            self.assertEqual(host_cfg1["native"]["max_active_global"], 3)
-            self.assertEqual(host_cfg1["inbox"]["max_sessions"], 6)
-            self.assertEqual(host_cfg1["native"]["vcpu_count"], 2)
-            self.assertEqual(host_cfg1["native"]["memory_mib"], 1024)
-            self.assertEqual(host_cfg1["native"]["host_resources"]["memory_max_bytes"], (1024 + 256) * MIB)
-            self.assertEqual(host_cfg1["capture"]["material_project"]["project_id"], 63809)
-            self.assertEqual(meta1["center_uid"], 64011)
-            self.assertEqual(meta1["redis_uid"], 64012)
+            with mock.patch.dict(os.environ, {"CERTIBOX_ALIAS_ROOT": str(alias_root)}):
+                # 1. --data-dir AFTER subcommand (deep path exercises CERTIBOX_ALIAS_ROOT)
+                deep_dir_1 = tmp_path / "very" / "deep" / "workspace" / "dir1"
+                buf1 = io.StringIO()
+                with contextlib.redirect_stdout(buf1):
+                    code1 = cli_main(
+                        [
+                            "init",
+                            "--data-dir",
+                            str(deep_dir_1),
+                            "--template",
+                            str(tpl_dir),
+                            "--firecracker",
+                            "/usr/bin/firecracker",
+                            "--slots",
+                            "3",
+                            "--inbox-sessions",
+                            "6",
+                            "--vcpu",
+                            "2",
+                            "--memory-mib",
+                            "1024",
+                            "--project-id",
+                            "63809",
+                            "--center-uid",
+                            "64011",
+                            "--redis-uid",
+                            "64012",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(code1, 0, buf1.getvalue())
+                meta1 = json.loads(buf1.getvalue())
+                self.assertEqual(meta1["short_alias"]["mode"], "symlink")
+                self.assertTrue(Path(meta1["short_alias"]["alias_path"]).is_relative_to(alias_root))
+                host_cfg1 = json.loads(Path(meta1["host_config"]).read_text(encoding="utf-8"))
+                self.assertEqual(host_cfg1["native"]["max_active_global"], 3)
+                self.assertEqual(host_cfg1["inbox"]["max_sessions"], 6)
+                self.assertEqual(host_cfg1["native"]["vcpu_count"], 2)
+                self.assertEqual(host_cfg1["native"]["memory_mib"], 1024)
+                self.assertEqual(host_cfg1["native"]["host_resources"]["memory_max_bytes"], (1024 + 256) * MIB)
+                self.assertEqual(host_cfg1["capture"]["material_project"]["project_id"], 63809)
+                self.assertEqual(meta1["center_uid"], 64011)
+                self.assertEqual(meta1["redis_uid"], 64012)
 
-            # 2. --data-dir BEFORE subcommand (`certibox --data-dir DIR init ...`)
-            short_dir_2 = Path("/tmp") / f"cb{os.getpid() % 1000}b"
-            self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(short_dir_2)], check=False))
-            buf2 = io.StringIO()
-            with contextlib.redirect_stdout(buf2):
-                code2 = cli_main(
-                    [
-                        "--data-dir",
-                        str(short_dir_2),
-                        "init",
-                        "--template",
-                        str(tpl_dir),
-                        "--slots",
-                        "2",
-                        "--inbox-sessions",
-                        "5",
-                        "--vcpu",
-                        "1",
-                        "--memory-mib",
-                        "512",
-                        "--center-uid",
-                        "64021",
-                        "--redis-uid",
-                        "64022",
-                        "--json",
-                    ]
-                )
-            self.assertEqual(code2, 0, buf2.getvalue())
-            meta2 = json.loads(buf2.getvalue())
-            host_cfg2 = json.loads(Path(meta2["host_config"]).read_text(encoding="utf-8"))
-            self.assertEqual(host_cfg2["native"]["max_active_global"], 2)
-            self.assertEqual(host_cfg2["inbox"]["max_sessions"], 5)
-            self.assertEqual(host_cfg2["native"]["host_resources"]["memory_max_bytes"], (512 + 256) * MIB)
-            self.assertEqual(meta2["center_uid"], 64021)
-            self.assertEqual(meta2["redis_uid"], 64022)
+                # 2. --data-dir BEFORE subcommand (`certibox --data-dir DIR init ...`)
+                data_dir_2 = tmp_path / "d2"
+                buf2 = io.StringIO()
+                with contextlib.redirect_stdout(buf2):
+                    code2 = cli_main(
+                        [
+                            "--data-dir",
+                            str(data_dir_2),
+                            "init",
+                            "--template",
+                            str(tpl_dir),
+                            "--firecracker",
+                            "/usr/bin/firecracker",
+                            "--slots",
+                            "2",
+                            "--inbox-sessions",
+                            "5",
+                            "--vcpu",
+                            "1",
+                            "--memory-mib",
+                            "512",
+                            "--center-uid",
+                            "64021",
+                            "--redis-uid",
+                            "64022",
+                            "--json",
+                        ]
+                    )
+                self.assertEqual(code2, 0, buf2.getvalue())
+                meta2 = json.loads(buf2.getvalue())
+                host_cfg2 = json.loads(Path(meta2["host_config"]).read_text(encoding="utf-8"))
+                self.assertEqual(host_cfg2["native"]["max_active_global"], 2)
+                self.assertEqual(host_cfg2["inbox"]["max_sessions"], 5)
+                self.assertEqual(host_cfg2["native"]["host_resources"]["memory_max_bytes"], (512 + 256) * MIB)
+                self.assertEqual(meta2["center_uid"], 64021)
+                self.assertEqual(meta2["redis_uid"], 64022)
 
             # 3. Both top-level and subcommand --data-dir + all init flags parse cleanly on `up`
             parser = build_parser()
