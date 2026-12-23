@@ -1,4 +1,4 @@
-# CertiBox 文档目录
+# VeriNest 文档目录
 
 [项目入口](../README.md) · [开发、分支与测试规则](../CONTRIBUTING.md)
 
@@ -15,7 +15,7 @@
 | 证明 | [覆盖与剩余义务](proof-coverage.md) | 当前 v0.3 内核基线、适用范围与未完成证明（[历史覆盖流水](proof-coverage-history.md)） | 改动对应模块的人 |
 | 证明 | [证明操作流程](proof-workflow.md) | 目标读取、隔离试验、完整验收与 `qedup` v1.0 四空间接入做法（配置见 [qedup.toml](../qedup.toml)） | 证明开发者 |
 | 工程 | [CI 运行环境](ci.md) | 普通隔离执行环境、通用宿主要求及私有运维配置 | CI 维护者 |
-| 工程 | [5 分钟快速上手](quickstart.md) | CertiBox Python SDK、统一 CLI、本地部署助手与 stdio MCP 服务器上手指南 | API/SDK 维护者 |
+| 工程 | [5 分钟快速上手](quickstart.md) | VeriNest Python SDK、统一 CLI、本地部署助手与 stdio MCP 服务器上手指南 | API/SDK 维护者 |
 | 工程 | [整根来宾离线构建](whole-root-guest-build.md) | 固定来宾镜像的输入、离线入口和封存读回 | 来宾构建维护者 |
 | 评测工具 | [Terminal-Bench 评测](../benchmarks/README.md) | 2.0/2.1 的独立版本锁与工具入口；验收判据和两题晋升范围链接至测试清单 | C |
 

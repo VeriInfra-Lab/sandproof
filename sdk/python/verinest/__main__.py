@@ -1,4 +1,4 @@
-"""Allow running the unified CLI via ``python -m certibox``."""
+"""Allow running the unified CLI via ``python -m verinest``."""
 
 from .cli import main
 

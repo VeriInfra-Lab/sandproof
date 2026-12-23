@@ -26,8 +26,8 @@ CONNECT_FLAG_COMPRESSED = 0x01
 CONNECT_FLAG_END_STREAM = 0x02
 
 
-class CertiBoxError(Exception):
-    """Base exception for all CertiBox SDK and transport errors."""
+class VeriNestError(Exception):
+    """Base exception for all VeriNest SDK and transport errors."""
 
     def __init__(
         self,
@@ -44,47 +44,47 @@ class CertiBoxError(Exception):
         self.body = body
 
 
-class CertiBoxAuthError(CertiBoxError):
+class VeriNestAuthError(VeriNestError):
     """Authentication or authorization rejected (HTTP 401 / 403)."""
 
 
-class CertiBoxNotFoundError(CertiBoxError):
+class VeriNestNotFoundError(VeriNestError):
     """Resource missing or owned by another tenant (HTTP 404)."""
 
 
-class CertiBoxConflictError(CertiBoxError):
+class VeriNestConflictError(VeriNestError):
     """Stale expected_version, wrong lifecycle phase, or altered replay (HTTP 409)."""
 
 
-class CertiBoxRateLimitError(CertiBoxError):
+class VeriNestRateLimitError(VeriNestError):
     """HTTP 429 Too Many Requests."""
 
 
-class CertiBoxAdmissionLimitError(CertiBoxRateLimitError):
+class VeriNestAdmissionLimitError(VeriNestRateLimitError):
     """Transient HTTP 429 request_admission_limit (safe to retry)."""
 
 
-class CertiBoxCapacityError(CertiBoxRateLimitError):
+class VeriNestCapacityError(VeriNestRateLimitError):
     """HTTP 429 capacity_exhausted: node/tenant quota or physical slots full."""
 
 
-class CertiBoxUnavailableError(CertiBoxError):
+class VeriNestUnavailableError(VeriNestError):
     """Transient HTTP 503 Service Unavailable or connection failure."""
 
 
-class CertiBoxTimeoutError(CertiBoxError):
+class VeriNestTimeoutError(VeriNestError):
     """HTTP request or lifecycle polling deadline exceeded."""
 
 
-class CertiBoxUnsupportedError(CertiBoxError):
-    """Target server does not expose an optional CertiBox extension."""
+class VeriNestUnsupportedError(VeriNestError):
+    """Target server does not expose an optional VeriNest extension."""
 
 
-class CertiBoxProtocolError(CertiBoxError):
+class VeriNestProtocolError(VeriNestError):
     """Malformed wire response, HTTP 500 outcome-unknown, or protocol violation."""
 
 
-class CertiBoxExecError(CertiBoxError):
+class VeriNestExecError(VeriNestError):
     """Guest command execution failure."""
 
     def __init__(
@@ -252,7 +252,7 @@ class ReadyStatus:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> ReadyStatus:
         if not isinstance(data, dict):
-            raise CertiBoxProtocolError("readyz response must be a JSON object", body=data)
+            raise VeriNestProtocolError("readyz response must be a JSON object", body=data)
         try:
             return cls(
                 ready=bool(data["ready"]),
@@ -261,7 +261,7 @@ class ReadyStatus:
                 sandboxes=SandboxCounts.from_dict(data["sandboxes"]),
             )
         except (KeyError, TypeError, ValueError) as exc:
-            raise CertiBoxProtocolError(f"malformed readyz payload: {exc}", body=data) from exc
+            raise VeriNestProtocolError(f"malformed readyz payload: {exc}", body=data) from exc
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -335,7 +335,7 @@ class PublicAcceptance:
                 accepted_version=int(data["accepted_version"]),
             )
         except (KeyError, TypeError, ValueError) as exc:
-            raise CertiBoxProtocolError(f"malformed PublicAcceptance: {exc}", body=data) from exc
+            raise VeriNestProtocolError(f"malformed PublicAcceptance: {exc}", body=data) from exc
 
 
 @dataclass(frozen=True)
@@ -361,7 +361,7 @@ class SessionStatus:
                 create_refusal=data.get("create_refusal"),
             )
         except (KeyError, TypeError, ValueError) as exc:
-            raise CertiBoxProtocolError(f"malformed PublicSessionView: {exc}", body=data) from exc
+            raise VeriNestProtocolError(f"malformed PublicSessionView: {exc}", body=data) from exc
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -475,29 +475,29 @@ def classify_http_error(
     *,
     method: str,
     path: str,
-) -> CertiBoxError:
-    """Map HTTP status and CertiBox/PR-1 JSON error payloads to typed exceptions."""
+) -> VeriNestError:
+    """Map HTTP status and VeriNest/PR-1 JSON error payloads to typed exceptions."""
     parsed, server_message, reason = _decode_error_body(raw_body)
     suffix = f" ({server_message})" if server_message else ""
     reason_suffix = f" [reason={reason}]" if reason else ""
     prefix = f"HTTP {status} for {method} {path}{reason_suffix}{suffix}"
 
     if status in (401, 403):
-        return CertiBoxAuthError(
+        return VeriNestAuthError(
             f"{prefix}: check X-API-Key or sandbox X-Access-Token credentials",
             status_code=status,
             reason=reason,
             body=parsed,
         )
     if status == 404:
-        return CertiBoxNotFoundError(
+        return VeriNestNotFoundError(
             f"{prefix}: resource not found or belongs to another owner",
             status_code=status,
             reason=reason,
             body=parsed,
         )
     if status == 409:
-        return CertiBoxConflictError(
+        return VeriNestConflictError(
             f"{prefix}: version conflict, incompatible lifecycle phase, or altered replay",
             status_code=status,
             reason=reason,
@@ -505,47 +505,47 @@ def classify_http_error(
         )
     if status == 429:
         if reason == "request_admission_limit":
-            return CertiBoxAdmissionLimitError(
+            return VeriNestAdmissionLimitError(
                 f"{prefix}: transient request admission concurrency limit reached",
                 status_code=429,
                 reason=reason,
                 body=parsed,
             )
         if reason == "capacity_exhausted":
-            return CertiBoxCapacityError(
+            return VeriNestCapacityError(
                 f"{prefix}: cluster or tenant quota / physical slot capacity exhausted",
                 status_code=429,
                 reason=reason,
                 body=parsed,
             )
-        return CertiBoxRateLimitError(
+        return VeriNestRateLimitError(
             f"{prefix}: rate or capacity limit reached (server did not specify reason)",
             status_code=429,
             reason=reason,
             body=parsed,
         )
     if status == 503:
-        return CertiBoxUnavailableError(
+        return VeriNestUnavailableError(
             f"{prefix}: service temporarily unavailable or busy",
             status_code=503,
             reason=reason,
             body=parsed,
         )
     if status == 400:
-        return CertiBoxProtocolError(
+        return VeriNestProtocolError(
             f"{prefix}: invalid request parameters or schema rejection",
             status_code=400,
             reason=reason,
             body=parsed,
         )
     if status >= 500:
-        return CertiBoxProtocolError(
+        return VeriNestProtocolError(
             f"{prefix}: server error or outcome unknown; query the original operation key before retrying",
             status_code=status,
             reason=reason,
             body=parsed,
         )
-    return CertiBoxError(prefix, status_code=status, reason=reason, body=parsed)
+    return VeriNestError(prefix, status_code=status, reason=reason, body=parsed)
 
 
 def encode_connect_frame(payload: dict[str, Any], *, flags: int = CONNECT_FLAG_DATA) -> bytes:
@@ -561,17 +561,17 @@ def decode_connect_frames(data: bytes) -> list[tuple[int, dict[str, Any]]]:
     total = len(data)
     while offset < total:
         if total - offset < 5:
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 f"truncated ConnectRPC frame header ({total - offset} trailing bytes)"
             )
         flags, length = struct.unpack_from(">BI", data, offset)
         offset += 5
         if flags & CONNECT_FLAG_COMPRESSED:
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 f"unsupported compressed ConnectRPC frame (flags=0x{flags:02x})"
             )
         if offset + length > total:
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 f"truncated ConnectRPC frame payload: expected {length} bytes, got {total - offset}"
             )
         payload_bytes = data[offset : offset + length]
@@ -582,9 +582,9 @@ def decode_connect_frames(data: bytes) -> list[tuple[int, dict[str, Any]]]:
             try:
                 parsed = json.loads(payload_bytes.decode("utf-8"))
             except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise CertiBoxProtocolError(f"invalid JSON in ConnectRPC frame: {exc}") from exc
+                raise VeriNestProtocolError(f"invalid JSON in ConnectRPC frame: {exc}") from exc
         if not isinstance(parsed, dict):
-            raise CertiBoxProtocolError("ConnectRPC frame payload must be a JSON object")
+            raise VeriNestProtocolError("ConnectRPC frame payload must be a JSON object")
         frames.append((flags, parsed))
     return frames
 
@@ -603,7 +603,7 @@ def parse_process_start_stream(data: bytes) -> ExecResult:
             if isinstance(err, dict):
                 code = err.get("code", "unknown")
                 detail = err.get("message") or code
-                raise CertiBoxExecError(
+                raise VeriNestExecError(
                     f"envd process stream error ({code}): {detail}",
                     reason=str(code),
                     body=err,
@@ -629,7 +629,7 @@ def parse_process_start_stream(data: bytes) -> ExecResult:
             end_event = event["end"]
 
     if end_event is None:
-        raise CertiBoxProtocolError("command stream ended without an end event")
+        raise VeriNestProtocolError("command stream ended without an end event")
 
     stdout = b"".join(stdout_parts).decode("utf-8", errors="replace")
     stderr = b"".join(stderr_parts).decode("utf-8", errors="replace")
@@ -691,7 +691,7 @@ class WindowSequenceManager:
 
     def set_window(self, window: int) -> int:
         if window <= 0:
-            raise CertiBoxProtocolError(f"request window must be positive, got {window}")
+            raise VeriNestProtocolError(f"request window must be positive, got {window}")
         with self._lock:
             observed_floor = self._observed_max.get(window, 0) + 1
             if self._window != window:
@@ -705,8 +705,8 @@ class WindowSequenceManager:
         """Advance local sequence past an observed operation in ``window``.
 
         Records the high-water mark even before the active window is fetched so
-        stateless CLI invocations (e.g. ``certibox pause`` followed by
-        ``certibox resume``) never collide with the sandbox's previous sequence.
+        stateless CLI invocations (e.g. ``verinest pause`` followed by
+        ``verinest resume``) never collide with the sandbox's previous sequence.
         """
         if window <= 0 or sequence <= 0:
             return
@@ -724,7 +724,7 @@ class WindowSequenceManager:
         if needs_fetch:
             fetched = fetch_window()
             if fetched <= 0:
-                raise CertiBoxProtocolError(f"invalid request window {fetched}")
+                raise VeriNestProtocolError(f"invalid request window {fetched}")
             self.set_window(fetched)
         with self._lock:
             assert self._window is not None
@@ -754,7 +754,7 @@ class HttpTransport:
         normalized = base_url.rstrip("/")
         parsed = urllib.parse.urlsplit(normalized)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
-            raise ValueError(f"invalid CertiBox base_url: {base_url!r}")
+            raise ValueError(f"invalid VeriNest base_url: {base_url!r}")
         self.base_url = normalized
         self.timeout = timeout
         self.retry_config = retry_config or RetryConfig()
@@ -808,20 +808,20 @@ class HttpTransport:
                 raw = exc.read()
                 error = classify_http_error(status, raw, method=method, path=path)
             except TimeoutError as exc:
-                raise CertiBoxTimeoutError(
+                raise VeriNestTimeoutError(
                     f"HTTP timeout for {method} {path} after {effective_timeout}s"
                 ) from exc
             except urllib.error.URLError as exc:
                 if isinstance(exc.reason, TimeoutError):
-                    raise CertiBoxTimeoutError(
+                    raise VeriNestTimeoutError(
                         f"HTTP timeout for {method} {path} after {effective_timeout}s"
                     ) from exc
-                error = CertiBoxUnavailableError(
+                error = VeriNestUnavailableError(
                     f"connection error for {method} {path}: {exc.reason}"
                 )
 
-            retryable = isinstance(error, CertiBoxAdmissionLimitError) or (
-                idempotent and isinstance(error, CertiBoxUnavailableError)
+            retryable = isinstance(error, VeriNestAdmissionLimitError) or (
+                idempotent and isinstance(error, VeriNestUnavailableError)
             )
             if not retryable or attempt >= self.retry_config.max_retries:
                 raise error
@@ -857,7 +857,7 @@ class HttpTransport:
             timeout=timeout,
         )
         if status not in expected_statuses:
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 f"unexpected HTTP {status} for {method} {path} (expected {expected_statuses})",
                 status_code=status,
                 body=data.decode("utf-8", errors="replace"),
@@ -867,7 +867,7 @@ class HttpTransport:
         try:
             decoded = json.loads(data.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise CertiBoxProtocolError(
+            raise VeriNestProtocolError(
                 f"invalid JSON response for {method} {path}: {exc}",
                 status_code=status,
             ) from exc
@@ -892,12 +892,12 @@ def poll_until(
     while True:
         try:
             done, value = step()
-        except (CertiBoxUnavailableError, CertiBoxAdmissionLimitError):
+        except (VeriNestUnavailableError, VeriNestAdmissionLimitError):
             done, value = False, None
         if done:
             return value  # type: ignore[return-value]
         remaining = deadline - clock()
         if remaining <= 0:
-            raise CertiBoxTimeoutError(f"timed out waiting for {description} after {timeout_s}s")
+            raise VeriNestTimeoutError(f"timed out waiting for {description} after {timeout_s}s")
         sleep(min(delay, remaining))
         delay = min(max_interval_s, delay * 1.5)

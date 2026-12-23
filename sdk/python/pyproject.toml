@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "certibox"
+name = "verinest"
 version = "0.3.0"
-description = "CertiBox Python SDK, unified CLI, local ops bootstrapper, and native stdio MCP server"
+description = "VeriNest Python SDK, unified CLI, local ops bootstrapper, and native stdio MCP server"
 requires-python = ">=3.11"
 dependencies = []
 
@@ -13,8 +13,8 @@ dependencies = []
 e2b = ["e2b==2.51.0"]
 
 [project.scripts]
-certibox = "certibox.cli:main"
+verinest = "verinest.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["certibox*"]
+include = ["verinest*"]

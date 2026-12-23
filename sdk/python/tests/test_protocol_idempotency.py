@@ -1,4 +1,4 @@
-"""Unit tests for CertiBox HTTP protocol, idempotency, retries, readyz, and Mode 2 branching."""
+"""Unit tests for VeriNest HTTP protocol, idempotency, retries, readyz, and Mode 2 branching."""
 
 from __future__ import annotations
 
@@ -17,22 +17,22 @@ _SDK_ROOT = Path(__file__).resolve().parents[1]
 if str(_SDK_ROOT) not in sys.path:
     sys.path.insert(0, str(_SDK_ROOT))
 
-from certibox import (  # noqa: E402
-    CertiBoxAdmissionLimitError,
-    CertiBoxAuthError,
-    CertiBoxCapacityError,
-    CertiBoxClient,
-    CertiBoxConflictError,
-    CertiBoxExecError,
-    CertiBoxNotFoundError,
-    CertiBoxProtocolError,
-    CertiBoxRateLimitError,
-    CertiBoxUnavailableError,
-    CertiBoxUnsupportedError,
+from verinest import (  # noqa: E402
+    VeriNestAdmissionLimitError,
+    VeriNestAuthError,
+    VeriNestCapacityError,
+    VeriNestClient,
+    VeriNestConflictError,
+    VeriNestExecError,
+    VeriNestNotFoundError,
+    VeriNestProtocolError,
+    VeriNestRateLimitError,
+    VeriNestUnavailableError,
+    VeriNestUnsupportedError,
     RetryConfig,
 )
-from certibox.cli import main as cli_main  # noqa: E402
-from certibox.protocol import (  # noqa: E402
+from verinest.cli import main as cli_main  # noqa: E402
+from verinest.protocol import (  # noqa: E402
     CONNECT_FLAG_DATA,
     CONNECT_FLAG_END_STREAM,
     decode_connect_frames,
@@ -40,10 +40,10 @@ from certibox.protocol import (  # noqa: E402
     encode_list_metadata,
 )
 
-TEST_API_KEY = "certibox-unit-test-api-key-000000000001"
+TEST_API_KEY = "verinest-unit-test-api-key-000000000001"
 
 
-class MockCertiBoxState:
+class MockVeriNestState:
     """In-memory state machine faithfully mimicking sandproof-center + envd wire contracts."""
 
     def __init__(self) -> None:
@@ -73,7 +73,7 @@ class MockCertiBoxState:
         self.poll_countdown: dict[str, int] = {}
         self.branch_poll_countdown: dict[tuple[str, int, int], int] = {}
         self.exec_exit_code = 0
-        self.exec_stdout = b"hello from certibox\n"
+        self.exec_stdout = b"hello from verinest\n"
         self.exec_stderr = b""
         self.truncate_exec = False
         self.omit_exec_end = False
@@ -85,7 +85,7 @@ class MockCertiBoxState:
         return tok
 
 
-def make_handler(state: MockCertiBoxState):
+def make_handler(state: MockVeriNestState):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -303,7 +303,7 @@ def make_handler(state: MockCertiBoxState):
                         "clientID": "tenant-1",
                         "envdVersion": "0.9.0",
                         "envdAccessToken": tok,
-                        "domain": "certibox.local",
+                        "domain": "verinest.local",
                     },
                 )
                 return
@@ -386,7 +386,7 @@ def make_handler(state: MockCertiBoxState):
                                 "clientID": "tenant-1",
                                 "envdVersion": "0.9.0",
                                 "envdAccessToken": tok,
-                                "domain": "certibox.local",
+                                "domain": "verinest.local",
                             },
                         )
                         return
@@ -402,7 +402,7 @@ def make_handler(state: MockCertiBoxState):
                             "clientID": "tenant-1",
                             "envdVersion": "0.9.0",
                             "envdAccessToken": sess["token"],
-                            "domain": "certibox.local",
+                            "domain": "verinest.local",
                         },
                     )
                 return
@@ -431,7 +431,7 @@ def make_handler(state: MockCertiBoxState):
                                 "state": "running",
                                 "volumeMounts": [],
                                 "envdAccessToken": sess["token"],
-                                "domain": "certibox.local",
+                                "domain": "verinest.local",
                                 "lifecycle": {"onTimeout": "kill", "autoResume": False},
                             },
                         )
@@ -759,14 +759,14 @@ def make_handler(state: MockCertiBoxState):
 
 class ProtocolAndClientTests(unittest.TestCase):
     def setUp(self):
-        self.state = MockCertiBoxState()
+        self.state = MockVeriNestState()
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(self.state))
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.addCleanup(self._stop_server)
         self.base_url = f"http://127.0.0.1:{self.server.server_port}"
         self.sleeps: list[float] = []
-        self.client = CertiBoxClient(
+        self.client = VeriNestClient(
             self.base_url,
             TEST_API_KEY,
             retry_config=RetryConfig(max_retries=4, base_delay_s=0.001, max_delay_s=0.01, jitter=0.0),
@@ -854,7 +854,7 @@ class ProtocolAndClientTests(unittest.TestCase):
         self.state.injected_errors[("POST", "/v2/sandboxes")] = [
             (429, {"code": 429, "message": "Too Many Requests", "reason": "capacity_exhausted"}),
         ]
-        with self.assertRaises(CertiBoxCapacityError) as ctx:
+        with self.assertRaises(VeriNestCapacityError) as ctx:
             self.client.create(template="base")
         self.assertEqual(ctx.exception.status_code, 429)
         self.assertEqual(ctx.exception.reason, "capacity_exhausted")
@@ -864,10 +864,10 @@ class ProtocolAndClientTests(unittest.TestCase):
         self.state.injected_errors[("POST", "/v2/sandboxes")] = [
             (429, {"code": 429, "message": "Too Many Requests"}),
         ]
-        with self.assertRaises(CertiBoxRateLimitError) as ctx2:
+        with self.assertRaises(VeriNestRateLimitError) as ctx2:
             self.client.create(template="base")
-        self.assertNotIsInstance(ctx2.exception, CertiBoxAdmissionLimitError)
-        self.assertNotIsInstance(ctx2.exception, CertiBoxCapacityError)
+        self.assertNotIsInstance(ctx2.exception, VeriNestAdmissionLimitError)
+        self.assertNotIsInstance(ctx2.exception, VeriNestCapacityError)
         self.assertIsNone(ctx2.exception.reason)
         self.assertEqual(len(self.sleeps), 0)
 
@@ -883,34 +883,34 @@ class ProtocolAndClientTests(unittest.TestCase):
         self.state.injected_errors[("POST", "/v2/sandboxes")] = [
             (503, {"code": 503, "message": "Service Unavailable"}),
         ]
-        with self.assertRaises(CertiBoxUnavailableError):
+        with self.assertRaises(VeriNestUnavailableError):
             self.client.create(template="base")
         self.assertEqual(len(self.sleeps), 1)
 
     def test_error_classification_401_404_409_500_and_exhausted_window(self):
-        bad_client = CertiBoxClient(self.base_url, "wrong-secret", sleep=self.sleeps.append)
-        with self.assertRaises(CertiBoxAuthError) as auth_err:
+        bad_client = VeriNestClient(self.base_url, "wrong-secret", sleep=self.sleeps.append)
+        with self.assertRaises(VeriNestAuthError) as auth_err:
             bad_client.readyz()
         self.assertEqual(auth_err.exception.status_code, 401)
 
-        with self.assertRaises(CertiBoxNotFoundError) as nf_err:
+        with self.assertRaises(VeriNestNotFoundError) as nf_err:
             self.client.status("nonexistent-session")
         self.assertEqual(nf_err.exception.status_code, 404)
 
         sb = self.client.create(template="base")
-        with self.assertRaises(CertiBoxConflictError) as conflict_err:
+        with self.assertRaises(VeriNestConflictError) as conflict_err:
             self.client.pause(sb.sandbox_id, expected_version=99)
         self.assertEqual(conflict_err.exception.status_code, 409)
 
         self.state.injected_errors[("GET", f"/sandproof/lifecycle/sessions/{sb.sandbox_id}")] = [
             (500, {"code": 500, "message": "Internal Server Error"}),
         ]
-        with self.assertRaises(CertiBoxProtocolError) as proto_err:
+        with self.assertRaises(VeriNestProtocolError) as proto_err:
             self.client.status(sb.sandbox_id)
         self.assertEqual(proto_err.exception.status_code, 500)
 
         self.state.window = None
-        with self.assertRaises(CertiBoxProtocolError):
+        with self.assertRaises(VeriNestProtocolError):
             self.client.request_window()
 
     def test_readyz_parsing_and_unsupported_fallback(self):
@@ -925,7 +925,7 @@ class ProtocolAndClientTests(unittest.TestCase):
         self.assertEqual(status.sandboxes.total_retained, 0)
 
         self.state.enable_readyz = False
-        with self.assertRaises(CertiBoxUnsupportedError):
+        with self.assertRaises(VeriNestUnsupportedError):
             self.client.readyz()
 
     def test_data_plane_exec_files_and_list_metadata_encoding(self):
@@ -943,7 +943,7 @@ class ProtocolAndClientTests(unittest.TestCase):
         res = sb.exec("echo hi", cwd="/workspace", envs={"A": "1"}, user="user")
         self.assertEqual(res.exit_code, 0)
         self.assertEqual(res.pid, 4242)
-        self.assertEqual(res.stdout, "hello from certibox\n")
+        self.assertEqual(res.stdout, "hello from verinest\n")
 
         # Verify X-API-Key was NOT leaked to envd data plane requests
         data_reqs = [r for r in self.state.requests if r["path"] in ("/files", "/process.Process/Start")]
@@ -955,20 +955,20 @@ class ProtocolAndClientTests(unittest.TestCase):
         # Non-zero exit with check=True
         self.state.exec_exit_code = 7
         self.state.exec_stderr = b"boom\n"
-        with self.assertRaises(CertiBoxExecError) as exec_err:
+        with self.assertRaises(VeriNestExecError) as exec_err:
             sb.exec("false", check=True)
         self.assertEqual(exec_err.exception.exit_code, 7)
         self.assertEqual(exec_err.exception.stderr, "boom\n")
 
         # Truncated ConnectRPC frame raises protocol error
         self.state.truncate_exec = True
-        with self.assertRaises(CertiBoxProtocolError):
+        with self.assertRaises(VeriNestProtocolError):
             sb.exec("echo truncated")
         self.state.truncate_exec = False
 
         # Missing EndEvent raises protocol error
         self.state.omit_exec_end = True
-        with self.assertRaises(CertiBoxProtocolError):
+        with self.assertRaises(VeriNestProtocolError):
             sb.exec("echo no-end")
         self.state.omit_exec_end = False
 
@@ -998,9 +998,9 @@ class ProtocolAndClientTests(unittest.TestCase):
         self.assertFalse(self.state.branches["branch-2"]["closed"])
         self.assertTrue(self.state.branches["branch-3"]["closed"])
 
-        # Disabled branching extension -> CertiBoxUnsupportedError
+        # Disabled branching extension -> VeriNestUnsupportedError
         self.state.enable_branching = False
-        with self.assertRaises(CertiBoxUnsupportedError):
+        with self.assertRaises(VeriNestUnsupportedError):
             sb.speculate(count=2, checkpoint="hot-1")
 
     def test_mode2_checkpoint_save_fork_promote_restore_and_unsupported(self):
@@ -1029,7 +1029,7 @@ class ProtocolAndClientTests(unittest.TestCase):
         self.client.delete_checkpoint(ckpt_id)
 
         self.state.enable_checkpoint = False
-        with self.assertRaises(CertiBoxUnsupportedError):
+        with self.assertRaises(VeriNestUnsupportedError):
             self.client.save_checkpoint(parent_target["execution"], version=2)
 
     def test_cli_end_to_end_sandbox_commands(self):
@@ -1061,12 +1061,12 @@ class ProtocolAndClientTests(unittest.TestCase):
 
         code, out = run_cli("exec", sb_id, "--", "echo", "hi")
         self.assertEqual(code, 0)
-        self.assertEqual(out, "hello from certibox\n")
+        self.assertEqual(out, "hello from verinest\n")
 
         # Subcommand options placed after sandbox_id before `--` must be parsed as CLI flags, not shell args.
         code, out = run_cli("exec", sb_id, "--json", "--", "echo", "hi")
         self.assertEqual(code, 0)
-        self.assertEqual(json.loads(out)["stdout"], "hello from certibox\n")
+        self.assertEqual(json.loads(out)["stdout"], "hello from verinest\n")
 
         code, out = run_cli("ls", "--json")
         self.assertEqual(code, 0)

@@ -1,4 +1,4 @@
-"""Native JSON-RPC 2.0 stdio MCP server for CertiBox.
+"""Native JSON-RPC 2.0 stdio MCP server for VeriNest.
 
 Exposes Mode 1 sandbox lifecycle/data operations and Mode 2 speculative
 branching/promotion over newline-delimited JSON-RPC 2.0 on stdin/stdout.
@@ -11,18 +11,18 @@ import json
 import sys
 from typing import Any, TextIO
 
-from .client import BranchHandle, CertiBoxClient, Sandbox, SpeculativeBatch
-from .protocol import CertiBoxError, CertiBoxNotFoundError
+from .client import BranchHandle, VeriNestClient, Sandbox, SpeculativeBatch
+from .protocol import VeriNestError, VeriNestNotFoundError
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-03-26", "2024-11-05")
-SERVER_INFO = {"name": "certibox", "version": "0.3.0"}
+SERVER_INFO = {"name": "verinest", "version": "0.3.0"}
 
 TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "sandbox_create",
         "description": (
-            "Create a new CertiBox microVM sandbox and optionally bind it to a "
+            "Create a new VeriNest microVM sandbox and optionally bind it to a "
             "logical name (defaults to 'default' when omitted)."
         ),
         "inputSchema": {
@@ -50,7 +50,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "sandbox_exec",
         "description": (
-            "Execute a shell command inside a CertiBox sandbox (or branch). "
+            "Execute a shell command inside a VeriNest sandbox (or branch). "
             "If sandbox_id is omitted, reuses the named/default sandbox or auto-creates one."
         ),
         "inputSchema": {
@@ -74,7 +74,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "sandbox_read_file",
         "description": (
-            "Read a UTF-8 text file from a CertiBox sandbox (or branch). "
+            "Read a UTF-8 text file from a VeriNest sandbox (or branch). "
             "Auto-creates or reuses the named/default sandbox when sandbox_id is omitted."
         ),
         "inputSchema": {
@@ -92,7 +92,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "sandbox_write_file",
         "description": (
-            "Write UTF-8 text content to a file inside a CertiBox sandbox (or branch). "
+            "Write UTF-8 text content to a file inside a VeriNest sandbox (or branch). "
             "Auto-creates or reuses the named/default sandbox when sandbox_id is omitted."
         ),
         "inputSchema": {
@@ -142,7 +142,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     },
     {
         "name": "sandbox_destroy",
-        "description": "Destroy a CertiBox sandbox (or close a branch) and release its resources.",
+        "description": "Destroy a VeriNest sandbox (or close a branch) and release its resources.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -220,12 +220,12 @@ def _jsonrpc_error(req_id: Any, code: int, message: str, data: Any = None) -> di
     return {"jsonrpc": "2.0", "id": req_id, "error": err}
 
 
-class CertiBoxMcpServer:
-    """Stateful native stdio MCP server wrapping a :class:`CertiBoxClient`."""
+class VeriNestMcpServer:
+    """Stateful native stdio MCP server wrapping a :class:`VeriNestClient`."""
 
     def __init__(
         self,
-        client: CertiBoxClient,
+        client: VeriNestClient,
         *,
         default_template: str = "base",
         default_name: str = "default",
@@ -279,7 +279,7 @@ class CertiBoxMcpServer:
             self._register_sandbox(sb, name=alias)
             return sb
 
-        raise CertiBoxNotFoundError(
+        raise VeriNestNotFoundError(
             f"no active sandbox bound to name {alias!r}; call sandbox_create or pass sandbox_id"
         )
 
@@ -301,7 +301,7 @@ class CertiBoxMcpServer:
                 return batch
         if self._last_batch_id and self._last_batch_id in self._batches:
             return self._batches[self._last_batch_id]
-        raise CertiBoxNotFoundError(
+        raise VeriNestNotFoundError(
             f"no speculative batch found containing branch {winner_branch_id!r}"
         )
 
@@ -418,7 +418,7 @@ class CertiBoxMcpServer:
                 payload["default_sandbox"] = default_sb.status().to_dict()
             try:
                 payload["readyz"] = self.client.readyz().to_dict()
-            except CertiBoxError as exc:
+            except VeriNestError as exc:
                 payload["readyz_error"] = str(exc)
             return payload
 
@@ -537,12 +537,12 @@ class CertiBoxMcpServer:
                 payload = self._call_tool(tool_name, arguments)
             except KeyError as exc:
                 return _jsonrpc_error(req_id, -32602, str(exc))
-            except (CertiBoxError, ValueError) as exc:
+            except (VeriNestError, ValueError) as exc:
                 error_payload: dict[str, Any] = {
                     "error": type(exc).__name__,
                     "message": str(exc),
                 }
-                if isinstance(exc, CertiBoxError):
+                if isinstance(exc, VeriNestError):
                     if exc.status_code is not None:
                         error_payload["status_code"] = exc.status_code
                     if exc.reason is not None:

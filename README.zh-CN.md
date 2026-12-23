@@ -1,4 +1,4 @@
-# CertiBox
+# VeriNest
 
 [English](README.md) · **简体中文**
 
@@ -7,7 +7,7 @@
 [![Mode 1 KVM](https://img.shields.io/badge/Mode%201%20Launch-94.7%20ms%20(33x%20vs%20Cold)-6f42c1)](#实机评测与故障注入结果)
 [![Mode 2 Rollouts](https://img.shields.io/badge/Mode%202%20Density-425.9%20rollouts%2Fmin%20%C2%B7%200.31%20MiB-d97706)](#实机评测与故障注入结果)
 
-**CertiBox** 是一个基于 **Rust** 与 **Lean 4** 构建的**形式化验证、崩溃安全双模有状态沙箱系统**，面向长周期 AI Agent、强化学习（RL）多分支探索与有状态计算负载。针对“重型 MicroVM 启动慢、内存重、暂停恢复控制面易出错”与“轻量容器隔离弱、进程崩溃即丢状态”的经典矛盾，CertiBox 在统一的形式化验证控制面与跨层 **`Promote`** 协议之上，融合了 **Mode 1（崩溃安全有状态 MicroVM）** 与 **Mode 2（零内核补丁高密度热分支）**。
+**VeriNest** 是一个基于 **Rust** 与 **Lean 4** 构建的**形式化验证、崩溃安全双模有状态沙箱系统**，面向长周期 AI Agent、强化学习（RL）多分支探索与有状态计算负载。针对“重型 MicroVM 启动慢、内存重、暂停恢复控制面易出错”与“轻量容器隔离弱、进程崩溃即丢状态”的经典矛盾，VeriNest 在统一的形式化验证控制面与跨层 **`Promote`** 协议之上，融合了 **Mode 1（崩溃安全有状态 MicroVM）** 与 **Mode 2（零内核补丁高密度热分支）**。
 
 ---
 
@@ -16,7 +16,7 @@
 - **跨 9 个生产 Rust Crate 的 322 / 322 `L3:KernelProved` 定理**：通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接抽取**真实生产 Rust 代码（641 个函数 / 27,890 行抽取 Lean）**，配合 **87 份手写 Lean 证明（29,670 行）** 经 Lean 4.31 内核完整检查：**0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`、0 条 Rust 占位边界、0 死绑定**。
 - **真实抽取状态机滞步精化、有界活性与闭环可达性**：顶层证明串联 `LC-G1..G4`（状态连续性、唯一执行权威、安全材料回收、不可逆销毁）、过渡态有界活性、直接驱动真实抽取 Rust 函数的滞步精化（含显式 `crash` + `recover` + `Promote`），以及机器检查的全生命周期可达性见证（`V9EndToEndReachabilityWitness`）。
 - **捕获并根除 31 项真实生产 Bug**：覆盖全部证明规约与外围 Rust 调用点的对抗审计捕获 **29 项缺陷（7 Critical / 13 High / 9 Medium）**（PR #1307/#1308，补齐 **73 项回归单测**），真机长程 Agent 实测另挖出 **2 项运行期缺陷**（PR #1323：满槽暂停 `Resume` 429 死锁与空闲暂停 SQLite 自旋）——**31/31 全部修复**并同步收紧为精确双向 `↔` Lean 4 契约。
-- **零重依赖 Python SDK、统一 CLI 与原生 stdio MCP（`sdk/python/`）**：完全构建在已验证 Rust 内核之外（零 TCB 膨胀），提供 `certibox doctor`/`init`/`up`/`down`/`tls renew` 本地运维编排、支持 Mode 1 + Mode 2 + `Promote` 的 Python 3.11+ 客户端，以及面向 `agy`/Claude Code/Codex 的 10 工具原生 stdio MCP 服务。
+- **零重依赖 Python SDK、统一 CLI 与原生 stdio MCP（`sdk/python/`）**：完全构建在已验证 Rust 内核之外（零 TCB 膨胀），提供 `verinest doctor`/`init`/`up`/`down`/`tls renew` 本地运维编排、支持 Mode 1 + Mode 2 + `Promote` 的 Python 3.11+ 客户端，以及面向 `agy`/Claude Code/Codex 的 10 工具原生 stdio MCP 服务。
 - **33.0× 加速 MicroVM 启动与 0 字节崩溃丢失（Mode 1）**：在 XFS 上，2 GiB Firecracker 启动由 **3,121.5 ms 降至 94.7 ms**（File Lazy），UFFD 按需分页将单 VM 宿主内存由 **159.7 MiB 压至 9.85 MiB（降低 16.2×）**；4 GiB 模板 XFS `FICLONE` 暂存仅需 **10.22 ms**，10 GiB 稀疏 `Merkle4M` 校验仅需 **32.21 ms**；实机 KVM **6 组强制崩溃故障注入（`DK01–DK06`）6/6 通过**且全部 `exact_cleanup: passed`。
 - **零内核补丁 425.9 Rollouts/min 与崩溃安全 `Promote`（Mode 2）**：基于原生内核 Btrfs COW + Linux Namespace + `sandproof-branchd`，在真实 Python 仓库（`bottlepy/bottle`，206 项单测/胜出分支）`G=64` 并发探索下达到 **425.9 rollouts/min**，单分支来宾 PSS 仅 **0.31 MiB**（含完整 KVM 宿主内存仅 **17.1 MiB/rollout**）——吞吐为调优 MicroVM-per-branch 基线的 **2.38×**、宿主内存低 **12.5×**，吞吐为 Docker 容器沙箱的 **7.5×**；经形式化验证的 `Promote` 将胜出分支晋升至持久 Mode 1 在 `G=64` 下仅引入 **6.3% 均摊开销**，且 `SIGKILL` 下 **100% 0 字节丢失**。
 
@@ -30,29 +30,29 @@
 pip install -e sdk/python
 
 # 1. 检查宿主机 KVM、cgroup v2、XFS prjquota、依赖二进制与 108 字节 Jailer sun_path 预算
-certibox doctor
+verinest doctor
 
 # 2. 一键初始化本地 mTLS 证书与配置，拉起 Redis + Host + Center
 #    （自动等待 GET /sandproof/readyz 节点健康且模板缓存就绪）
-sudo certibox up --data-dir /var/lib/certibox --template /path/to/template-dir --slots 2 --inbox-sessions 4
+sudo verinest up --data-dir /var/lib/verinest --template /path/to/template-dir --slots 2 --inbox-sessions 4
 
 # 3. 通过统一 CLI、Python SDK 或原生 stdio MCP 使用
-SB=$(certibox create --template base)
-certibox exec "$SB" -- "uname -a"
-certibox pause "$SB" && certibox resume "$SB"
+SB=$(verinest create --template base)
+verinest exec "$SB" -- "uname -a"
+verinest pause "$SB" && verinest resume "$SB"
 
 # 一行接入 Coding Agent（agy / Claude Code / Codex）
-agy mcp add --env "CERTIBOX_URL=http://127.0.0.1:3000" \
-  --env "CERTIBOX_API_KEY=$(cat /var/lib/certibox/run/api.key)" certibox -- certibox mcp
+agy mcp add --env "VERINEST_URL=http://127.0.0.1:3000" \
+  --env "VERINEST_API_KEY=$(cat /var/lib/verinest/run/api.key)" verinest -- verinest mcp
 
 # 4. 零残留停止并校验无遗留进程、挂载与 cgroup
-sudo certibox down --data-dir /var/lib/certibox
+sudo verinest down --data-dir /var/lib/verinest
 ```
 
 ```python
-from certibox import CertiBoxClient
+from verinest import VeriNestClient
 
-client = CertiBoxClient("http://127.0.0.1:3000", api_key=open("/var/lib/certibox/run/api.key").read().strip())
+client = VeriNestClient("http://127.0.0.1:3000", api_key=open("/var/lib/verinest/run/api.key").read().strip())
 with client.create(template="base") as sb:
     sb.write_file("/workspace/state.txt", "persist-ok\n")
     sb.pause()   # 经 Lean 4 证明的崩溃安全持久化卸载
@@ -64,7 +64,9 @@ with client.create(template="base") as sb:
 
 ## 系统架构
 
-CertiBox 将全局权威协调与本地宿主执行彻底解耦，且**不假设** Redis、SQLite、XFS/Btrfs 快照与 Firecracker 之间存在跨层原子事务：
+> **命名说明**：内部底层 Rust crate 与二进制沿用 `sandproof-*` 引擎命名，以保持形式化验证抽取符号与钉住证明清单的稳定。
+
+VeriNest 将全局权威协调与本地宿主执行彻底解耦，且**不假设** Redis、SQLite、XFS/Btrfs 快照与 Firecracker 之间存在跨层原子事务：
 
 ```text
                        ┌────────────────────────────────────────────┐
@@ -112,11 +114,11 @@ CertiBox 将全局权威协调与本地宿主执行彻底解耦，且**不假设
 | 配置（`msra`，`/e2` XFS，4 MiB 脏内存） | 创建 P50 | 首轮 Diff 暂停 P50 | 恢复 P50 | 单 VM 宿主 RSS | 崩溃丢失 |
 |---|---:|---:|---:|---:|---:|
 | Firecracker 冷启动（512 MiB / 2 vCPU） | 3,110.3 ms | — | — | 124.23 MiB | 0 B |
-| **CertiBox Mode 1 — File Lazy（512 MiB）** | **110.8 ms** *(28.1×)* | **204.9 ms** | **146.8 ms** | **26.79 MiB** | **0 B** |
-| **CertiBox Mode 1 — UFFD Lazy（512 MiB）** | **152.5 ms** *(20.4×)* | **402.0 ms** | **189.1 ms** | **9.90 MiB** *(降 12.5×)* | **0 B** |
+| **VeriNest Mode 1 — File Lazy（512 MiB）** | **110.8 ms** *(28.1×)* | **204.9 ms** | **146.8 ms** | **26.79 MiB** | **0 B** |
+| **VeriNest Mode 1 — UFFD Lazy（512 MiB）** | **152.5 ms** *(20.4×)* | **402.0 ms** | **189.1 ms** | **9.90 MiB** *(降 12.5×)* | **0 B** |
 | Firecracker 冷启动（2048 MiB / 2 vCPU） | 3,121.5 ms | — | — | 159.73 MiB | 0 B |
-| **CertiBox Mode 1 — File Lazy（2048 MiB）** | **94.7 ms** *(33.0×)* | **196.4 ms** | **143.1 ms** | **26.52 MiB** *(降 6.0×)* | **0 B** |
-| **CertiBox Mode 1 — UFFD Lazy（2048 MiB）** | **156.6 ms** *(19.9×)* | **464.4 ms** | **250.7 ms** | **9.85 MiB** *(降 16.2×)* | **0 B** |
+| **VeriNest Mode 1 — File Lazy（2048 MiB）** | **94.7 ms** *(33.0×)* | **196.4 ms** | **143.1 ms** | **26.52 MiB** *(降 6.0×)* | **0 B** |
+| **VeriNest Mode 1 — UFFD Lazy（2048 MiB）** | **156.6 ms** *(19.9×)* | **464.4 ms** | **250.7 ms** | **9.85 MiB** *(降 16.2×)* | **0 B** |
 
 `e63ce5f0` 其余同机实测验证指标：
 - **XFS `FICLONE` 模板暂存（2 GiB 内存 + 2 GiB rootfs + 4 MiB 状态，`--release`）**：**10.22 ms**（`template_create` 5/5 通过）。
@@ -130,9 +132,9 @@ CertiBox 将全局权威协调与本地宿主执行彻底解耦，且**不假设
 
 | 系统（`msra` 同机实测） | 吞吐 (`G=64`, rollouts/min) | 中途检查点 P50 | 回滚 P50 | 单轨迹宿主内存 | 暂停态 `SIGKILL` 崩溃持久性 |
 |---|---:|---:|---:|---:|---|
-| **CertiBox Mode 2（KVM 内 Btrfs + `branchd`）** | **425.9** *(35.5 turns/s)* | **32.3 ms** | **83.0 ms** | **17.1 MiB** *(来宾 PSS 0.31 MiB)* | 推测探索层（外层 KVM 隔离） |
-| **CertiBox Mode 2 + 验证 `Promote`（Warm）** | **399.2** *(仅增 6.3%)* | **32.3 ms** | **83.0 ms** | **17.9 MiB** | **0 B 丢失**（206/206 全过；133.4 ms 恢复） |
-| CertiBox Mode 1（每分支独立 512 MiB 微虚机） | 66.9 | 5,730.3 ms | 993.0 ms | 86.9 MiB | **0 B 丢失**（形式化验证 + DK01–DK06） |
+| **VeriNest Mode 2（KVM 内 Btrfs + `branchd`）** | **425.9** *(35.5 turns/s)* | **32.3 ms** | **83.0 ms** | **17.1 MiB** *(来宾 PSS 0.31 MiB)* | 推测探索层（外层 KVM 隔离） |
+| **VeriNest Mode 2 + 验证 `Promote`（Warm）** | **399.2** *(仅增 6.3%)* | **32.3 ms** | **83.0 ms** | **17.9 MiB** | **0 B 丢失**（206/206 全过；133.4 ms 恢复） |
+| VeriNest Mode 1（每分支独立 512 MiB 微虚机） | 66.9 | 5,730.3 ms | 993.0 ms | 86.9 MiB | **0 B 丢失**（形式化验证 + DK01–DK06） |
 | E2B Embed（Firecracker v1.17 + UFFD 调优） | 179.1 | 3,557.6 ms | 439.4 ms | 213.9 MiB *(总计 13.7 GiB)* | 无管理面崩溃持久性证明 |
 | OpenSandbox（Docker + `execd` v1.3.0） | 56.9 | — | 14,687.5 ms | 10.9 MiB *(容器 cgroup)* | **`FAIL_STATE_LOST_ON_SIGKILL`**（内存态全丢） |
 
@@ -142,7 +144,7 @@ CertiBox 将全局权威协调与本地宿主执行彻底解耦，且**不假设
 
 ## 机器检查的形式化验证
 
-CertiBox 通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接将**真实生产 Rust 代码**抽取为 Lean 4.31 并完成内核级证明（[proofs/](proofs/README.md)）。全仓全部性质均经 Lean 4 内核检查：**0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`、0 死绑定 `have _h`**。
+VeriNest 通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接将**真实生产 Rust 代码**抽取为 Lean 4.31 并完成内核级证明（[proofs/](proofs/README.md)）。全仓全部性质均经 Lean 4 内核检查：**0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`、0 死绑定 `have _h`**。
 
 ### 分 Crate 证明覆盖总览（`322 / 322 own_L3`，`320 / 322 eff_L3`）
 
@@ -176,7 +178,7 @@ CertiBox 通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接将**真实生
 
 ### 显式、经删除反证的 TCB 边界
 
-CertiBox 不隐藏任何信任假设，所有剩余可信计算基（TCB）分为四层透明呈现：
+VeriNest 不隐藏任何信任假设，所有剩余可信计算基（TCB）分为四层透明呈现：
 
 1. **形式化外部原语边界（12 条 `@[qedup.boundary]` 契约，0 条 Rust 代码占位）**：登记在 `proofs/Contracts/` 并汇聚于 [EndToEndTcbEnvelope.lean](proofs/Properties/EndToEndTcbEnvelope.lean)，已在 `ning` 经机械删除测试确认 **12 / 12 均为真实承重前提**（删任一条 Lean 4 均编译失败）：
    - **Mode 1 宿主/VMM/文件系统/加密原语（`S-C1..S-C6`，6 条）**：Firecracker 冻结/恢复/停机、Linux `unlinkat`/信号、文件系统原子性、SHA-256/SHA-512 抗碰撞性。
@@ -195,7 +197,7 @@ CertiBox 不隐藏任何信任假设，所有剩余可信计算基（TCB）分�
 | 目录 | 职责 |
 |---|---|
 | [proofs/](proofs/README.md) | 现役 `qedup` v1.0 四空间验证工作区（`Models/`、`Contracts/`、`Units/`、`Properties/`），覆盖 9 个 Rust crate（322/322 `own_L3`） |
-| [sdk/python/](sdk/python/) | 零重依赖 Python 3.11+ SDK、统一 `certibox` CLI、本地运维编排（`doctor`/`init`/`up`/`down`/`tls renew`）与 10 工具原生 stdio MCP 服务（位于已验证 Rust TCB 之外） |
+| [sdk/python/](sdk/python/) | 零重依赖 Python 3.11+ SDK、统一 `verinest` CLI、本地运维编排（`doctor`/`init`/`up`/`down`/`tls renew`）与 10 工具原生 stdio MCP 服务（位于已验证 Rust TCB 之外） |
 | [crates/center/](crates/center/) | 中心控制面：`core`（V1 生命周期与校验）、`store`（V2 Redis CAS/AOF/围栏）、`service`（V1 调度与协调）、`server`（入口） |
 | [crates/host/](crates/host/) | 宿主栈：`controller/{core,service}`（V4/V5/V8 状态机、SQLite 收件箱、`Promote`、写排空、`DeltaBoxGuard`）、`runtime`（V6 Firecracker/XFS/Merkle4M/物理退役）、`node`、`service`、`server` |
 | [crates/guest/](crates/guest/) | 来宾与 Mode 2 栈：`runtime`（`branch_ns`、`root_fd` 防逃逸）、`service`（`sandproof-branchd` 鉴权与控制面）、`core` |

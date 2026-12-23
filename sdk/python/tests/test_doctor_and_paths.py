@@ -1,4 +1,4 @@
-"""Tests for sun_path 108-byte boundary, /run/cb/<4-char> alias, mTLS DER certs, configs, and doctor."""
+"""Tests for sun_path 108-byte boundary, /run/vn/<4-char> alias, mTLS DER certs, configs, and doctor."""
 
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ _REPO_ROOT = _SDK_ROOT.parent.parent
 if str(_SDK_ROOT) not in sys.path:
     sys.path.insert(0, str(_SDK_ROOT))
 
-from certibox.cli import build_parser, main as cli_main  # noqa: E402
-from certibox.ops import (  # noqa: E402
+from verinest.cli import build_parser, main as cli_main  # noqa: E402
+from verinest.ops import (  # noqa: E402
     DEFAULT_ALIAS_ROOT,
     DEFAULT_REDIS_OPERATION_TIMEOUT_MS,
     DEFAULT_UID_BASE,
@@ -78,22 +78,23 @@ class SunPathAndAliasTests(unittest.TestCase):
         self.assertEqual(utf8_budget.encoded_bytes, 109)
         self.assertFalse(utf8_budget.valid)
 
-    def test_short_run_cb_alias_layout_and_cleanup(self):
-        # Verify planned /run/cb/<4-char> path fits comfortably under 108 bytes.
+    def test_short_run_vn_alias_layout_and_cleanup(self):
+        # Verify planned /run/vn/<4-char> path fits comfortably under 108 bytes.
         with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VERINEST_ALIAS_ROOT", None)
             os.environ.pop("CERTIBOX_ALIAS_ROOT", None)
             planned = allocate_short_alias(
                 "/very/long/operator/workspace/path/exceeding/sun/path/limit/host/capture",
                 materialize=False,
             )
-        self.assertTrue(str(planned.alias_path).startswith("/run/cb/"))
+        self.assertTrue(str(planned.alias_path).startswith("/run/vn/"))
         self.assertEqual(len(planned.alias_path.name), 4)
         budget = validate_sun_path(planned.chroot_base)
         self.assertTrue(budget.valid)
-        self.assertEqual(budget.encoded_bytes, 83)  # "/run/cb/xxxx/v" (14) + 69 = 83 < 108
+        self.assertEqual(budget.encoded_bytes, 83)  # "/run/vn/xxxx/v" (14) + 69 = 83 < 108
 
         # Materialize symlink alias under a short temporary root and clean it up
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn") as tmp:
             tmp_path = Path(tmp)
             deep_target = tmp_path / "very" / "deep" / "workspace" / "directory" / "host" / "capture"
             alias_root = tmp_path / "a"
@@ -114,36 +115,127 @@ class SunPathAndAliasTests(unittest.TestCase):
 
     def test_resolve_alias_root_env_and_nonroot_fallback(self):
         with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("VERINEST_ALIAS_ROOT", None)
             os.environ.pop("CERTIBOX_ALIAS_ROOT", None)
-            # Root strictly keeps /run/cb
+            # Root strictly keeps /run/vn
             self.assertEqual(resolve_alias_root(effective_euid=0), DEFAULT_ALIAS_ROOT)
-            # Planning mode keeps canonical /run/cb
+            # Planning mode keeps canonical /run/vn
             self.assertEqual(
                 resolve_alias_root(materialize=False, effective_euid=1000),
                 DEFAULT_ALIAS_ROOT,
             )
-            # Non-root falls back to /tmp/cb when /run/cb is not writable
-            with mock.patch("certibox.ops._path_writable_for_mkdir", return_value=False):
+            # Non-root falls back to /tmp/vn when /run/vn is not writable
+            with mock.patch("verinest.ops._path_writable_for_mkdir", return_value=False):
                 self.assertEqual(
                     resolve_alias_root(materialize=True, effective_euid=1000),
                     NONROOT_FALLBACK_ALIAS_ROOT,
                 )
-            # Non-root uses /run/cb if explicitly writable
-            with mock.patch("certibox.ops._path_writable_for_mkdir", return_value=True):
+            # Non-root uses /run/vn if explicitly writable
+            with mock.patch("verinest.ops._path_writable_for_mkdir", return_value=True):
                 self.assertEqual(
                     resolve_alias_root(materialize=True, effective_euid=1000),
                     DEFAULT_ALIAS_ROOT,
                 )
 
-        # CERTIBOX_ALIAS_ROOT overrides default for both root and non-root
-        with mock.patch.dict(os.environ, {"CERTIBOX_ALIAS_ROOT": "/tmp/cb-env"}):
-            self.assertEqual(resolve_alias_root(effective_euid=0), Path("/tmp/cb-env"))
-            self.assertEqual(resolve_alias_root(effective_euid=1000), Path("/tmp/cb-env"))
+        # VERINEST_ALIAS_ROOT overrides default and legacy CERTIBOX_ALIAS_ROOT
+        with mock.patch.dict(
+            os.environ,
+            {"VERINEST_ALIAS_ROOT": "/tmp/vn-env", "CERTIBOX_ALIAS_ROOT": "/tmp/legacy-env"},
+        ):
+            self.assertEqual(resolve_alias_root(effective_euid=0), Path("/tmp/vn-env"))
+            self.assertEqual(resolve_alias_root(effective_euid=1000), Path("/tmp/vn-env"))
             # Explicit argument still takes top precedence
             self.assertEqual(
-                resolve_alias_root(alias_root=Path("/tmp/cb-arg"), effective_euid=1000),
-                Path("/tmp/cb-arg"),
+                resolve_alias_root(alias_root=Path("/tmp/vn-arg"), effective_euid=1000),
+                Path("/tmp/vn-arg"),
             )
+
+        # Legacy CERTIBOX_ALIAS_ROOT still works when VERINEST_ALIAS_ROOT is unset
+        with mock.patch.dict(os.environ, {"CERTIBOX_ALIAS_ROOT": "/tmp/legacy-env"}, clear=False):
+            os.environ.pop("VERINEST_ALIAS_ROOT", None)
+            self.assertEqual(resolve_alias_root(effective_euid=0), Path("/tmp/legacy-env"))
+            self.assertEqual(resolve_alias_root(effective_euid=1000), Path("/tmp/legacy-env"))
+
+    def test_legacy_env_var_fallbacks_and_precedence(self):
+        from verinest.client import VeriNestClient
+        from verinest.ops import default_state_dir
+
+        # default_state_dir: VERINEST_STATE_DIR > VERINEST_DATA_DIR > CERTIBOX_STATE_DIR > CERTIBOX_DATA_DIR
+        with mock.patch.dict(
+            os.environ,
+            {
+                "VERINEST_STATE_DIR": "/tmp/vn-state",
+                "VERINEST_DATA_DIR": "/tmp/vn-data",
+                "CERTIBOX_STATE_DIR": "/tmp/legacy-state",
+                "CERTIBOX_DATA_DIR": "/tmp/legacy-data",
+            },
+            clear=False,
+        ):
+            self.assertEqual(default_state_dir(), Path("/tmp/vn-state"))
+
+        with mock.patch.dict(
+            os.environ,
+            {"CERTIBOX_STATE_DIR": "/tmp/legacy-state", "CERTIBOX_DATA_DIR": "/tmp/legacy-data"},
+            clear=False,
+        ):
+            os.environ.pop("VERINEST_STATE_DIR", None)
+            os.environ.pop("VERINEST_DATA_DIR", None)
+            self.assertEqual(default_state_dir(), Path("/tmp/legacy-state"))
+
+        with mock.patch.dict(os.environ, {"CERTIBOX_DATA_DIR": "/tmp/legacy-data"}, clear=False):
+            os.environ.pop("VERINEST_STATE_DIR", None)
+            os.environ.pop("VERINEST_DATA_DIR", None)
+            os.environ.pop("CERTIBOX_STATE_DIR", None)
+            self.assertEqual(default_state_dir(), Path("/tmp/legacy-data"))
+
+        # VeriNestClient URL & API key: VERINEST_* > CERTIBOX_* > SANDPROOF_*
+        with mock.patch.dict(
+            os.environ,
+            {
+                "VERINEST_URL": "http://127.0.0.1:4101",
+                "VERINEST_API_KEY": "vn-key",
+                "CERTIBOX_URL": "http://127.0.0.1:4102",
+                "CERTIBOX_API_KEY": "legacy-key",
+                "SANDPROOF_URL": "http://127.0.0.1:4103",
+                "SANDPROOF_API_KEY": "sp-key",
+            },
+            clear=False,
+        ):
+            c = VeriNestClient()
+            self.assertEqual(c.base_url, "http://127.0.0.1:4101")
+            self.assertEqual(c.api_key, "vn-key")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "CERTIBOX_URL": "http://127.0.0.1:4102",
+                "CERTIBOX_API_KEY": "legacy-key",
+                "SANDPROOF_URL": "http://127.0.0.1:4103",
+                "SANDPROOF_API_KEY": "sp-key",
+            },
+            clear=False,
+        ):
+            os.environ.pop("VERINEST_URL", None)
+            os.environ.pop("VERINEST_API_KEY", None)
+            c_legacy = VeriNestClient()
+            self.assertEqual(c_legacy.base_url, "http://127.0.0.1:4102")
+            self.assertEqual(c_legacy.api_key, "legacy-key")
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "SANDPROOF_URL": "http://127.0.0.1:4103",
+                "SANDPROOF_API_KEY": "sp-key",
+            },
+            clear=False,
+        ):
+            os.environ.pop("VERINEST_URL", None)
+            os.environ.pop("VERINEST_API_KEY", None)
+            os.environ.pop("CERTIBOX_URL", None)
+            os.environ.pop("CERTIBOX_API_KEY", None)
+            c_sp = VeriNestClient()
+            self.assertEqual(c_sp.base_url, "http://127.0.0.1:4103")
+            self.assertEqual(c_sp.api_key, "sp-key")
 
 
 class TlsAndConfigSchemaTests(unittest.TestCase):
@@ -240,9 +332,9 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
         validate_host_config(repo_host)
 
         # 2. Generated init_deployment configs pass strict deny_unknown_fields validators
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn") as tmp:
             tmp_path = Path(tmp)
-            state_dir = tmp_path / "workspace" / "deeply" / "nested" / "certibox-deployment"
+            state_dir = tmp_path / "workspace" / "deeply" / "nested" / "verinest-deployment"
             alias_root = tmp_path / "a"
             meta = init_deployment(
                 state_dir,
@@ -276,19 +368,19 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
         self.assertFalse(report_bad.ok)
         sun_check = next(c for c in report_bad.checks if c.name == "sun_path_budget")
         self.assertEqual(sun_check.status, "fail")
-        self.assertIn("/run/cb/<4-char>", sun_check.remediation or "")
+        self.assertIn("/run/vn/<4-char>", sun_check.remediation or "")
 
         text = format_doctor_report(report_bad)
         self.assertIn("[FAIL] sun_path_budget:", text)
         self.assertIn("Summary: ISSUES DETECTED", text)
 
         # Short chroot_base passes sun_path_budget
-        report_ok = run_doctor(chroot_base=Path("/run/cb/a1b2/v"))
+        report_ok = run_doctor(chroot_base=Path("/run/vn/a1b2/v"))
         sun_ok = next(c for c in report_ok.checks if c.name == "sun_path_budget")
         self.assertEqual(sun_ok.status, "ok")
 
         # Verify down_deployment stops a real tracked child process & cleans alias with zero residue
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn") as tmp:
             tmp_path = Path(tmp)
             state_dir = tmp_path / "state"
             (state_dir / "run").mkdir(parents=True, mode=0o700)
@@ -301,7 +393,7 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 json.dumps(
                     {
                         "schema_version": 1,
-                        "deployment_id": "cb-test",
+                        "deployment_id": "vn-test",
                         "api_url": "http://127.0.0.1:3000",
                         "pids": {"center": child.pid},
                         "short_alias": alias.to_dict(),
@@ -323,13 +415,13 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
         # CLI doctor --json smoke test
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            code = cli_main(["doctor", "--chroot-base", "/run/cb/a1b2/v", "--json"])
+            code = cli_main(["doctor", "--chroot-base", "/run/vn/a1b2/v", "--json"])
         self.assertIn(code, (0, 1))
         parsed = json.loads(buf.getvalue())
         self.assertIn("checks", parsed)
 
     def test_exact_file_size_bytes_staged_assets_and_empty_capture_dir(self):
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn") as tmp:
             tmp_path = Path(tmp)
             tpl_dir = tmp_path / "tpl"
             tpl_dir.mkdir(mode=0o755)
@@ -338,7 +430,7 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             (tpl_dir / "vmlinux").write_bytes(kernel_bytes)
             (tpl_dir / "rootfs.ext4").write_bytes(rootfs_bytes)
 
-            state_dir = tmp_path / "workspace" / "nested" / "cb-data"
+            state_dir = tmp_path / "workspace" / "nested" / "vn-data"
             alias_root = tmp_path / "a"
             meta = init_deployment(
                 state_dir,
@@ -410,13 +502,13 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
 
             # 10 GiB rootfs must auto-size material_project.hard_bytes >= 2*(state+mem+disk)+metadata
             with mock.patch(
-                "certibox.ops._sha256_and_size",
+                "verinest.ops._sha256_and_size",
                 side_effect=[("1" * 64, 44 * MIB), ("2" * 64, 10 * 1024 * 1024 * 1024)],
             ):
                 large_cfg = build_host_config(
                     state_dir=state_dir,
-                    capture_layout_parent=Path("/run/cb/ab12"),
-                    deployment_id="cb-large",
+                    capture_layout_parent=Path("/run/vn/ab12"),
+                    deployment_id="vn-large",
                     center_id="center-local",
                     kernel=tpl_dir / "vmlinux",
                     rootfs=tpl_dir / "rootfs.ext4",
@@ -467,7 +559,7 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             resolve_service_identities(center_uid=DEFAULT_UID_BASE, effective_euid=0)
 
         # Explicit center_uid / redis_uid propagate into deployment.json & host.json service_data
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn") as tmp:
             tmp_path = Path(tmp)
             state_dir = tmp_path / "cb"
             alias_root = tmp_path / "a"
@@ -492,9 +584,9 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             self.assertEqual(svc_owners["s"], 0)
 
     def test_cli_data_dir_slots_inbox_template_and_up_flags(self):
-        # Isolate both data dirs and CERTIBOX_ALIAS_ROOT inside a short temp directory
-        # so the test never touches /run/cb or /tmp/cb on either macOS or Linux.
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb") as tmp:
+        # Isolate both data dirs and VERINEST_ALIAS_ROOT inside a short temp directory
+        # so the test never touches /run/vn or /tmp/vn on either macOS or Linux.
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn") as tmp:
             tmp_path = Path(tmp)
             tpl_dir = tmp_path / "tpl"
             tpl_dir.mkdir()
@@ -502,8 +594,8 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             (tpl_dir / "rootfs.ext4").write_bytes(b"r" * 8192)
             alias_root = tmp_path / "a"
 
-            with mock.patch.dict(os.environ, {"CERTIBOX_ALIAS_ROOT": str(alias_root)}):
-                # 1. --data-dir AFTER subcommand (deep path exercises CERTIBOX_ALIAS_ROOT)
+            with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": str(alias_root)}):
+                # 1. --data-dir AFTER subcommand (deep path exercises VERINEST_ALIAS_ROOT)
                 deep_dir_1 = tmp_path / "very" / "deep" / "workspace" / "dir1"
                 buf1 = io.StringIO()
                 with contextlib.redirect_stdout(buf1):
@@ -547,7 +639,7 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 self.assertEqual(meta1["center_uid"], 64011)
                 self.assertEqual(meta1["redis_uid"], 64012)
 
-                # 2. --data-dir BEFORE subcommand (`certibox --data-dir DIR init ...`)
+                # 2. --data-dir BEFORE subcommand (`verinest --data-dir DIR init ...`)
                 data_dir_2 = tmp_path / "d2"
                 buf2 = io.StringIO()
                 with contextlib.redirect_stdout(buf2):
@@ -589,7 +681,7 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             ns_before = parser.parse_args(
                 [
                     "--data-dir",
-                    "/e2/cb",
+                    "/e2/vn",
                     "up",
                     "--template",
                     "/opt/tpl",
@@ -609,19 +701,19 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                     "64002",
                 ]
             )
-            self.assertEqual(ns_before.state_dir, Path("/e2/cb"))
+            self.assertEqual(ns_before.state_dir, Path("/e2/vn"))
             self.assertEqual(ns_before.slots, 4)
             self.assertEqual(ns_before.inbox_sessions, 8)
             self.assertEqual(ns_before.vcpu, 2)
             self.assertEqual(ns_before.memory_mib, 1024)
             self.assertEqual(ns_before.template_dir, Path("/opt/tpl"))
 
-            ns_after = parser.parse_args(["up", "--data-dir", "/e2/cb2", "--slots", "2"])
-            self.assertEqual(ns_after.cmd_state_dir, Path("/e2/cb2"))
+            ns_after = parser.parse_args(["up", "--data-dir", "/e2/vn2", "--slots", "2"])
+            self.assertEqual(ns_after.cmd_state_dir, Path("/e2/vn2"))
             self.assertEqual(ns_after.slots, 2)
 
     def test_down_deployment_cgroup_cleanup_delegation_and_residue(self):
-        with tempfile.TemporaryDirectory(prefix="cb-cg-") as tmp:
+        with tempfile.TemporaryDirectory(prefix="vn-cg-") as tmp:
             tmp_path = Path(tmp)
             state_dir = tmp_path / "state"
             (state_dir / "run").mkdir(parents=True, mode=0o700)
@@ -664,8 +756,8 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             self.assertEqual(res2["residue"]["leftover_cgroups"], [])
 
     def test_up_deployment_waits_for_expected_templates_and_defaults_90s(self):
-        from certibox.ops import up_deployment
-        from certibox.protocol import NodeReadyStatus, ReadyStatus, ResourceSnapshot, SandboxCounts
+        from verinest.ops import up_deployment
+        from verinest.protocol import NodeReadyStatus, ReadyStatus, ResourceSnapshot, SandboxCounts
 
         self.assertEqual(build_parser().parse_args(["up"]).timeout, 90.0)
 
@@ -692,7 +784,7 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
                 sandboxes=SandboxCounts(0, 0, 0, 0, 0, 0, 0),
             )
 
-        with tempfile.TemporaryDirectory(dir="/tmp", prefix="cb-up-") as tmp:
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="vn-up-") as tmp:
             tmp_path = Path(tmp)
             tpl_dir = tmp_path / "tpl"
             tpl_dir.mkdir()
@@ -700,7 +792,7 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             (tpl_dir / "rootfs.ext4").write_bytes(b"r" * 8192)
             state_dir = tmp_path / "st"
 
-            with mock.patch.dict(os.environ, {"CERTIBOX_ALIAS_ROOT": str(tmp_path / "a")}):
+            with mock.patch.dict(os.environ, {"VERINEST_ALIAS_ROOT": str(tmp_path / "a")}):
                 meta = init_deployment(
                     state_dir,
                     template_dir=tpl_dir,
@@ -724,12 +816,12 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             ready_responses = iter([_mk_ready([]), _mk_ready([]), _mk_ready(["base-r1"])])
 
             with (
-                mock.patch("certibox.ops.subprocess.Popen", side_effect=lambda *a, **kw: _FakeProc(next(pids_iter))),
-                mock.patch("certibox.ops._wait_redis_pong"),
-                mock.patch("certibox.ops._pid_alive", return_value=False),
-                mock.patch("certibox.ops._stop_pid"),
-                mock.patch("certibox.ops.time.sleep"),
-                mock.patch("certibox.ops.CertiBoxClient.readyz", side_effect=lambda *a, **kw: next(ready_responses)),
+                mock.patch("verinest.ops.subprocess.Popen", side_effect=lambda *a, **kw: _FakeProc(next(pids_iter))),
+                mock.patch("verinest.ops._wait_redis_pong"),
+                mock.patch("verinest.ops._pid_alive", return_value=False),
+                mock.patch("verinest.ops._stop_pid"),
+                mock.patch("verinest.ops.time.sleep"),
+                mock.patch("verinest.ops.VeriNestClient.readyz", side_effect=lambda *a, **kw: next(ready_responses)),
             ):
                 res = up_deployment(
                     state_dir,
@@ -744,13 +836,13 @@ class TlsAndConfigSchemaTests(unittest.TestCase):
             (state_dir / "run" / "state.json").unlink()
             monotonic_vals = iter([0.0, 0.1, 0.2, 10.0])
             with (
-                mock.patch("certibox.ops.subprocess.Popen", side_effect=lambda *a, **kw: _FakeProc(next(pids_iter))),
-                mock.patch("certibox.ops._wait_redis_pong"),
-                mock.patch("certibox.ops._pid_alive", return_value=False),
-                mock.patch("certibox.ops._stop_pid"),
-                mock.patch("certibox.ops.time.sleep"),
-                mock.patch("certibox.ops.time.monotonic", side_effect=lambda: next(monotonic_vals)),
-                mock.patch("certibox.ops.CertiBoxClient.readyz", return_value=_mk_ready([])),
+                mock.patch("verinest.ops.subprocess.Popen", side_effect=lambda *a, **kw: _FakeProc(next(pids_iter))),
+                mock.patch("verinest.ops._wait_redis_pong"),
+                mock.patch("verinest.ops._pid_alive", return_value=False),
+                mock.patch("verinest.ops._stop_pid"),
+                mock.patch("verinest.ops.time.sleep"),
+                mock.patch("verinest.ops.time.monotonic", side_effect=lambda: next(monotonic_vals)),
+                mock.patch("verinest.ops.VeriNestClient.readyz", return_value=_mk_ready([])),
             ):
                 with self.assertRaises(OpsError) as ctx:
                     up_deployment(
