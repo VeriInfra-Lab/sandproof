@@ -2,8 +2,10 @@
 
 use core::maintenance::slots::HostSlotPhase;
 use sandbox_controller_core as core;
-use sandproof_controller_service::application::can_install_host_slot_binding;
-use sandproof_controller_service::{ControllerJournal, HostSlotContext};
+use sandproof_controller_service::application::{
+    can_install_host_slot_binding, host_slot_requires_launch_options,
+};
+use sandproof_controller_service::{ControllerJournal, CreateOptions, HostSlotContext};
 use sandproof_node::{CredentialFault, LaunchCredentialStatus, LinuxWorker, ObservedSlot};
 use sandproof_protocol::WorkAction;
 use std::error::Error;
@@ -44,16 +46,9 @@ pub(super) fn audit_host_inventory(
     audit_host_slot_contexts(&durable_slots, &host_slots, |context| {
         can_install_host_slot_binding(&world, context.binding.sandbox)
     })?;
-    let launches = durable_slots
-        .iter()
-        .filter(|(_, phase)| *phase == HostSlotPhase::Occupied)
-        .map(|(context, _)| {
-            Ok((
-                context.binding.sandbox,
-                (*context, journal.create_options(context.binding.sandbox)?),
-            ))
-        })
-        .collect::<Result<std::collections::BTreeMap<_, _>, Box<dyn Error>>>()?;
+    let launches = startup_launch_options(&durable_slots, &host_slots, |sandbox| {
+        Ok(journal.create_options(sandbox)?)
+    })?;
     let inventory = node.inventory_with_launch_options(&launches)?;
     if !inventory.unbound_cgroups.is_empty() {
         return Err(format!(
@@ -111,6 +106,37 @@ pub(super) fn audit_host_inventory(
         }
     }
     Ok(())
+}
+
+/// Select durable host slots whose physical position is still `Occupied` and
+/// therefore require original launch options during startup inventory.
+/// Includes `HostSlotPhase::Releasing` so a crash between durable
+/// `BeginRelease` and physical slot release passes cold-start audit and
+/// resumes release cleanly.
+fn startup_launch_options(
+    durable: &[(HostSlotContext, HostSlotPhase)],
+    observed: &[(HostSlotContext, HostSlotPhase)],
+    mut create_options: impl FnMut(core::SandboxId) -> Result<CreateOptions, Box<dyn Error>>,
+) -> Result<
+    std::collections::BTreeMap<core::SandboxId, (HostSlotContext, CreateOptions)>,
+    Box<dyn Error>,
+> {
+    let observed_phase_by_position: std::collections::BTreeMap<_, _> = observed
+        .iter()
+        .map(|(context, phase)| (context.position.0, *phase))
+        .collect();
+    let mut launches = std::collections::BTreeMap::new();
+    for (context, phase) in durable {
+        let observed_phase = observed_phase_by_position.get(&context.position.0).copied();
+        if !host_slot_requires_launch_options(*phase, observed_phase) {
+            continue;
+        }
+        launches.insert(
+            context.binding.sandbox,
+            (*context, create_options(context.binding.sandbox)?),
+        );
+    }
+    Ok(launches)
 }
 
 /// Compare durable identities before inspecting live resources. Only the

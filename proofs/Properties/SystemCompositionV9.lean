@@ -667,7 +667,8 @@ and recovery identity guards (`L3:KernelProved`, 0 external axioms). -/
     "unit:controller_service::coordinator_flow#needs_effect_recovery_iff",
     "unit:controller_service::coordinator_flow#matches_reclaim_target_iff",
     "unit:controller_service::coordinator_flow#permits_workflow_resource_reclaimed_iff",
-    "unit:controller_service::coordinator_flow#reconcile_dispatched_post_commit_action_exhaustive"
+    "unit:controller_service::coordinator_flow#reconcile_dispatched_post_commit_action_exhaustive",
+    "unit:controller_service::coordinator_flow#host_slot_requires_launch_options_iff"
   ],
   stack := "pure_lean"]
 def V9ControllerCoordinatorFlowSafety : Prop :=
@@ -679,7 +680,8 @@ def V9ControllerCoordinatorFlowSafety : Prop :=
   NeedsEffectRecoveryIff ∧
   MatchesReclaimTargetIff ∧
   PermitsWorkflowResourceReclaimedIff ∧
-  ReconcileDispatchedPostCommitActionExhaustive
+  ReconcileDispatchedPostCommitActionExhaustive ∧
+  HostSlotRequiresLaunchOptionsIff
 
 @[qedup.proof of := V9ControllerCoordinatorFlowSafety]
 theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSafety :=
@@ -691,7 +693,8 @@ theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSa
    needs_effect_recovery_iff_ok,
    matches_reclaim_target_iff_ok,
    permits_workflow_resource_reclaimed_iff_ok,
-   reconcile_dispatched_post_commit_action_exhaustive_ok⟩
+   reconcile_dispatched_post_commit_action_exhaustive_ok,
+   host_slot_requires_launch_options_iff_ok⟩
 
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
 pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness, M1–M3, V1/V2/V3/V4/V5/V6/V8,

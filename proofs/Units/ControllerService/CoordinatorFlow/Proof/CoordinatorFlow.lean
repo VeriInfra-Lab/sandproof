@@ -227,4 +227,12 @@ theorem reconcile_dispatched_post_commit_action_exhaustive_ok :
           · simp
           · cases cmd <;> simp
 
+@[qedup.proof of := HostSlotRequiresLaunchOptionsIff]
+theorem host_slot_requires_launch_options_iff_ok :
+    HostSlotRequiresLaunchOptionsIff := by
+  intro durable_phase observed_phase
+  cases durable_phase <;> cases observed_phase with
+  | none => simp [host_slot_requires_launch_options]
+  | some obs => cases obs <;> simp [host_slot_requires_launch_options]
+
 end Proofs.Units.ControllerService.CoordinatorFlow
