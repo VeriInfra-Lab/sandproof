@@ -465,8 +465,8 @@ class RuntimeTests(unittest.TestCase):
 
 class AppTests(unittest.TestCase):
     def test_repository_binding_uses_current_owner(self):
-        self.assertEqual(auth.REPOSITORY, 'VeriInfra-Lab/sandproof')
-        self.assertEqual(ci.PREFIX, '/repos/VeriInfra-Lab/sandproof/actions/')
+        self.assertEqual(auth.REPOSITORY, 'VeriInfra-Lab/verinest')
+        self.assertEqual(ci.PREFIX, '/repos/VeriInfra-Lab/verinest/actions/')
 
     def test_previous_owner_installation_refused_before_token_issue(self):
         calls = []

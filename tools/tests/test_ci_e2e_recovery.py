@@ -245,7 +245,7 @@ class PullsPollingTest(unittest.TestCase):
         with (patch.object(transport.opener, 'open', side_effect=err),
               patch.object(auth.time, 'time', return_value=1400.0),
               self.assertRaises(auth.APIError) as ctx):
-            transport('GET', '/repos/VeriInfra-Lab/sandproof/pulls', None)
+            transport('GET', '/repos/VeriInfra-Lab/verinest/pulls', None)
         self.assertEqual(ctx.exception.status, 403)
         self.assertEqual(ctx.exception.retry_after, 602)
 
