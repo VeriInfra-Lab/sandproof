@@ -197,4 +197,34 @@ theorem permits_workflow_resource_reclaimed_iff_ok :
         | some b => cases b <;> simp [hterm]
   · simp
 
+@[qedup.proof of := ReconcileDispatchedPostCommitActionExhaustive]
+theorem reconcile_dispatched_post_commit_action_exhaustive_ok :
+    ReconcileDispatchedPostCommitActionExhaustive := by
+  intro cmd status phase sandbox_terminal capture_commit
+    has_committed_expectation capture_action_matched terminal_cleanup_matched
+  unfold reconcile_dispatched_post_commit_action
+  cases status with
+  | none => simp
+  | some st =>
+    cases st
+    all_goals try (simp; done)
+    all_goals
+      cases sandbox_terminal
+      · cases capture_commit with
+        | none => simp
+        | some cc =>
+          cases cc
+          all_goals try (simp; done)
+          cases has_committed_expectation
+          · simp
+          · cases capture_action_matched
+            · simp
+            · cases cmd <;> cases phase <;> simp
+      · cases phase
+        all_goals try (simp; done)
+        all_goals
+          cases terminal_cleanup_matched
+          · simp
+          · cases cmd <;> simp
+
 end Proofs.Units.ControllerService.CoordinatorFlow

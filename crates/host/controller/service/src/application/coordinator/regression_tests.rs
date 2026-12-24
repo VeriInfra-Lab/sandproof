@@ -1179,3 +1179,1160 @@ fn c6_c7_matches_current_stop_and_abort_prepare_accept_resume() {
         "C6 glue: matches_current_abort_prepare must accept OperationKind::Resume"
     );
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct CrashCaptureEvidence {
+    resource: sandproof_protocol::ResourceRef,
+    command: core::Command,
+    source: Option<SourceProcessIdentity>,
+}
+
+impl sandproof_protocol::ResourceEvidence for CrashCaptureEvidence {
+    fn resource(&self) -> &sandproof_protocol::ResourceRef {
+        &self.resource
+    }
+}
+
+impl crate::HostEvidence for CrashCaptureEvidence {
+    fn validates(&self, command: &core::Command) -> bool {
+        &self.command == command
+    }
+
+    fn source_process_identity(
+        &self,
+        command: &core::Command,
+        resource: &sandproof_protocol::ResourceRef,
+    ) -> Option<SourceProcessIdentity> {
+        (self.command == *command
+            && self.resource == *resource
+            && matches!(
+                command,
+                core::Command::PrepareVm { .. } | core::Command::ActivateVm { .. }
+            ))
+        .then(|| self.source.clone())
+        .flatten()
+    }
+
+    fn capture_manifest_digest(&self, command: &core::Command) -> Option<ContentDigest> {
+        (self.command == *command
+            && matches!(
+                command,
+                core::Command::SealSnapshot { .. } | core::Command::CommitSnapshot { .. }
+            ))
+        .then_some(ContentDigest::from_sha256([88; 32]))
+    }
+
+    fn capture_material_bytes(&self, command: &core::Command) -> Option<u64> {
+        self.capture_manifest_digest(command).map(|_| 12_288)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CrashInjectionTarget {
+    FreezeVm,
+    PostCommitStopVm,
+    PostCommitCleanupVm,
+    TerminalCleanupVm,
+    TerminalCleanupSlot,
+}
+
+#[derive(Default)]
+#[allow(clippy::struct_excessive_bools, reason = "test physical state flags")]
+struct CrashCaptureState {
+    crash_target: Option<CrashInjectionTarget>,
+    physical_frozen: bool,
+    physical_sealed: bool,
+    physical_committed: bool,
+    physical_vm_stopped: bool,
+    physical_vm_cleaned: bool,
+    physical_slot_closed: bool,
+    lifecycle_slot_released: bool,
+    observed_capture_none_count: usize,
+    executed_capture_commands: Vec<&'static str>,
+    reclaimed_terminal_cleanups: usize,
+    executed_terminal_slots: usize,
+    generic_executed: Vec<sandproof_protocol::WorkAction<core::EffectId>>,
+}
+
+struct FakePreparedFullCapture {
+    action: sandproof_protocol::WorkAction<core::EffectId>,
+    binding: crate::capture::CaptureWorkerBinding,
+    capture: Arc<Mutex<CrashCaptureState>>,
+}
+
+impl crate::capture::PreparedFullCapture<CrashCaptureEvidence> for FakePreparedFullCapture {
+    fn binding(&self) -> crate::capture::CaptureWorkerBinding {
+        self.binding.clone()
+    }
+
+    fn release(
+        self: Box<Self>,
+        _permit: crate::capture::FullCaptureLaunchPermit,
+    ) -> crate::capture::FullCaptureResult<CrashCaptureEvidence> {
+        self.capture.lock().unwrap().physical_sealed = true;
+        crate::capture::FullCaptureResult::Captured(sandproof_protocol::WorkReceipt {
+            identity: self.action.identity.clone(),
+            outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(CrashCaptureEvidence {
+                resource: self.action.identity.resource.clone(),
+                command: self.action.command.command().clone(),
+                source: None,
+            }),
+        })
+    }
+}
+
+struct CrashRecoveryHost {
+    base: TestHost,
+    capture: Arc<Mutex<CrashCaptureState>>,
+}
+
+impl CrashRecoveryHost {
+    fn receipt(
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+        source: Option<SourceProcessIdentity>,
+    ) -> sandproof_protocol::WorkReceipt<CrashCaptureEvidence> {
+        sandproof_protocol::WorkReceipt {
+            identity: action.identity.clone(),
+            outcome: sandproof_protocol::WorkOutcome::ObservedSuccess(CrashCaptureEvidence {
+                resource: action.identity.resource.clone(),
+                command: action.command.command().clone(),
+                source,
+            }),
+        }
+    }
+}
+
+impl crate::application::WorkEvidence for CrashRecoveryHost {
+    type Evidence = CrashCaptureEvidence;
+}
+
+impl crate::application::WorkExecution for CrashRecoveryHost {
+    fn propose_lifecycle_full(
+        &self,
+        pause: &crate::capture::PauseWorkRequest,
+        source: &crate::capture::SourceObservationRequirement,
+        has_frozen_roster: bool,
+    ) -> Result<FullCaptureWorkRequest, ApplicationError> {
+        self.base
+            .propose_lifecycle_full(pause, source, has_frozen_roster)
+    }
+
+    fn prepare_lifecycle_capture_worker(
+        &self,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+        _full: &FullCaptureWorkRequest,
+        _source: &crate::capture::SourceObservationRequirement,
+    ) -> Result<Box<dyn crate::capture::PreparedFullCapture<Self::Evidence>>, ApplicationError>
+    {
+        let binding = crate::capture::CaptureWorkerBinding::new(
+            SourceProcessIdentity {
+                pid: 2235,
+                start_time_ticks: 6679,
+                boot_id: "fixture-boot".into(),
+            },
+            ContentDigest::from_sha256([5; 32]),
+        )
+        .map_err(|_| ApplicationError::Busy)?;
+        Ok(Box::new(FakePreparedFullCapture {
+            action: action.clone(),
+            binding,
+            capture: Arc::clone(&self.capture),
+        }))
+    }
+
+    fn execute_lifecycle_capture_action(
+        &self,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+        _full: &FullCaptureWorkRequest,
+        _source: &crate::capture::SourceObservationRequirement,
+        _worker: Option<&crate::capture::CaptureWorkerBinding>,
+        committed: Option<&crate::capture::CommittedCaptureExpectation>,
+    ) -> Result<sandproof_protocol::WorkReceipt<Self::Evidence>, crate::WorkerTransportError> {
+        let mut st = self.capture.lock().unwrap();
+        match action.command.command() {
+            core::Command::FreezeVm { .. } => {
+                st.executed_capture_commands.push("FreezeVm");
+                if st.crash_target == Some(CrashInjectionTarget::FreezeVm) {
+                    st.crash_target = None;
+                    return Err(crate::WorkerTransportError::ReplyLost);
+                }
+                st.physical_frozen = true;
+            }
+            core::Command::CommitSnapshot { .. } => {
+                st.executed_capture_commands.push("CommitSnapshot");
+                st.physical_committed = true;
+            }
+            core::Command::StopVm { .. } => {
+                st.executed_capture_commands.push("StopVm");
+                if committed.is_none() {
+                    return Err(crate::WorkerTransportError::ConnectionLost);
+                }
+                if st.crash_target == Some(CrashInjectionTarget::PostCommitStopVm) {
+                    st.crash_target = None;
+                    return Err(crate::WorkerTransportError::ReplyLost);
+                }
+                st.physical_vm_stopped = true;
+            }
+            core::Command::CleanupVm { .. } => {
+                st.executed_capture_commands.push("CleanupVm");
+                if committed.is_none() || !st.physical_vm_stopped {
+                    return Err(crate::WorkerTransportError::ConnectionLost);
+                }
+                if st.crash_target == Some(CrashInjectionTarget::PostCommitCleanupVm) {
+                    st.crash_target = None;
+                    return Err(crate::WorkerTransportError::ReplyLost);
+                }
+                st.physical_vm_cleaned = true;
+            }
+            core::Command::CleanupSlot { .. } => {
+                st.executed_capture_commands.push("CleanupSlot");
+                if committed.is_none() || !st.physical_vm_cleaned {
+                    return Err(crate::WorkerTransportError::ConnectionLost);
+                }
+                st.physical_slot_closed = true;
+            }
+            _ => return Err(crate::WorkerTransportError::ConnectionLost),
+        }
+        Ok(Self::receipt(action, None))
+    }
+
+    fn execute(
+        &self,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+    ) -> Result<sandproof_protocol::WorkReceipt<Self::Evidence>, crate::WorkerTransportError> {
+        {
+            let mut st = self.capture.lock().unwrap();
+            match action.command.command() {
+                core::Command::CleanupVm { .. } => {
+                    if st.crash_target == Some(CrashInjectionTarget::TerminalCleanupVm) {
+                        st.crash_target = None;
+                        return Err(crate::WorkerTransportError::ReplyLost);
+                    }
+                    st.physical_vm_cleaned = true;
+                }
+                core::Command::CleanupSlot { .. } => {
+                    if st.crash_target == Some(CrashInjectionTarget::TerminalCleanupSlot) {
+                        st.crash_target = None;
+                        return Err(crate::WorkerTransportError::ReplyLost);
+                    }
+                    st.executed_terminal_slots += 1;
+                    st.physical_slot_closed = true;
+                }
+                core::Command::StopVm { .. } => {
+                    st.physical_vm_stopped = true;
+                }
+                _ => {}
+            }
+            st.generic_executed.push(action.clone());
+        }
+        let source = self.base.0.lock().unwrap().source.clone();
+        Ok(Self::receipt(action, source))
+    }
+}
+
+impl crate::application::WorkRecovery for CrashRecoveryHost {
+    fn observe_lifecycle_original_continue_exit(
+        &self,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+        work: &crate::capture::OriginalContinueWorkRequest,
+    ) -> Option<crate::capture::OriginalContinueExitObservation> {
+        self.base
+            .observe_lifecycle_original_continue_exit(action, work)
+    }
+
+    fn observe_lifecycle_restore_exit(
+        &self,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+        work: &crate::capture::RestoreWorkRequest,
+    ) -> Option<crate::capture::RestoreCandidateExitObservation> {
+        self.base.observe_lifecycle_restore_exit(action, work)
+    }
+
+    fn observe_lifecycle_capture_request_end(
+        &self,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+        full: &FullCaptureWorkRequest,
+        source: &crate::capture::SourceObservationRequirement,
+        worker: &crate::capture::CaptureWorkerBinding,
+    ) -> Option<crate::capture::CaptureRequestEndObservation> {
+        if !self.capture.lock().unwrap().physical_sealed {
+            return None;
+        }
+        Some(crate::capture::CaptureRequestEndObservation {
+            action: action.clone(),
+            full_work_binding: full.binding_digest().ok()?,
+            worker: worker.clone(),
+            source: source.source.clone(),
+            outcome: crate::capture::CaptureRequestEndOutcome::Returned { http_status: 204 },
+        })
+    }
+
+    fn observe_lifecycle_capture_action(
+        &self,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+        _full: &FullCaptureWorkRequest,
+        _source: &crate::capture::SourceObservationRequirement,
+        _worker: Option<&crate::capture::CaptureWorkerBinding>,
+        committed: Option<&crate::capture::CommittedCaptureExpectation>,
+    ) -> Option<sandproof_protocol::WorkReceipt<Self::Evidence>> {
+        let mut st = self.capture.lock().unwrap();
+        let ready = match action.command.command() {
+            core::Command::FreezeVm { .. } => st.physical_frozen,
+            core::Command::CommitSnapshot { .. } => st.physical_committed,
+            core::Command::StopVm { .. } => committed.is_some() && st.physical_vm_stopped,
+            core::Command::CleanupVm { .. } => committed.is_some() && st.physical_vm_cleaned,
+            core::Command::CleanupSlot { .. } => committed.is_some() && st.physical_slot_closed,
+            _ => false,
+        };
+        if ready {
+            Some(Self::receipt(action, None))
+        } else {
+            st.observed_capture_none_count += 1;
+            None
+        }
+    }
+
+    fn observe(
+        &self,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+    ) -> Option<sandproof_protocol::WorkReceipt<Self::Evidence>> {
+        let st = self.capture.lock().unwrap();
+        let ready = match action.command.command() {
+            core::Command::CleanupVm { .. } => st.physical_vm_cleaned,
+            core::Command::CleanupSlot { .. } => st.physical_slot_closed,
+            core::Command::StopVm { .. } => st.physical_vm_stopped,
+            _ => st.generic_executed.contains(action),
+        };
+        ready.then(|| Self::receipt(action, None))
+    }
+
+    fn reclaim_incomplete_prepare(
+        &self,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+    ) -> Result<(), ApplicationError> {
+        self.base.reclaim_incomplete_prepare(action)
+    }
+
+    fn reclaim_incomplete_cleanup(
+        &self,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+    ) -> Result<(), ApplicationError> {
+        if !matches!(action.command.command(), core::Command::CleanupVm { .. }) {
+            return Err(ApplicationError::Busy);
+        }
+        let mut st = self.capture.lock().unwrap();
+        st.reclaimed_terminal_cleanups += 1;
+        st.physical_vm_cleaned = true;
+        Ok(())
+    }
+}
+
+impl crate::application::HostSlots for CrashRecoveryHost {
+    fn bind_host_slot(
+        &self,
+        context: &crate::HostSlotContext,
+        may_install: bool,
+    ) -> Result<(), ApplicationError> {
+        self.base.bind_host_slot(context, may_install)
+    }
+
+    fn release_host_slot(&self, context: &crate::HostSlotContext) -> Result<(), ApplicationError> {
+        self.base.release_host_slot(context)
+    }
+
+    fn release_lifecycle_host_slot(
+        &self,
+        context: &crate::HostSlotContext,
+        _full: &FullCaptureWorkRequest,
+        _source: &crate::capture::SourceObservationRequirement,
+        _committed: &crate::capture::CommittedCaptureExpectation,
+    ) -> Result<(), ApplicationError> {
+        self.base.release_host_slot(context)?;
+        self.capture.lock().unwrap().lifecycle_slot_released = true;
+        Ok(())
+    }
+}
+
+impl crate::application::DataRelay for CrashRecoveryHost {
+    fn acquire_data_gate(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+    ) -> Result<Option<std::fs::File>, ApplicationError> {
+        self.base.acquire_data_gate(sandbox, vm, generation)
+    }
+
+    fn acquire_checkpoint_gate(
+        &self,
+        sandbox: core::SandboxId,
+        vm: core::VmId,
+        generation: core::Generation,
+    ) -> Result<Option<std::fs::File>, ApplicationError> {
+        self.base.acquire_checkpoint_gate(sandbox, vm, generation)
+    }
+
+    fn data_gate_drained(
+        &self,
+        context: &crate::HostSlotContext,
+    ) -> Result<bool, ApplicationError> {
+        self.base.data_gate_drained(context)
+    }
+}
+
+impl crate::application::HostCapacity for CrashRecoveryHost {
+    fn observe_lifecycle_source(
+        &self,
+        requirement: &crate::capture::SourceObservationRequirement,
+    ) -> Result<RawSourceObservation, crate::WorkerTransportError> {
+        self.base.observe_lifecycle_source(requirement)
+    }
+
+    fn observe_host_epoch(
+        &self,
+        requirement: &crate::capture::HostEpochRequirement,
+    ) -> Result<crate::capture::HostEpochObservation, crate::WorkerTransportError> {
+        self.base.observe_host_epoch(requirement)
+    }
+
+    fn available_disk_bytes(&self) -> Result<u64, ApplicationError> {
+        self.base.available_disk_bytes()
+    }
+
+    fn available_compute(&self) -> Result<(u64, u64), ApplicationError> {
+        self.base.available_compute()
+    }
+
+    fn validate_physical_storage(
+        &self,
+        profile: &crate::physical_storage::PhysicalStorageProfile,
+        pool: &crate::physical_storage::PhysicalPool,
+    ) -> Result<(), ApplicationError> {
+        self.base.validate_physical_storage(profile, pool)
+    }
+}
+
+impl crate::application::LaunchConfiguration for CrashRecoveryHost {
+    fn put_secret(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        secret: &str,
+    ) -> Result<(), ApplicationError> {
+        self.base.put_secret(sandbox, generation, secret)
+    }
+
+    fn has_secret(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+    ) -> Result<bool, ApplicationError> {
+        self.base.has_secret(sandbox, generation)
+    }
+
+    fn token_for(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+    ) -> Result<String, ApplicationError> {
+        self.base.token_for(sandbox, generation)
+    }
+
+    fn put_bound_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        secret: &str,
+        options: &crate::CreateOptions,
+    ) -> Result<(), ApplicationError> {
+        self.base
+            .put_bound_launch_config(sandbox, generation, secret, options)
+    }
+
+    fn has_bound_launch_config(
+        &self,
+        sandbox: core::SandboxId,
+        generation: core::Generation,
+        options: &crate::CreateOptions,
+    ) -> Result<bool, ApplicationError> {
+        self.base
+            .has_bound_launch_config(sandbox, generation, options)
+    }
+}
+
+impl crate::application::TemplateArtifacts for CrashRecoveryHost {
+    fn validate_template(
+        &self,
+        template: &crate::templates::TemplateBinding,
+    ) -> Result<(), ApplicationError> {
+        self.base.validate_template(template)
+    }
+
+    fn cache_candidate_verification(
+        &self,
+        template: &crate::templates::TemplateBinding,
+        verification: &crate::template_registry::CandidateVerification,
+    ) {
+        self.base
+            .cache_candidate_verification(template, verification);
+    }
+}
+
+fn open_crash_recovery_app(
+    db: &std::path::Path,
+    base_state: Arc<Mutex<State>>,
+    capture_state: Arc<Mutex<CrashCaptureState>>,
+    provision: bool,
+) -> ControllerApplication<CrashRecoveryHost> {
+    let ns = "0123456789abcdef";
+    let reserve = fixture::CLEANUP_BYTES + 1000;
+    let host_cfg = fixture::fixture::complete_fixture::host(db, ns, 64, 2 * 1024 * 1024, reserve);
+    let mut journal =
+        ControllerJournal::open_complete(db, ns, host_cfg, fixture::maintenance(), 0).unwrap();
+    if provision {
+        journal
+            .initialize_lifecycle_inbox(
+                fixture::config(),
+                fixture::source_limits(),
+                &mut NeverCrash,
+            )
+            .unwrap();
+    }
+    let app_config = ApplicationConfig {
+        public_ipv4_enabled: false,
+        limits: sandproof_controller_service::AdmissionLimits {
+            max_active_global: 64,
+            max_active_per_tenant: 64,
+            max_disk_bytes_global: reserve + 2 * 1024 * 1024,
+            max_disk_bytes_per_tenant: 2 * 1024 * 1024,
+            cleanup_reserve_bytes: reserve,
+            max_timeout_secs: 300,
+            max_lifetime_secs: 300,
+            startup_timeout_secs: 300,
+        },
+        disk_bytes: 4096,
+        file_policy_digest: core::PolicyDigest(1),
+        cpu_count: 1,
+        memory_mb: 128,
+        disk_size_mb: 1,
+        envd_version: "fixed-envd".into(),
+        domain: "example.invalid".into(),
+    };
+    ControllerApplication::new(
+        journal,
+        CrashRecoveryHost {
+            base: TestHost(base_state),
+            capture: capture_state,
+        },
+        app_config,
+    )
+    .with_clock(Arc::new(TestClock(AtomicI64::new(10))))
+}
+
+fn prepare_crash_unload(
+    app: &ControllerApplication<CrashRecoveryHost>,
+    base_state: &Mutex<State>,
+    create: &AcceptedLifecycleIntent,
+) -> AcceptedLifecycleIntent {
+    let context = fixture::context();
+    let mut unload = create.clone();
+    unload.accepted_version = 2;
+    unload.request.binding.expected = ExpectedSession::Version(1);
+    unload.request.binding.key.sequence = 2.try_into().unwrap();
+    unload.request.operation = LifecycleOperation::Unload {
+        source_incarnation: 101.try_into().unwrap(),
+        capture: 1.try_into().unwrap(),
+    };
+    app.record_lifecycle_intent(&unload, &context).unwrap();
+    let question = app
+        .prepare_lifecycle_source_work(&unload, &context)
+        .unwrap();
+    base_state.lock().unwrap().source_probe = Some(Box::new(|r| {
+        Ok(RawSourceObservation {
+            work_binding: r.work_binding,
+            resource: r.resource.clone(),
+            source: r.source.clone(),
+            configuration: br#"{"vcpu_count":1}"#.to_vec(),
+            executable_sha256: [11; 32],
+            kernel_sha256: [12; 32],
+            kernel_bytes: 100,
+            disk_bytes: 4096,
+        })
+    }));
+    let source = app
+        .observe_lifecycle_source_work(&question.work, &context)
+        .unwrap();
+    base_state.lock().unwrap().full_proposal = Some(FullCaptureWorkRequest {
+        pause: source.work.pause_request().unwrap(),
+        compatibility: VmCompatibility {
+            snapshot_format: 1,
+            tool: ContentDigest::from_sha256([1; 32]),
+            cpu: ContentDigest::from_sha256([2; 32]),
+            devices: ContentDigest::from_sha256([3; 32]),
+            image_configuration: ContentDigest::from_sha256([4; 32]),
+            writable_drives: vec![WritableDrive {
+                drive_id: "rootfs".try_into().unwrap(),
+                jail_relative_path: "rootfs.ext4".into(),
+            }],
+        },
+        state_bytes: 4096,
+        memory_bytes: 4096,
+        disk_bytes: 4096,
+        api_timeout_ms: 1000,
+        worker_timeout_ms: 1000,
+    });
+    unload
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "exhaustive truth-table test")]
+fn reconcile_dispatched_post_commit_action_exhaustive_matrix() {
+    use super::execution::{DispatchedRecoveryAction, reconcile_dispatched_post_commit_action};
+
+    let s = core::SandboxId(1);
+    let e: core::Epoch = 1;
+    let g: core::Generation = 1;
+    let vm = core::VmId(1);
+    let slot = core::NetSlotId(1);
+    let fs = core::FsId(1);
+    let snap = core::SnapshotId(1);
+    let fp = core::FilePolicyRef {
+        digest: core::PolicyDigest(1),
+    };
+    let manifest = core::SnapshotManifestRef {
+        digest: core::ManifestDigest(1),
+    };
+    let commands = [
+        core::Command::InstallFence {
+            sandbox: s,
+            epoch: e,
+            terminal: false,
+        },
+        core::Command::PrepareVm {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+            slot,
+            source: None,
+        },
+        core::Command::ConfigureNetwork {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+            slot,
+            policy: core::NetworkPolicy::DenyAll,
+        },
+        core::Command::ActivateVm {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+        },
+        core::Command::FreezeVm {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+        },
+        core::Command::ApplyFilePolicy {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            workspace: fs,
+            policy: fp,
+        },
+        core::Command::SealSnapshot {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+            workspace: fs,
+            snapshot: snap,
+            manifest,
+        },
+        core::Command::CommitSnapshot {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            snapshot: snap,
+            manifest,
+        },
+        core::Command::StopVm {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+        },
+        core::Command::AbortPrepare {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+            slot,
+        },
+        core::Command::CleanupVm {
+            sandbox: s,
+            generation: g,
+            vm,
+        },
+        core::Command::CleanupSlot {
+            sandbox: s,
+            generation: g,
+            slot,
+        },
+    ];
+    let statuses = [
+        None,
+        Some(core::EffectStatus::Committed),
+        Some(core::EffectStatus::Dispatched),
+        Some(core::EffectStatus::OutcomeUnknown),
+        Some(core::EffectStatus::Acknowledged(
+            core::EffectOutcome::Succeeded(core::ResultDigest(1)),
+        )),
+    ];
+    let phases = [
+        core::Phase::Starting,
+        core::Phase::Running,
+        core::Phase::Pausing,
+        core::Phase::Paused,
+        core::Phase::Revoking,
+        core::Phase::Destroyed,
+    ];
+    let commits = [
+        None,
+        Some(core::capture::CaptureCommit::NotRegistered),
+        Some(core::capture::CaptureCommit::Unknown),
+        Some(core::capture::CaptureCommit::Registered),
+    ];
+
+    for cmd in &commands {
+        for &status in &statuses {
+            for &phase in &phases {
+                for terminal in [false, true] {
+                    for &commit in &commits {
+                        for has_committed in [false, true] {
+                            for capture_matched in [false, true] {
+                                for terminal_matched in [false, true] {
+                                    let actual = reconcile_dispatched_post_commit_action(
+                                        cmd,
+                                        status,
+                                        phase,
+                                        terminal,
+                                        commit,
+                                        has_committed,
+                                        capture_matched,
+                                        terminal_matched,
+                                    );
+                                    let uncertain = matches!(
+                                        status,
+                                        Some(
+                                            core::EffectStatus::Dispatched
+                                                | core::EffectStatus::OutcomeUnknown
+                                        )
+                                    );
+                                    let expected = if !uncertain {
+                                        DispatchedRecoveryAction::Reject
+                                    } else if terminal {
+                                        if matches!(
+                                            phase,
+                                            core::Phase::Revoking | core::Phase::Destroyed
+                                        ) && terminal_matched
+                                            && matches!(
+                                                cmd,
+                                                core::Command::CleanupVm { .. }
+                                                    | core::Command::CleanupSlot { .. }
+                                            )
+                                        {
+                                            DispatchedRecoveryAction::ResumeTerminalCleanup
+                                        } else {
+                                            DispatchedRecoveryAction::Reject
+                                        }
+                                    } else if matches!(
+                                        commit,
+                                        Some(core::capture::CaptureCommit::Registered)
+                                    ) && has_committed
+                                        && capture_matched
+                                        && ((matches!(cmd, core::Command::StopVm { .. })
+                                            && phase == core::Phase::Pausing)
+                                            || (matches!(
+                                                cmd,
+                                                core::Command::CleanupVm { .. }
+                                                    | core::Command::CleanupSlot { .. }
+                                            ) && phase == core::Phase::Paused))
+                                    {
+                                        DispatchedRecoveryAction::ResumePostCommitUnload
+                                    } else {
+                                        DispatchedRecoveryAction::Reject
+                                    };
+                                    assert_eq!(actual, expected);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn mid_pause_dispatched_cleanup_vm_crash_reopens_and_completes_unload() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base_state = running_state();
+    let capture_state = Arc::new(Mutex::new(CrashCaptureState {
+        crash_target: Some(CrashInjectionTarget::PostCommitCleanupVm),
+        ..CrashCaptureState::default()
+    }));
+    let context = fixture::context();
+    let create = fixture::request();
+    let unload;
+    {
+        let app = open_crash_recovery_app(
+            &db,
+            Arc::clone(&base_state),
+            Arc::clone(&capture_state),
+            true,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        app.advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+        unload = prepare_crash_unload(&app, &base_state, &create);
+
+        // Simulate SIGKILL right after CleanupVm is claimed (Dispatched) and before
+        // jailer chroot / netns cleanup finishes.
+        let progressed = app
+            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+            .unwrap();
+        assert!(!progressed, "CleanupVm crash must leave turn incomplete");
+        assert!(
+            !capture_state.lock().unwrap().physical_vm_cleaned,
+            "simulated crash must happen before physical VM cleanup finishes"
+        );
+    }
+
+    // Reopen fresh ControllerApplication from the persisted SQLite DB.
+    let reopened = open_crash_recovery_app(
+        &db,
+        Arc::clone(&base_state),
+        Arc::clone(&capture_state),
+        false,
+    );
+    {
+        let inner = reopened.inner.lock().unwrap();
+        let uncertain = inner.journal.uncertain_actions().unwrap();
+        assert_eq!(uncertain.len(), 1);
+        assert!(matches!(
+            uncertain[0].command.command(),
+            core::Command::CleanupVm { .. }
+        ));
+    }
+
+    let progressed = reopened
+        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+        .unwrap();
+    assert!(
+        progressed,
+        "reopened host must recover dispatched CleanupVm"
+    );
+
+    {
+        let st = capture_state.lock().unwrap();
+        assert!(
+            st.observed_capture_none_count >= 1,
+            "initial read-only observe_capture_action must return None before resuming CleanupVm"
+        );
+        assert!(st.physical_vm_cleaned);
+        assert!(st.physical_slot_closed);
+        assert!(st.lifecycle_slot_released);
+    }
+    {
+        let inner = reopened.inner.lock().unwrap();
+        assert!(
+            inner.journal.uncertain_actions().unwrap().is_empty(),
+            "all dispatched outbox actions must be settled after recovery"
+        );
+        assert!(
+            inner
+                .journal
+                .host_slot_inventory()
+                .unwrap()
+                .iter()
+                .all(|(_, phase)| *phase == core::maintenance::slots::HostSlotPhase::Free),
+            "host_slot must be released to Free"
+        );
+    }
+    assert!(
+        reopened
+            .lifecycle_pending_unloads(&unload.request.binding.node)
+            .unwrap()
+            .is_empty(),
+        "completed Unload must no longer appear in lifecycle_pending_unloads"
+    );
+    let obs = reopened
+        .observe_lifecycle_unloaded(&unload, &context)
+        .unwrap();
+    assert!(
+        obs.outcome.unloaded().is_some(),
+        "Unload must reach UnloadOutcome::Unloaded, got {:?}",
+        obs.outcome
+    );
+}
+
+#[test]
+fn mid_pause_dispatched_post_commit_stop_vm_crash_reopens_and_completes_unload() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base_state = running_state();
+    let capture_state = Arc::new(Mutex::new(CrashCaptureState {
+        crash_target: Some(CrashInjectionTarget::PostCommitStopVm),
+        ..CrashCaptureState::default()
+    }));
+    let context = fixture::context();
+    let create = fixture::request();
+    let unload;
+    {
+        let app = open_crash_recovery_app(
+            &db,
+            Arc::clone(&base_state),
+            Arc::clone(&capture_state),
+            true,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        app.advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+        unload = prepare_crash_unload(&app, &base_state, &create);
+
+        // Simulate SIGKILL right after CommitSnapshot succeeded and StopVm was Dispatched.
+        let progressed = app
+            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+            .unwrap();
+        assert!(!progressed);
+        assert!(capture_state.lock().unwrap().physical_committed);
+        assert!(!capture_state.lock().unwrap().physical_vm_stopped);
+    }
+
+    let reopened = open_crash_recovery_app(
+        &db,
+        Arc::clone(&base_state),
+        Arc::clone(&capture_state),
+        false,
+    );
+    {
+        let inner = reopened.inner.lock().unwrap();
+        let uncertain = inner.journal.uncertain_actions().unwrap();
+        assert_eq!(uncertain.len(), 1);
+        assert!(matches!(
+            uncertain[0].command.command(),
+            core::Command::StopVm { .. }
+        ));
+    }
+
+    let progressed = reopened
+        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+        .unwrap();
+    assert!(
+        progressed,
+        "reopened host must recover post-commit dispatched StopVm"
+    );
+
+    {
+        let st = capture_state.lock().unwrap();
+        assert!(st.observed_capture_none_count >= 1);
+        assert!(st.physical_vm_stopped);
+        assert!(st.physical_vm_cleaned);
+        assert!(st.physical_slot_closed);
+        assert!(st.lifecycle_slot_released);
+    }
+    let obs = reopened
+        .observe_lifecycle_unloaded(&unload, &context)
+        .unwrap();
+    assert!(
+        obs.outcome.unloaded().is_some(),
+        "post-commit StopVm crash recovery must complete Unload, got {:?}",
+        obs.outcome
+    );
+}
+
+#[test]
+fn mid_pause_dispatched_pre_commit_freeze_vm_is_never_reexecuted_on_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base_state = running_state();
+    let capture_state = Arc::new(Mutex::new(CrashCaptureState {
+        crash_target: Some(CrashInjectionTarget::FreezeVm),
+        ..CrashCaptureState::default()
+    }));
+    let context = fixture::context();
+    let create = fixture::request();
+    let unload;
+    {
+        let app = open_crash_recovery_app(
+            &db,
+            Arc::clone(&base_state),
+            Arc::clone(&capture_state),
+            true,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        app.advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+        unload = prepare_crash_unload(&app, &base_state, &create);
+        let progressed = app
+            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+            .unwrap();
+        assert!(!progressed);
+    }
+
+    capture_state
+        .lock()
+        .unwrap()
+        .executed_capture_commands
+        .clear();
+    let reopened = open_crash_recovery_app(
+        &db,
+        Arc::clone(&base_state),
+        Arc::clone(&capture_state),
+        false,
+    );
+    let result = reopened.advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node);
+    assert_eq!(
+        result,
+        Err(ApplicationError::OutcomeUnknown),
+        "unresolved pre-commit FreezeVm must stay blocked with OutcomeUnknown"
+    );
+    assert!(
+        capture_state
+            .lock()
+            .unwrap()
+            .executed_capture_commands
+            .is_empty(),
+        "pre-commit FreezeVm must NEVER be re-executed by reconcile_current_actions"
+    );
+    assert_eq!(
+        reopened
+            .inner
+            .lock()
+            .unwrap()
+            .journal
+            .uncertain_actions()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn terminal_destroy_dispatched_cleanup_vm_and_cleanup_slot_reopen_and_release_slot() {
+    for target in [
+        CrashInjectionTarget::TerminalCleanupVm,
+        CrashInjectionTarget::TerminalCleanupSlot,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("controller.db");
+        let base_state = running_state();
+        let capture_state = Arc::new(Mutex::new(CrashCaptureState {
+            crash_target: Some(target),
+            ..CrashCaptureState::default()
+        }));
+        let context = fixture::context();
+        let create = fixture::request();
+        let mut destroy = create.clone();
+        destroy.accepted_version = 2;
+        destroy.request.binding.expected = ExpectedSession::Version(1);
+        destroy.request.binding.key.sequence = 2.try_into().unwrap();
+        destroy.request.operation = LifecycleOperation::Destroy {};
+        let sandbox;
+        {
+            let app = open_crash_recovery_app(
+                &db,
+                Arc::clone(&base_state),
+                Arc::clone(&capture_state),
+                true,
+            );
+            app.record_lifecycle_intent(&create, &context).unwrap();
+            app.establish_lifecycle_host_epoch().unwrap();
+            sandbox = app
+                .advance_lifecycle_create_with_verification(
+                    &create,
+                    &context,
+                    Some(fixture::fixture::template()),
+                    fixture::fixture::compute(),
+                    None,
+                )
+                .unwrap()
+                .local
+                .unwrap()
+                .sandbox;
+            app.record_lifecycle_intent(&destroy, &context).unwrap();
+            let progressed = app.advance_current_workflow(sandbox).unwrap();
+            assert!(!progressed, "crash on {target:?} must pause workflow");
+        }
+
+        let reopened = open_crash_recovery_app(
+            &db,
+            Arc::clone(&base_state),
+            Arc::clone(&capture_state),
+            false,
+        );
+        let progressed = reopened.advance_current_workflow(sandbox).unwrap();
+        assert!(
+            progressed,
+            "reopened host must resume terminal {target:?} and release slot"
+        );
+        assert!(
+            reopened
+                .lifecycle_destroy_cleaned(&destroy, &context)
+                .unwrap(),
+            "terminal {target:?} recovery must reach Destroy Cleaned"
+        );
+        {
+            let st = capture_state.lock().unwrap();
+            assert!(st.physical_vm_cleaned);
+            assert!(st.physical_slot_closed);
+            match target {
+                CrashInjectionTarget::TerminalCleanupVm => {
+                    assert!(st.reclaimed_terminal_cleanups >= 1);
+                }
+                CrashInjectionTarget::TerminalCleanupSlot => {
+                    assert!(st.executed_terminal_slots >= 1);
+                }
+                _ => unreachable!(),
+            }
+        }
+        assert!(
+            reopened
+                .inner
+                .lock()
+                .unwrap()
+                .journal
+                .host_slot_inventory()
+                .unwrap()
+                .iter()
+                .all(|(_, phase)| *phase == core::maintenance::slots::HostSlotPhase::Free),
+            "host_slot must be released to Free after terminal {target:?} recovery"
+        );
+    }
+}

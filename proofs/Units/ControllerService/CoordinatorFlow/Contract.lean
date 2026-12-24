@@ -174,4 +174,47 @@ def PermitsWorkflowResourceReclaimedIff : Prop :=
            all_vms_reclaimed = true ∧
            all_slots_closed_and_reclaimed = true)))
 
+/-- Exact exhaustive 3-way classification of `reconcile_dispatched_post_commit_action`:
+- `ResumePostCommitUnload` iff `status ∈ {Dispatched, OutcomeUnknown}`, `sandbox_terminal = false`,
+  `capture_commit = some Registered`, `has_committed_expectation = true`,
+  `capture_action_matched = true`, and either `(StopVm ∧ phase = Pausing)` or
+  `((CleanupVm ∨ CleanupSlot) ∧ phase = Paused)`;
+- `ResumeTerminalCleanup` iff `status ∈ {Dispatched, OutcomeUnknown}`, `sandbox_terminal = true`,
+  `phase ∈ {Revoking, Destroyed}`, `terminal_cleanup_matched = true`, and
+  `cmd ∈ {CleanupVm, CleanupSlot}`;
+- `Reject` in every other case (strictly forbidding pre-commit `StopVm`, `FreezeVm`,
+  `SealSnapshot`, `CommitSnapshot`, and all startup/fence commands). -/
+@[qedup.spec id := "reconcile_dispatched_post_commit_action_exhaustive", root := "sandproof_controller_service::application::coordinator::execution::reconcile_dispatched_post_commit_action"]
+def ReconcileDispatchedPostCommitActionExhaustive : Prop :=
+  ∀ (cmd : Command) (status : Option EffectStatus) (phase : Phase) (sandbox_terminal : Bool)
+    (capture_commit : Option sandbox_controller_core.capture.CaptureCommit)
+    (has_committed_expectation capture_action_matched terminal_cleanup_matched : Bool),
+    let uncertain :=
+      status = some EffectStatus.Dispatched ∨ status = some EffectStatus.OutcomeUnknown
+    let is_stop := ∃ s e g v, cmd = Command.StopVm s e g v
+    let is_cleanup :=
+      (∃ s g v, cmd = Command.CleanupVm s g v) ∨ (∃ s g sl, cmd = Command.CleanupSlot s g sl)
+    let post_commit_ok :=
+      uncertain ∧
+      sandbox_terminal = false ∧
+      capture_commit = some sandbox_controller_core.capture.CaptureCommit.Registered ∧
+      has_committed_expectation = true ∧
+      capture_action_matched = true ∧
+      ((is_stop ∧ phase = Phase.Pausing) ∨ (is_cleanup ∧ phase = Phase.Paused))
+    let terminal_ok :=
+      uncertain ∧
+      sandbox_terminal = true ∧
+      (phase = Phase.Revoking ∨ phase = Phase.Destroyed) ∧
+      terminal_cleanup_matched = true ∧
+      is_cleanup
+    (reconcile_dispatched_post_commit_action cmd status phase sandbox_terminal capture_commit
+        has_committed_expectation capture_action_matched terminal_cleanup_matched =
+        ok DispatchedRecoveryAction.ResumePostCommitUnload ↔ post_commit_ok) ∧
+    (reconcile_dispatched_post_commit_action cmd status phase sandbox_terminal capture_commit
+        has_committed_expectation capture_action_matched terminal_cleanup_matched =
+        ok DispatchedRecoveryAction.ResumeTerminalCleanup ↔ terminal_ok) ∧
+    (reconcile_dispatched_post_commit_action cmd status phase sandbox_terminal capture_commit
+        has_committed_expectation capture_action_matched terminal_cleanup_matched =
+        ok DispatchedRecoveryAction.Reject ↔ (¬post_commit_ok ∧ ¬terminal_ok))
+
 end Proofs.Units.ControllerService.CoordinatorFlow
