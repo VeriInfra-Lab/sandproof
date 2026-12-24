@@ -17,7 +17,7 @@ import tempfile
 import time
 
 
-REPOSITORY = 'VeriInfra-Lab/sandproof'
+REPOSITORY = 'VeriInfra-Lab/verinest'
 URL = 'https://github.com/' + REPOSITORY + '.git'
 SETTINGS = Path('/etc/sandproof-ci/source-cache.json')
 CACHE = Path('/var/lib/sandproof-ci/source-cache')

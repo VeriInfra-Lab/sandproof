@@ -16,7 +16,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-REPOSITORY = 'VeriInfra-Lab/sandproof'
+REPOSITORY = 'VeriInfra-Lab/verinest'
 ACTIONS_APP_ID = 15368
 MAX_FILE_PAGES = 3
 PER_PAGE = 100
