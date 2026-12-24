@@ -589,22 +589,76 @@ impl ControllerJournal {
         let Some(resource) = world.vm_record(*vm) else {
             return Ok(false);
         };
-        Ok(
-            matches!(record.phase, core::Phase::Revoking | core::Phase::Destroyed)
-                && matches!(
-                    operation.kind,
-                    core::OperationKind::Create | core::OperationKind::Kill
-                )
-                && action.identity.owner == identity::owner_id(record.owner)?
-                && action.identity.sandbox == identity::sandbox_id(&self.namespace, *sandbox)?
-                && action.identity.operation == identity::operation_id(&self.namespace, key)?
-                && action.identity.epoch == record.epoch
-                && action.identity.generation == *generation
-                && plan.generation == *generation
-                && plan.stop_vms.contains(vm)
-                && resource.sandbox == *sandbox
-                && resource.generation == *generation,
-        )
+        Ok(record.terminal
+            && matches!(record.phase, core::Phase::Revoking | core::Phase::Destroyed)
+            && matches!(
+                operation.kind,
+                core::OperationKind::Create
+                    | core::OperationKind::Resume
+                    | core::OperationKind::Kill
+            )
+            && action.identity.owner == identity::owner_id(record.owner)?
+            && action.identity.sandbox == identity::sandbox_id(&self.namespace, *sandbox)?
+            && action.identity.operation == identity::operation_id(&self.namespace, key)?
+            && action.identity.epoch == record.epoch
+            && action.identity.generation == *generation
+            && plan.generation == *generation
+            && plan.stop_vms.contains(vm)
+            && resource.sandbox == *sandbox
+            && resource.generation == *generation)
+    }
+
+    /// A slot cleanup can be resumed only for the current terminal workflow's
+    /// exact planned network slot. Physical absence checks remain the host
+    /// adapter's responsibility.
+    /// # Errors
+    /// Rejects an invalid projected operation identity.
+    pub fn matches_current_slot_cleanup(
+        &self,
+        world: &core::World,
+        action: &WorkAction<core::EffectId>,
+    ) -> Result<bool, JournalError> {
+        let core::Command::CleanupSlot {
+            sandbox,
+            generation,
+            slot,
+        } = action.command.command()
+        else {
+            return Ok(false);
+        };
+        let Some(record) = world.sandbox_record(*sandbox) else {
+            return Ok(false);
+        };
+        let Some(operation) = record.current_operation else {
+            return Ok(false);
+        };
+        let key = core::OperationKey {
+            sandbox: *sandbox,
+            operation: operation.id,
+        };
+        let Some(plan) = world.operation_plan(key) else {
+            return Ok(false);
+        };
+        let Some(resource) = world.slot_record(*slot) else {
+            return Ok(false);
+        };
+        Ok(record.terminal
+            && matches!(record.phase, core::Phase::Revoking | core::Phase::Destroyed)
+            && matches!(
+                operation.kind,
+                core::OperationKind::Create
+                    | core::OperationKind::Resume
+                    | core::OperationKind::Kill
+            )
+            && action.identity.owner == identity::owner_id(record.owner)?
+            && action.identity.sandbox == identity::sandbox_id(&self.namespace, *sandbox)?
+            && action.identity.operation == identity::operation_id(&self.namespace, key)?
+            && action.identity.epoch == record.epoch
+            && action.identity.generation == *generation
+            && plan.generation == *generation
+            && plan.close_slots.contains(slot)
+            && resource.sandbox == *sandbox
+            && resource.generation == *generation)
     }
 
     /// Initialize a fresh complete store, or recover its current checkpoint and tail.

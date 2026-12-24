@@ -440,7 +440,10 @@ impl<H: ControllerHost> ControllerApplication<H> {
                     Some(receipt) => Some(receipt),
                     None => match self.continue_restore_activation(host, &action)? {
                         Some(receipt) => Some(receipt),
-                        None => self.continue_current_terminal_stop(host, &action)?,
+                        None => match self.continue_current_terminal_stop(host, &action)? {
+                            Some(receipt) => Some(receipt),
+                            None => self.continue_dispatched_post_commit_action(host, &action)?,
+                        },
                     },
                 },
             };
@@ -455,6 +458,107 @@ impl<H: ControllerHost> ControllerApplication<H> {
             }
         }
         Ok(())
+    }
+
+    // ActiveSandbox still owns this turn. Reuse the existing pure decision
+    // guard and idempotent physical providers; only a subsequent real
+    // observation settles the old outbox claim.
+    fn continue_dispatched_post_commit_action(
+        &self,
+        host: &H,
+        action: &sandproof_protocol::WorkAction<core::EffectId>,
+    ) -> Result<Option<sandproof_protocol::WorkReceipt<H::Evidence>>, ApplicationError> {
+        let (decision, capture_ctx) = {
+            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let world = inner.journal.world().map_err(map_journal)?;
+            let command = action.command.command();
+            let sandbox = command.sandbox();
+            let Some(record) = world.sandbox_record(sandbox) else {
+                return Ok(None);
+            };
+            let effect_status = world.effect_status(&action.command);
+            let capture_commit = record
+                .current_operation
+                .and_then(|op| {
+                    world.operation_plan(core::OperationKey {
+                        sandbox,
+                        operation: op.id,
+                    })
+                })
+                .and_then(|plan| plan.capture)
+                .map(core::capture::CaptureHandoff::commit);
+            let capture_record = inner
+                .journal
+                .lifecycle_capture_action_record(action)
+                .map_err(map_journal)?
+                .filter(|src| super::lifecycle_unload::capture_action_matches(&world, src, action));
+            let committed = match &capture_record {
+                Some(src) => inner
+                    .journal
+                    .committed_capture_expectation(&src.work)
+                    .map_err(map_journal)?,
+                None => None,
+            };
+            let terminal_cleanup_matched = match command {
+                core::Command::CleanupVm { .. } => inner
+                    .journal
+                    .matches_current_cleanup(&world, action)
+                    .map_err(map_journal)?,
+                core::Command::CleanupSlot { .. } => inner
+                    .journal
+                    .matches_current_slot_cleanup(&world, action)
+                    .map_err(map_journal)?,
+                _ => false,
+            };
+            let decision = reconcile_dispatched_post_commit_action(
+                command,
+                effect_status,
+                record.phase,
+                record.terminal,
+                capture_commit,
+                committed.is_some(),
+                capture_record.is_some(),
+                terminal_cleanup_matched,
+            );
+            let ctx = match (capture_record, committed) {
+                (Some(src), Some(expected)) => Some((src, expected)),
+                _ => None,
+            };
+            (decision, ctx)
+        };
+        match decision {
+            DispatchedRecoveryAction::Reject => Ok(None),
+            DispatchedRecoveryAction::ResumePostCommitUnload => {
+                let Some((src_record, expected)) = capture_ctx else {
+                    return Ok(None);
+                };
+                let full = src_record
+                    .full_capture()
+                    .ok_or(ApplicationError::OutcomeUnknown)?;
+                let _ = host
+                    .execute_lifecycle_capture_action(
+                        action,
+                        full,
+                        src_record.work.requirement(),
+                        src_record.capture_worker(),
+                        Some(&expected),
+                    )
+                    .map_err(|_| ApplicationError::Busy)?;
+                self.observe_capture_action(host, action)
+            }
+            DispatchedRecoveryAction::ResumeTerminalCleanup => {
+                match action.command.command() {
+                    core::Command::CleanupVm { .. } => {
+                        host.reclaim_incomplete_cleanup(action)?;
+                    }
+                    core::Command::CleanupSlot { .. } => {
+                        let _ = host.execute(action).map_err(|_| ApplicationError::Busy)?;
+                    }
+                    _ => return Ok(None),
+                }
+                Ok(host.observe(action))
+            }
+        }
     }
 
     // ActiveSandbox still owns this turn. Reuse the existing current-stop
@@ -632,6 +736,78 @@ impl<H: ControllerHost> ControllerApplication<H> {
         inner.original_data_drains.remove(&sandbox.0);
         inner.branch_data_pins.remove(&sandbox.0);
         Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchedRecoveryAction {
+    Reject,
+    ResumePostCommitUnload,
+    ResumeTerminalCleanup,
+}
+
+/// Pure crash-recovery decision guard for an uncertain (`Dispatched` or
+/// `OutcomeUnknown`) action whose initial read-only observation returned `None`.
+///
+/// Permits resuming idempotent execution ONLY when:
+/// - `effect_status` is `Some(EffectStatus::Dispatched | EffectStatus::OutcomeUnknown)`;
+/// - **Post-commit Unload (`ResumePostCommitUnload`)**: non-terminal sandbox,
+///   `capture_commit == Some(CaptureCommit::Registered)`, `has_committed_expectation`,
+///   `capture_action_matched`, and either `StopVm` in `Phase::Pausing` OR
+///   `CleanupVm` / `CleanupSlot` in `Phase::Paused`;
+/// - **Terminal cleanup (`ResumeTerminalCleanup`)**: terminal sandbox in
+///   `Phase::Revoking | Phase::Destroyed`, `terminal_cleanup_matched`, and
+///   `CleanupVm` / `CleanupSlot`.
+///
+/// Strictly forbids `StopVm` before `CaptureCommit::Registered` as well as
+/// `FreezeVm`, `SealSnapshot`, `CommitSnapshot`, and all startup/fence commands.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub(crate) fn reconcile_dispatched_post_commit_action(
+    command: &core::Command,
+    effect_status: Option<core::EffectStatus>,
+    phase: core::Phase,
+    sandbox_terminal: bool,
+    capture_commit: Option<core::capture::CaptureCommit>,
+    has_committed_expectation: bool,
+    capture_action_matched: bool,
+    terminal_cleanup_matched: bool,
+) -> DispatchedRecoveryAction {
+    if !matches!(
+        effect_status,
+        Some(core::EffectStatus::Dispatched | core::EffectStatus::OutcomeUnknown)
+    ) {
+        return DispatchedRecoveryAction::Reject;
+    }
+    if sandbox_terminal {
+        if matches!(phase, core::Phase::Revoking | core::Phase::Destroyed)
+            && terminal_cleanup_matched
+            && matches!(
+                command,
+                core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. }
+            )
+        {
+            return DispatchedRecoveryAction::ResumeTerminalCleanup;
+        }
+        return DispatchedRecoveryAction::Reject;
+    }
+    if !matches!(
+        capture_commit,
+        Some(core::capture::CaptureCommit::Registered)
+    ) || !has_committed_expectation
+        || !capture_action_matched
+    {
+        return DispatchedRecoveryAction::Reject;
+    }
+    match command {
+        core::Command::StopVm { .. } if matches!(phase, core::Phase::Pausing) => {
+            DispatchedRecoveryAction::ResumePostCommitUnload
+        }
+        core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. }
+            if matches!(phase, core::Phase::Paused) =>
+        {
+            DispatchedRecoveryAction::ResumePostCommitUnload
+        }
+        _ => DispatchedRecoveryAction::Reject,
     }
 }
 
