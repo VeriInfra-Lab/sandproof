@@ -238,6 +238,11 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
         self.max_work - self.work.available_permits() + 1 - self.cleanup.available_permits()
     }
 
+    #[must_use]
+    pub fn scan_count(&self) -> usize {
+        self.scan_cursor.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Advance only an already recorded request using original local workflows.
     /// No implicit reception, retries, template alias resolution or VM replacement.
     /// # Errors

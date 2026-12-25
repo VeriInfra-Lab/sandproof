@@ -14,24 +14,38 @@ pub(crate) use capture_copy::CaptureCopyGate;
 mod material_retirement;
 pub(super) use material_retirement::after_material_delete;
 
+#[cfg(debug_assertions)]
+fn matches_command_target(target: &str, command: &core::Command) -> bool {
+    match command {
+        core::Command::InstallFence {
+            terminal: false, ..
+        } => matches!(target, "open_fence" | "install_fence"),
+        core::Command::InstallFence { terminal: true, .. } => {
+            matches!(target, "terminal_fence" | "install_fence")
+        }
+        core::Command::PrepareVm { .. } => target == "prepare_vm",
+        core::Command::ConfigureNetwork { .. } => target == "configure_network",
+        core::Command::ActivateVm { .. } => target == "activate_vm",
+        core::Command::FreezeVm { .. } => target == "freeze_vm",
+        core::Command::ApplyFilePolicy { .. } => target == "apply_file_policy",
+        core::Command::SealSnapshot { .. } => target == "seal_snapshot",
+        core::Command::CommitSnapshot { .. } => target == "commit_snapshot",
+        core::Command::StopVm { .. } => target == "stop_vm",
+        core::Command::AbortPrepare { .. } => target == "abort_prepare",
+        core::Command::CleanupVm { .. } => target == "cleanup_vm",
+        core::Command::CleanupSlot { .. } => target == "cleanup_slot",
+    }
+}
+
 pub(super) fn before_execute(action: &WorkAction<core::EffectId>) {
     // Debug-only deterministic crash after the outbox dispatch claim,
     // before any host side effect. Recovery must not assume the
     // action was either executed or safely retryable.
     #[cfg(debug_assertions)]
     {
-        let target = std::env::var("SANDPROOF_TEST_EXIT_BEFORE_HOST_ACTION").ok();
-        if matches!(
-            (target.as_deref(), action.command.command()),
-            (
-                Some("open_fence"),
-                core::Command::InstallFence {
-                    terminal: false,
-                    ..
-                }
-            ) | (Some("stop_vm"), core::Command::StopVm { .. })
-                | (Some("activate_vm"), core::Command::ActivateVm { .. })
-        ) {
+        if let Ok(target) = std::env::var("SANDPROOF_TEST_EXIT_BEFORE_HOST_ACTION")
+            && matches_command_target(&target, action.command.command())
+        {
             std::process::exit(87);
         }
     }
@@ -75,25 +89,34 @@ pub(super) fn after_execute(
     if result
         .as_ref()
         .is_ok_and(|receipt| matches!(receipt.outcome, WorkOutcome::ObservedSuccess(_)))
+        && let Ok(target) = std::env::var("SANDPROOF_TEST_EXIT_AFTER_HOST_ACTION")
+        && matches_command_target(&target, action.command.command())
     {
-        let target = std::env::var("SANDPROOF_TEST_EXIT_AFTER_HOST_ACTION").ok();
-        let command = action.command.command();
-        if matches!(
-            (target.as_deref(), command),
-            (Some("prepare_vm"), core::Command::PrepareVm { .. })
-                | (Some("freeze_vm"), core::Command::FreezeVm { .. })
-                | (Some("seal_snapshot"), core::Command::SealSnapshot { .. })
-                | (
-                    Some("configure_network"),
-                    core::Command::ConfigureNetwork { .. }
-                )
-                | (Some("stop_vm"), core::Command::StopVm { .. })
-                | (Some("activate_vm"), core::Command::ActivateVm { .. })
-                | (Some("abort_prepare"), core::Command::AbortPrepare { .. })
-                | (Some("cleanup_vm"), core::Command::CleanupVm { .. })
-        ) {
-            std::process::exit(86);
-        }
+        std::process::exit(86);
+    }
+}
+
+pub(super) fn before_host_slot_release() {
+    #[cfg(debug_assertions)]
+    if let Ok(target) = std::env::var("SANDPROOF_TEST_EXIT_BEFORE_HOST_ACTION")
+        && matches!(
+            target.as_str(),
+            "host_slot_release" | "after_begin_host_slot_release"
+        )
+    {
+        std::process::exit(87);
+    }
+}
+
+pub(super) fn after_host_slot_release() {
+    #[cfg(debug_assertions)]
+    if let Ok(target) = std::env::var("SANDPROOF_TEST_EXIT_AFTER_HOST_ACTION")
+        && matches!(
+            target.as_str(),
+            "host_slot_release" | "before_confirm_host_slot_release"
+        )
+    {
+        std::process::exit(86);
     }
 }
 
