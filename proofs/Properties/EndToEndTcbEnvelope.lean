@@ -1,6 +1,7 @@
 import Qedup
 import Aeneas
 import Proofs.Models.LifecycleKernel
+import Proofs.Properties.CrossServiceLiveness.CrossServiceLiveness
 import Proofs.Properties.SystemCompositionV9
 import Proofs.Properties.SystemRefinement.Contract
 import Proofs.Contracts.HostExecution.ScContracts
@@ -67,6 +68,7 @@ namespace Proofs.Properties.EndToEndTcbEnvelope
 
 open Aeneas Aeneas.Std Result
 open Proofs.Models.LifecycleKernel
+open Proofs.Properties.CrossServiceLiveness
 open Proofs.Properties.SystemCompositionV9
 open Proofs.Properties.SystemRefinement
 open Proofs.Contracts.HostExecution
@@ -912,6 +914,7 @@ pure external OS/VMM/DB/crypto primitive contracts (10 Mode 1 + 2 Mode 2, 0 Rust
 @[qedup.property id := "v9_end_to_end_with_tcb_boundaries",
   uses := [
     "prop:system_composition_v9#v9_system_composition_master",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master",
     "prop:system_refinement#v9_refinement_abstraction_sound",
     "prop:system_refinement#v9_refinement_core_step_simulates_kernel",
     "unit:controller_core::state_machine#handle_publish_paused_contract",
@@ -938,7 +941,7 @@ def V9EndToEndWithTcbBoundaries : Prop :=
       [Mode2NamespaceIsolationContract canAccessFs canSignalPid]
     {writeBranch : B → Nat → Nat → B} {readBranch : B → Nat → Nat}
       [Mode2BtrfsSubvolumeIsolationContract B writeBranch readBranch],
-    V9SystemCompositionMaster ∧
+    (V9SystemCompositionMaster ∧ CrossServiceLivenessMaster) ∧
     (∀ (tw tw' : ConcreteTcbWorld W),
       ConcreteTcbInv sealedDigestRel activated redisDurable holdsLease sqlitePersisted tw →
       ConcreteTcbStep
@@ -994,7 +997,7 @@ theorem v9_end_to_end_with_tcb_boundaries_ok : V9EndToEndWithTcbBoundaries := by
     deleteMaterial _ activated _ cas _ redisCommitted redisDurable _
     holdsLease _ sqliteCommit sqlitePersisted _ canAccessFs canSignalPid hNs
     writeBranch readBranch hBtrfs
-  refine ⟨v9_system_composition_master_ok, ?_, ?_, ?_, ?_⟩
+  refine ⟨⟨v9_system_composition_master_ok, cross_service_liveness_master_ok⟩, ?_, ?_, ?_, ?_⟩
   · intro tw tw' hInv hStep
     exact concreteTcbStep_preserves_and_simulates hInv hStep
   · intro tw₀ tw hInv₀ hStar
@@ -3284,6 +3287,7 @@ confirming `ConcreteTcbInv` and `KernelSafe` at the terminal settled state. -/
 @[qedup.property id := "v9_end_to_end_reachability_witness",
   uses := [
     "prop:system_composition_v9#v9_system_composition_master",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master",
     "prop:system_refinement#v9_refinement_abstraction_sound",
     "prop:system_refinement#v9_refinement_core_step_simulates_kernel",
     "unit:center_core::transitions#unload_outcome_lifetime_valid_unloaded_iff",
