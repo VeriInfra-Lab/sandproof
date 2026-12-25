@@ -428,3 +428,155 @@ fn reopening_with_a_local_credential_fault_preserves_the_original_unknown_occupa
     assert_eq!(journal.host_slot_inventory().unwrap(), slots);
     assert_eq!(journal.uncertain_actions().unwrap(), unknown);
 }
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "end-to-end reopen regression test")]
+fn startup_launch_options_includes_releasing_durable_slot_while_physical_is_occupied() {
+    use HostSlotPhase::{Free, Occupied, Releasing};
+    use sandproof_controller_service::{HostEvidence, NeverCrash, finish_admitted_create, kill};
+    use sandproof_protocol::{ResourceEvidence, ResourceRef, WorkOutcome, WorkReceipt};
+
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct TestEvidence {
+        resource: ResourceRef,
+        command: core::Command,
+    }
+    impl ResourceEvidence for TestEvidence {
+        fn resource(&self) -> &ResourceRef {
+            &self.resource
+        }
+    }
+    impl HostEvidence for TestEvidence {
+        fn validates(&self, command: &core::Command) -> bool {
+            &self.command == command
+        }
+    }
+    let mut worker = |action: &WorkAction<core::EffectId>| -> Result<WorkReceipt<TestEvidence>, WorkerTransportError> {
+        Ok(WorkReceipt {
+            identity: action.identity.clone(),
+            outcome: WorkOutcome::ObservedSuccess(TestEvidence {
+                resource: action.identity.resource.clone(),
+                command: action.command.command().clone(),
+            }),
+        })
+    };
+
+    // 1. Exhaustive truth table for pure guard `host_slot_requires_launch_options`.
+    for durable in [Occupied, Releasing, Free] {
+        for observed in [None, Some(Occupied), Some(Releasing), Some(Free)] {
+            let expected =
+                matches!(durable, Occupied | Releasing) && matches!(observed, Some(Occupied));
+            assert_eq!(
+                host_slot_requires_launch_options(durable, observed),
+                expected,
+                "durable={durable:?} observed={observed:?}"
+            );
+        }
+    }
+
+    // 2. Real SQLite reopen crash scenario: durable committed `Releasing` via
+    //    `release_host_slot` (`BeginRelease`) before SIGKILL, while physical host
+    //    slot is still `Occupied` (`t = 5.40 s` mid-pause crash window).
+    let directory = credential_scratch();
+    let database = directory.0.join("releasing-restart.db");
+    let value = settings();
+    let config: NativeSettings = serde_json::from_value(value.clone()).unwrap();
+    let bounded = resolve(value);
+    let sandbox = core::SandboxId(1);
+    let slot_context = {
+        let mut journal = ControllerJournal::open_complete(
+            &database,
+            &config.namespace,
+            bounded.clone(),
+            config.maintenance.clone().unwrap(),
+            0,
+        )
+        .unwrap();
+        journal
+            .admit_create(
+                core::CreateRequest {
+                    actor: core::Actor::Tenant(core::TenantId(1)),
+                    owner: core::TenantId(1),
+                    sandbox,
+                    workspace: core::FsId(1),
+                    file_policy: core::FilePolicyRef {
+                        digest: core::PolicyDigest(1),
+                    },
+                    policy: core::NetworkPolicy::DenyAll,
+                    operation: core::OperationId(1),
+                },
+                0,
+                60,
+                1024,
+                application_config(&config, 1024).unwrap().limits,
+                &mut NeverCrash,
+            )
+            .unwrap();
+        finish_admitted_create(&mut journal, sandbox, core::OperationId(1), &mut worker).unwrap();
+        kill(
+            &mut journal,
+            core::KillRequest {
+                actor: core::Actor::Tenant(core::TenantId(1)),
+                sandbox,
+                operation: core::OperationId(2),
+            },
+            &mut worker,
+        )
+        .unwrap();
+        let (slot_context, phase) = journal.host_slot_inventory().unwrap()[0];
+        assert_eq!(phase, Occupied);
+        // Simulate SIGKILL right after durable `BeginRelease` commits and before
+        // physical host-slot release finishes.
+        assert!(
+            journal
+                .release_host_slot(
+                    slot_context,
+                    |_| Err(WorkerTransportError::ConnectionLost),
+                    &mut NeverCrash,
+                )
+                .is_err()
+        );
+        slot_context
+    };
+
+    // Reopen fresh journal from disk and verify cold-start audit + launch options.
+    let reopened = ControllerJournal::open_complete(
+        &database,
+        &config.namespace,
+        bounded,
+        config.maintenance.unwrap(),
+        1,
+    )
+    .unwrap();
+    let durable = reopened.host_slot_inventory().unwrap();
+    assert_eq!(durable, vec![(slot_context, Releasing)]);
+
+    let physical_occupied = vec![(slot_context, Occupied)];
+    audit_host_slot_contexts(&durable, &physical_occupied, |_| false).unwrap();
+
+    let launches = startup_launch_options(&durable, &physical_occupied, |id| {
+        Ok(reopened.create_options(id)?)
+    })
+    .unwrap();
+    assert_eq!(
+        launches.len(),
+        1,
+        "(durable=Releasing, physical=Occupied) must supply launch options to inventory_with_launch_options"
+    );
+    let (launch_context, launch_options) = launches.get(&sandbox).unwrap();
+    assert_eq!(*launch_context, slot_context);
+    assert_eq!(*launch_options, reopened.create_options(sandbox).unwrap());
+
+    // Once the physical host slot has moved to Releasing or Free, inventory_with
+    // skips it via `retiring`, so startup_launch_options must omit it without
+    // even querying create_options.
+    for physical_phase in [Releasing, Free] {
+        let observed = vec![(slot_context, physical_phase)];
+        audit_host_slot_contexts(&durable, &observed, |_| false).unwrap();
+        let launches = startup_launch_options(&durable, &observed, |_| {
+            panic!("retired/free physical slot must not query create_options")
+        })
+        .unwrap();
+        assert!(launches.is_empty());
+    }
+}

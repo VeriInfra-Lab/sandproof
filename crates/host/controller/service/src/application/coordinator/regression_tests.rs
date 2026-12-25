@@ -1232,6 +1232,7 @@ enum CrashInjectionTarget {
     FreezeVm,
     PostCommitStopVm,
     PostCommitCleanupVm,
+    PostBeginReleaseLifecycleSlot,
     TerminalCleanupVm,
     TerminalCleanupSlot,
 }
@@ -1547,6 +1548,13 @@ impl crate::application::HostSlots for CrashRecoveryHost {
         _source: &crate::capture::SourceObservationRequirement,
         _committed: &crate::capture::CommittedCaptureExpectation,
     ) -> Result<(), ApplicationError> {
+        {
+            let mut st = self.capture.lock().unwrap();
+            if st.crash_target == Some(CrashInjectionTarget::PostBeginReleaseLifecycleSlot) {
+                st.crash_target = None;
+                return Err(ApplicationError::Busy);
+            }
+        }
         self.base.release_host_slot(context)?;
         self.capture.lock().unwrap().lifecycle_slot_released = true;
         Ok(())
@@ -2335,4 +2343,114 @@ fn terminal_destroy_dispatched_cleanup_vm_and_cleanup_slot_reopen_and_release_sl
             "host_slot must be released to Free after terminal {target:?} recovery"
         );
     }
+}
+
+#[test]
+fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_and_frees_slot() {
+    use core::maintenance::slots::HostSlotPhase;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base_state = running_state();
+    let capture_state = Arc::new(Mutex::new(CrashCaptureState {
+        crash_target: Some(CrashInjectionTarget::PostBeginReleaseLifecycleSlot),
+        ..CrashCaptureState::default()
+    }));
+    let context = fixture::context();
+    let create = fixture::request();
+    let unload;
+    {
+        let app = open_crash_recovery_app(
+            &db,
+            Arc::clone(&base_state),
+            Arc::clone(&capture_state),
+            true,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        app.advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+        unload = prepare_crash_unload(&app, &base_state, &create);
+
+        // Simulate SIGKILL right after durable `begin_host_slot_release` commits
+        // `HostSlotPhase::Releasing` and before physical `release_lifecycle_host_slot` runs.
+        let err = app
+            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+            .unwrap_err();
+        assert_eq!(err, ApplicationError::Busy);
+        assert!(
+            !capture_state.lock().unwrap().lifecycle_slot_released,
+            "simulated crash must happen before physical host slot release completes"
+        );
+    }
+
+    // Reopen fresh ControllerApplication from persisted SQLite DB.
+    let reopened = open_crash_recovery_app(
+        &db,
+        Arc::clone(&base_state),
+        Arc::clone(&capture_state),
+        false,
+    );
+    {
+        let inner = reopened.inner.lock().unwrap();
+        let inventory = inner.journal.host_slot_inventory().unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].1, HostSlotPhase::Releasing);
+        assert!(
+            crate::application::host_slot_requires_launch_options(
+                inventory[0].1,
+                Some(HostSlotPhase::Occupied),
+            ),
+            "startup inventory must supply launch options for (durable=Releasing, physical=Occupied)"
+        );
+    }
+    assert_eq!(
+        reopened
+            .lifecycle_pending_unloads(&unload.request.binding.node)
+            .unwrap()
+            .len(),
+        1,
+        "incomplete Releasing host slot must remain pending across restart"
+    );
+
+    let progressed = reopened
+        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+        .unwrap();
+    assert!(
+        progressed,
+        "reopened host must complete idempotent physical release and ConfirmRelease"
+    );
+    assert!(capture_state.lock().unwrap().lifecycle_slot_released);
+    assert!(
+        reopened
+            .inner
+            .lock()
+            .unwrap()
+            .journal
+            .host_slot_inventory()
+            .unwrap()
+            .iter()
+            .all(|(_, phase)| *phase == HostSlotPhase::Free),
+        "host_slot must reach HostSlotPhase::Free after resuming release"
+    );
+    assert!(
+        reopened
+            .lifecycle_pending_unloads(&unload.request.binding.node)
+            .unwrap()
+            .is_empty()
+    );
+    let obs = reopened
+        .observe_lifecycle_unloaded(&unload, &context)
+        .unwrap();
+    assert!(
+        obs.outcome.unloaded().is_some(),
+        "Unload must reach UnloadOutcome::Unloaded, got {:?}",
+        obs.outcome
+    );
 }
