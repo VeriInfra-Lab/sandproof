@@ -69,22 +69,14 @@ private abbrev centerPhaseOf :=
   Extracted.SandproofCenterCore.lifecycle.sandbox_phase_of
 private abbrev CenterOpRec :=
   Extracted.SandproofCenterCore.lifecycle.LifecycleOperationRecord
-private abbrev CenterUnloadOutcome :=
-  Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.unload.UnloadOutcome
 private abbrev CenterUnloadedFacts :=
   Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.unload.UnloadedFacts
 private abbrev CenterReadyFacts :=
   Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.observation.CurrentReadyFacts
-private abbrev CenterErr :=
-  Extracted.SandproofCenterCore.model.DecisionError
-private abbrev CenterPhase :=
-  Extracted.SandproofCenterCore.lifecycle.SessionPhase
-private abbrev CenterOp :=
-  Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.request.LifecycleOperation
 private abbrev CenterIncId :=
-  Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.IncarnationId
+  sandproof_protocol.lifecycle.identity.IncarnationId
 private abbrev CenterCapId :=
-  Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.identity.CaptureId
+  sandproof_protocol.lifecycle.identity.CaptureId
 
 private abbrev svcCreateReadiness :=
   Extracted.SandproofCenterService.lifecycle_policy.decide_create_observation_readiness
@@ -346,17 +338,22 @@ def CrossServiceUnloadUnloadedConvergence : Prop :=
      facts.max_end_at_ms = pm → facts.startup_deadline_ms = psd →
      accepted_ms.val ≤ now_ms.val → now_ms.val < pe.val →
      svcReconcileUnload true true true false true = ok .AcceptUnloaded ∧
-     centerUnloadLtValid (CenterUnloadOutcome.Unloaded facts) ps pe pm psd accepted_ms now_ms =
-       ok true ∧
-     centerUnloadClock (CenterUnloadOutcome.Unloaded facts) ps pe pm psd accepted_ms now_ms =
-       ok (.Ok ()) ∧
+     centerUnloadLtValid
+       (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.unload.UnloadOutcome.Unloaded facts)
+       ps pe pm psd accepted_ms now_ms = ok true ∧
+     centerUnloadClock
+       (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.unload.UnloadOutcome.Unloaded facts)
+       ps pe pm psd accepted_ms now_ms = ok (.Ok ()) ∧
      centerDecideUnload true false false false false true accepted_ms pe now_ms =
        ok (.Ok .RecordNew) ∧
      (op.resume_state_lost = false →
-      op.intent.request.operation = CenterOp.Unload src cap →
+      op.intent.request.operation =
+        Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.request.LifecycleOperation.Unload src cap →
       op.running = none →
-      ∀ req, op.unloaded = some ⟨req, CenterUnloadOutcome.Unloaded facts⟩ →
-        centerPhaseOf (some op) released = ok CenterPhase.Unloaded))
+      ∀ req, op.unloaded =
+        some ⟨req, Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.unload.UnloadOutcome.Unloaded facts⟩ →
+        centerPhaseOf (some op) released =
+          ok Extracted.SandproofCenterCore.lifecycle.SessionPhase.Unloaded))
 
 @[qedup.proof of := CrossServiceUnloadUnloadedConvergence]
 theorem cross_service_unload_unloaded_convergence_ok :
@@ -408,8 +405,9 @@ def CrossServiceUnloadContinuedConvergence : Prop :=
      ps.val ≤ facts.observed_at_ms.val → facts.observed_at_ms.val < pe.val →
      accepted_ms.val ≤ now_ms.val → now_ms.val < pe.val →
      svcReconcileUnload true true has_unloaded true true = ok .AcceptContinued ∧
-     centerUnloadClock (CenterUnloadOutcome.OriginalContinued facts) ps pe pm psd accepted_ms
-       now_ms = ok (.Ok ()) ∧
+     centerUnloadClock
+       (Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.unload.UnloadOutcome.OriginalContinued facts)
+       ps pe pm psd accepted_ms now_ms = ok (.Ok ()) ∧
      centerDecideUnload true false false false false true accepted_ms pe now_ms =
        ok (.Ok .RecordNew) ∧
      centerDecideUnload true false false true true true accepted_ms pe now_ms =
@@ -417,10 +415,13 @@ def CrossServiceUnloadContinuedConvergence : Prop :=
      centerDecideUnload true false false true false true accepted_ms pe now_ms =
        ok (.Err .Conflict) ∧
      (op.resume_state_lost = false →
-      op.intent.request.operation = CenterOp.Unload src cap →
+      op.intent.request.operation =
+        Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.request.LifecycleOperation.Unload src cap →
       op.running = none →
-      ∀ req, op.unloaded = some ⟨req, CenterUnloadOutcome.OriginalContinued facts⟩ →
-        centerPhaseOf (some op) released = ok CenterPhase.Running))
+      ∀ req, op.unloaded =
+        some ⟨req, Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.unload.UnloadOutcome.OriginalContinued facts⟩ →
+        centerPhaseOf (some op) released =
+          ok Extracted.SandproofCenterCore.lifecycle.SessionPhase.Running))
 
 @[qedup.proof of := CrossServiceUnloadContinuedConvergence]
 theorem cross_service_unload_continued_convergence_ok :
@@ -472,7 +473,9 @@ def CrossServiceResumeObservationConvergence : Prop :=
       has_saved_running saved_lifetime_matches = ok (.Ok .MarkStateLost) ∧
     centerDecideResume false true true false lost_origin_ok true facts_match
       has_saved_running saved_lifetime_matches = ok (.Err .Conflict) ∧
-    (op.resume_state_lost = true → centerPhaseOf (some op) released = ok CenterPhase.StateLost)
+    (op.resume_state_lost = true →
+      centerPhaseOf (some op) released =
+        ok Extracted.SandproofCenterCore.lifecycle.SessionPhase.StateLost)
 
 @[qedup.proof of := CrossServiceResumeObservationConvergence]
 theorem cross_service_resume_observation_convergence_ok :
@@ -557,6 +560,24 @@ theorem cross_service_terminal_observation_convergence_ok :
 
 /-! ## 3. Destroy Slot Always Reserved (`permits_followup_operation_slot` + `permits_resume_admission`) -/
 
+private lemma followup_slot_eq_false_of_not_lt
+    (op_count : Std.Usize) (ops : Std.U16)
+    (hNot : ¬(op_count.val < ops.val - 1)) :
+    centerFollowupSlot op_count ops false = ok false := by
+  have hFalse : ¬(op_count <
+      core.num.Usize.saturating_sub (core.convert.num.FromUsizeU16.from ops) 1#usize) := by
+    intro hLt
+    have hTrue : centerFollowupSlot op_count ops false = ok true := by
+      simp [centerFollowupSlot,
+        Extracted.SandproofCenterCore.lifecycle.permits_followup_operation_slot,
+        lift, bind_tc_ok, hLt]
+    have hSpec := (permits_followup_operation_slot_exact_ok op_count ops false).mp hTrue
+    simp only [Bool.false_eq_true, ↓reduceIte] at hSpec
+    exact hNot hSpec
+  simp [centerFollowupSlot,
+    Extracted.SandproofCenterCore.lifecycle.permits_followup_operation_slot,
+    lift, bind_tc_ok, hFalse]
+
 /-- **Regular followup vs. `Resume` capacity equivalence**: directly equates the capacity gate
 of `lifecycle.rs` (`permits_followup_operation_slot op_count operations_per_sandbox false`) with
 the capacity gate of `lifecycle/resume.rs:312` (`permits_resume_admission` with
@@ -591,7 +612,8 @@ theorem cross_service_followup_slot_resume_equiv_ok :
     sampled_at_ms end_at_ms max_end_at_ms now_ms op_count ops_limit
   simp only [Bool.false_eq_true, ↓reduceIte] at hSlot
   constructor
-  · rw [hAdm.2.2.2.2, hSlot]
+  · change Extracted.SandproofCenterCore.lifecycle.resume.permits_resume_admission _ _ _ _ _ _ _ _ _ _ = _ ↔ _
+    rw [hAdm.2.2.2.2, hSlot]
     constructor
     · rintro ⟨_, _, _, _, _, _, _, hLt⟩; omega
     · intro hLt; exact ⟨rfl, rfl, rfl, hS, hE, hM, rfl, by omega⟩
@@ -599,29 +621,15 @@ theorem cross_service_followup_slot_resume_equiv_ok :
     · intro hCap
       by_cases hLt : op_count.val < operations_per_sandbox.val - 1
       · have hOk := hAdm.2.2.2.2.mpr ⟨rfl, rfl, rfl, hS, hE, hM, rfl, by omega⟩
+        change Extracted.SandproofCenterCore.lifecycle.resume.permits_resume_admission _ _ _ _ _ _ _ _ _ _ = _ at hCap
         rw [hOk] at hCap
         cases hCap
-      · by_cases hBool : centerFollowupSlot op_count operations_per_sandbox false = ok true
-        · exact absurd (hSlot.mp hBool) hLt
-        · cases hRes : centerFollowupSlot op_count operations_per_sandbox false with
-          | ret b =>
-            cases b
-            · rfl
-            · exact absurd hRes hBool
-          | div =>
-            simp only [centerFollowupSlot,
-              Extracted.SandproofCenterCore.lifecycle.permits_followup_operation_slot,
-              lift, bind_tc_ok, Bool.false_eq_true, ↓reduceIte] at hRes
-            cases hRes
-          | vis _ _ =>
-            simp only [centerFollowupSlot,
-              Extracted.SandproofCenterCore.lifecycle.permits_followup_operation_slot,
-              lift, bind_tc_ok, Bool.false_eq_true, ↓reduceIte] at hRes
-            cases hRes
+      · exact followup_slot_eq_false_of_not_lt op_count operations_per_sandbox hLt
     · intro hFalse
       have hNotLt : ¬(op_count.val < operations_per_sandbox.val - 1) := by
         intro hLt
         have hTrue := hSlot.mpr hLt
+        change Extracted.SandproofCenterCore.lifecycle.permits_followup_operation_slot _ _ _ = _ at hFalse
         rw [hFalse] at hTrue
         cases hTrue
       exact hAdm.2.2.2.1 ⟨rfl, rfl, rfl, hS, hE, hM, rfl, by omega⟩
@@ -661,24 +669,8 @@ theorem cross_service_destroy_slot_reserved_at_boundary_ok :
     have hSlot := permits_followup_operation_slot_exact_ok op_count operations_per_sandbox true
     simp only [↓reduceIte] at hSlot
     exact hSlot.mpr (by omega)
-  have hRegFalse : centerFollowupSlot op_count operations_per_sandbox false = ok false := by
-    have hSlot := permits_followup_operation_slot_exact_ok op_count operations_per_sandbox false
-    simp only [Bool.false_eq_true, ↓reduceIte] at hSlot
-    cases hRes : centerFollowupSlot op_count operations_per_sandbox false with
-    | ret b =>
-      cases b
-      · rfl
-      · have hLt := hSlot.mp hRes; omega
-    | div =>
-      simp only [centerFollowupSlot,
-        Extracted.SandproofCenterCore.lifecycle.permits_followup_operation_slot,
-        lift, bind_tc_ok, Bool.false_eq_true, ↓reduceIte] at hRes
-      cases hRes
-    | vis _ _ =>
-      simp only [centerFollowupSlot,
-        Extracted.SandproofCenterCore.lifecycle.permits_followup_operation_slot,
-        lift, bind_tc_ok, Bool.false_eq_true, ↓reduceIte] at hRes
-      cases hRes
+  have hRegFalse : centerFollowupSlot op_count operations_per_sandbox false = ok false :=
+    followup_slot_eq_false_of_not_lt op_count operations_per_sandbox (by omega)
   have hResCap := (permits_resume_admission_guards_ok .Unloaded false true true
     sampled_at_ms end_at_ms max_end_at_ms now_ms op_count ops_limit).2.2.2.1
     ⟨rfl, rfl, rfl, hS, hE, hM, rfl, by omega⟩
