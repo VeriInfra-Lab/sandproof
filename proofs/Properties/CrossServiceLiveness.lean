@@ -564,19 +564,21 @@ private lemma followup_slot_eq_false_of_not_lt
     (op_count : Std.Usize) (ops : Std.U16)
     (hNot : ¬(op_count.val < ops.val - 1)) :
     centerFollowupSlot op_count ops false = ok false := by
-  have hFalse : ¬(op_count <
-      core.num.Usize.saturating_sub (core.convert.num.FromUsizeU16.from ops) 1#usize) := by
+  have hFalse : ¬(op_count.val <
+      (core.num.Usize.saturating_sub (core.convert.num.FromUsizeU16.from ops) 1#usize).val) := by
     intro hLt
     have hTrue : centerFollowupSlot op_count ops false = ok true := by
       simp [centerFollowupSlot,
         Extracted.SandproofCenterCore.lifecycle.permits_followup_operation_slot,
-        lift, bind_tc_ok, hLt]
+        lift, bind_tc_ok]
+      exact hLt
     have hSpec := (permits_followup_operation_slot_exact_ok op_count ops false).mp hTrue
     simp only [Bool.false_eq_true, ↓reduceIte] at hSpec
     exact hNot hSpec
   simp [centerFollowupSlot,
     Extracted.SandproofCenterCore.lifecycle.permits_followup_operation_slot,
-    lift, bind_tc_ok, hFalse]
+    lift, bind_tc_ok]
+  exact Nat.le_of_not_lt hFalse
 
 /-- **Regular followup vs. `Resume` capacity equivalence**: directly equates the capacity gate
 of `lifecycle.rs` (`permits_followup_operation_slot op_count operations_per_sandbox false`) with
@@ -623,7 +625,7 @@ theorem cross_service_followup_slot_resume_equiv_ok :
       · have hOk := hAdm.2.2.2.2.mpr ⟨rfl, rfl, rfl, hS, hE, hM, rfl, by omega⟩
         change Extracted.SandproofCenterCore.lifecycle.resume.permits_resume_admission _ _ _ _ _ _ _ _ _ _ = _ at hCap
         rw [hOk] at hCap
-        cases hCap
+        simp at hCap
       · exact followup_slot_eq_false_of_not_lt op_count operations_per_sandbox hLt
     · intro hFalse
       have hNotLt : ¬(op_count.val < operations_per_sandbox.val - 1) := by
@@ -631,7 +633,7 @@ theorem cross_service_followup_slot_resume_equiv_ok :
         have hTrue := hSlot.mpr hLt
         change Extracted.SandproofCenterCore.lifecycle.permits_followup_operation_slot _ _ _ = _ at hFalse
         rw [hFalse] at hTrue
-        cases hTrue
+        simp at hTrue
       exact hAdm.2.2.2.1 ⟨rfl, rfl, rfl, hS, hE, hM, rfl, by omega⟩
 
 /-- **Destroy slot always reserved at the regular-operation boundary**: for any
