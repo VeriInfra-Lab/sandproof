@@ -90,17 +90,12 @@ pub(crate) fn matches_reclaim_target(
     }
 }
 
-fn matches_current_reclaim(
+pub(super) fn query_reclaim_journal_binding(
     journal: &ControllerJournal,
     world: &core::World,
     action: &WorkAction<core::EffectId>,
-) -> Result<bool, ApplicationError> {
-    let command = action.command.command();
-    let sandbox = command.sandbox();
-    let terminal_revoking = world
-        .sandbox_record(sandbox)
-        .is_some_and(|record| record.phase == core::Phase::Revoking && record.terminal);
-    let journal_matches = match classify_reclaim_target(command) {
+) -> Result<Option<bool>, ApplicationError> {
+    match classify_reclaim_target(action.command.command()) {
         ReclaimTargetKind::OpenFence => Some(journal.matches_current_open_fence(world, action)),
         ReclaimTargetKind::PrepareVm => Some(journal.matches_current_prepare(world, action)),
         ReclaimTargetKind::Ipv4Network => Some(journal.matches_current_network(world, action)),
@@ -116,41 +111,47 @@ fn matches_current_reclaim(
         ReclaimTargetKind::Unchecked => None,
     }
     .transpose()
-    .map_err(|error| map_journal_at(error, FaultStage::Reclaim, FaultContext::action(action)))?;
-    Ok(matches_reclaim_target(
-        command,
-        journal_matches,
-        terminal_revoking,
-    ))
+    .map_err(|error| map_journal_at(error, FaultStage::Reclaim, FaultContext::action(action)))
 }
 
-fn reclaim_uncertain_actions<H: WorkRecovery>(
+#[allow(clippy::too_many_lines)]
+fn reclaim_uncertain_actions<H: ControllerHost>(
     journal: &mut ControllerJournal,
     host: &H,
-    world: &core::World,
     blocked: &mut BTreeSet<core::SandboxId>,
     selected: Option<core::SandboxId>,
     first_fault: &mut Option<FaultRecord>,
 ) -> Result<usize, ApplicationError> {
     let mut recovered = 0;
-    // This is a compensating observation, never a replay of PrepareVm. Check
-    // the exact current operation and sealed plan before touching the host.
+    // This is a compensating observation, never a replay of PrepareVm. Every
+    // uncertain action is routed once through the unified crash-dispatch table.
     for action in journal.uncertain_actions().map_err(map_journal)? {
         let sandbox = action.command.command().sandbox();
         if blocked.contains(&sandbox) || selected.is_some_and(|id| id != sandbox) {
             continue;
         }
-        if matches!(
-            action.command.command(),
-            core::Command::PrepareVm { .. } | core::Command::ActivateVm { .. }
-        ) && world
-            .sandbox_record(sandbox)
-            .is_some_and(|record| record.phase == core::Phase::Revoking && record.terminal)
-        {
-            // Terminal stop, not old startup work, owns the physical VM.
-            continue;
-        }
-        if !matches_current_reclaim(journal, world, &action)? {
+        let world = journal.world().map_err(map_journal)?;
+        let unlaunched_abort_permit =
+            if matches!(action.command.command(), core::Command::AbortPrepare { .. }) {
+                journal
+                    .unlaunched_abort_permit(&action)
+                    .map_err(map_journal)?
+            } else {
+                None
+            };
+        let observed = if let Some(permit) = &unlaunched_abort_permit {
+            host.observe_unlaunched_abort(&action, permit)
+        } else {
+            observe_recovery_action(host, &world, blocked, selected, &action)
+        };
+        let Some(resolution) = super::crash_dispatch::resolve_crash_dispatch(
+            journal,
+            &world,
+            &action,
+            observed.is_some(),
+            unlaunched_abort_permit,
+        )?
+        else {
             remember(
                 first_fault,
                 FaultRecord::host(
@@ -161,49 +162,96 @@ fn reclaim_uncertain_actions<H: WorkRecovery>(
             );
             blocked.insert(sandbox);
             continue;
-        }
-        let result = match action.command.command() {
-            core::Command::InstallFence {
-                terminal: false, ..
-            } => host.reclaim_incomplete_open_fence(&action),
-            core::Command::PrepareVm { .. } => host.reclaim_incomplete_prepare(&action),
-            core::Command::ConfigureNetwork {
-                policy: core::NetworkPolicy::Ipv4 { .. },
-                ..
-            } => host.reclaim_incomplete_network(&action),
-            core::Command::ActivateVm { .. } => host.reclaim_incomplete_activation(&action),
-            core::Command::InstallFence { terminal: true, .. } => {
-                host.reclaim_incomplete_terminal_fence(&action)
-            }
-            core::Command::StopVm { .. } => host.reclaim_incomplete_stop(&action),
-            core::Command::AbortPrepare { .. } => {
-                if let Some(permit) = journal
-                    .unlaunched_abort_permit(&action)
-                    .map_err(map_journal)?
-                {
-                    if let Some(receipt) = host.observe_unlaunched_abort(&action, &permit) {
-                        match journal.reconcile_observed(&action, &receipt) {
-                            Ok(accepted) => recovered += usize::from(accepted),
-                            Err(error) if error.is_local_recovery_failure() => {
-                                remember_journal(
-                                    first_fault,
-                                    FaultStage::RecoverReceipt,
-                                    &error,
-                                    FaultContext::action(&action),
-                                );
-                                blocked.insert(sandbox);
-                            }
-                            Err(error) => return Err(map_journal(error)),
+        };
+        let result = match resolution.route {
+            super::crash_dispatch::CrashDispatchRoute::ObserveOnly => {
+                if let Some(receipt) = observed {
+                    match journal.reconcile_observed(&action, &receipt) {
+                        Ok(accepted) => recovered += usize::from(accepted),
+                        Err(error) if error.is_local_recovery_failure() => {
+                            remember_journal(
+                                first_fault,
+                                FaultStage::RecoverReceipt,
+                                &error,
+                                FaultContext::action(&action),
+                            );
+                            blocked.insert(sandbox);
                         }
-                        continue;
+                        Err(error) => return Err(map_journal(error)),
                     }
+                    continue;
+                }
+                if matches!(action.command.command(), core::Command::AbortPrepare { .. })
+                    && resolution.unlaunched_abort_permit.is_some()
+                {
                     Err(ApplicationError::OutcomeUnknown)
                 } else {
-                    host.reclaim_incomplete_abort_prepare(&action)
+                    Ok(())
                 }
             }
-            core::Command::CleanupVm { .. } => host.reclaim_incomplete_cleanup(&action),
-            _ => Ok(()),
+            super::crash_dispatch::CrashDispatchRoute::SafeResumeAction => {
+                match action.command.command() {
+                    core::Command::InstallFence {
+                        terminal: false, ..
+                    } => host.reclaim_incomplete_open_fence(&action),
+                    core::Command::ActivateVm { .. } => {
+                        if resolution.journal_binding_matched {
+                            host.reclaim_incomplete_activation(&action)
+                        } else {
+                            // Continuation/restore activation executes outside the journal
+                            // mutex via execution::reconcile_current_actions.
+                            Ok(())
+                        }
+                    }
+                    core::Command::StopVm { .. }
+                    | core::Command::CleanupVm { .. }
+                    | core::Command::CleanupSlot { .. } => {
+                        // Post-commit unload actions execute outside the journal mutex
+                        // via execution::reconcile_current_actions.
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                }
+            }
+            super::crash_dispatch::CrashDispatchRoute::SafeCompensateFailLive => {
+                match action.command.command() {
+                    core::Command::PrepareVm { .. } => host.reclaim_incomplete_prepare(&action),
+                    core::Command::ConfigureNetwork {
+                        policy: core::NetworkPolicy::Ipv4 { .. },
+                        ..
+                    } => host.reclaim_incomplete_network(&action),
+                    _ => Ok(()),
+                }
+            }
+            super::crash_dispatch::CrashDispatchRoute::SafeAbortTerminal => {
+                match action.command.command() {
+                    core::Command::InstallFence { terminal: true, .. } => {
+                        host.reclaim_incomplete_terminal_fence(&action)
+                    }
+                    core::Command::StopVm { .. } => host.reclaim_incomplete_stop(&action),
+                    core::Command::AbortPrepare { .. } => {
+                        host.reclaim_incomplete_abort_prepare(&action)
+                    }
+                    core::Command::CleanupVm { .. } => host.reclaim_incomplete_cleanup(&action),
+                    core::Command::CleanupSlot { .. } => host
+                        .execute(&action)
+                        .map(|_| ())
+                        .map_err(|_| ApplicationError::Busy),
+                    _ => Ok(()),
+                }
+            }
+            super::crash_dispatch::CrashDispatchRoute::RejectInvalid => {
+                remember(
+                    first_fault,
+                    FaultRecord::host(
+                        FaultStage::Reclaim,
+                        FaultKind::BindingMismatch,
+                        FaultContext::action(&action),
+                    ),
+                );
+                blocked.insert(sandbox);
+                continue;
+            }
         };
         if let Err(error) = result {
             remember(
@@ -330,31 +378,18 @@ fn observe_recovery_action<H: WorkRecovery>(
     if blocked.contains(&sandbox) || selected.is_some_and(|id| id != sandbox) {
         return None;
     }
-    if matches!(action.command.command(), core::Command::ActivateVm { .. })
-        && world
-            .sandbox_record(sandbox)
-            .is_some_and(|record| record.terminal)
-    {
+    let record = world.sandbox_record(sandbox)?;
+    if matches!(action.command.command(), core::Command::ActivateVm { .. }) && record.terminal {
         // Terminal cleanup needs host stop evidence, never another guest RPC.
         return None;
     }
     let receipt = host.observe(action)?;
-    if matches!(
+    super::crash_dispatch::filter_observed_receipt(
         action.command.command(),
-        core::Command::PrepareVm { .. } | core::Command::ActivateVm { .. }
-    ) && world
-        .sandbox_record(sandbox)
-        .is_some_and(|record| record.phase == core::Phase::Revoking && record.terminal)
-        && matches!(
-            receipt.outcome,
-            sandproof_protocol::WorkOutcome::ObservedSuccess(_)
-        )
-    {
-        // A late-ready VMM cannot undo a durable terminal abort. The exact
-        // abort action must stop it before the old prepare can be resolved.
-        return None;
-    }
-    Some(receipt)
+        receipt,
+        record.phase,
+        record.terminal,
+    )
 }
 
 fn blocked_launch_configs<H: LaunchConfiguration>(
@@ -903,7 +938,6 @@ pub(super) fn recover_locked<H: ControllerHost>(
     let unlaunched_recovered = reclaim_uncertain_actions(
         journal,
         host.as_ref(),
-        &initial,
         &mut blocked,
         selected,
         &mut first_fault,
