@@ -3,6 +3,7 @@ import Proofs.Models.LifecycleKernel
 import Proofs.Properties.PauseContinueSafety
 import Proofs.Properties.ResumeLineageSafety
 import Proofs.Properties.MaterialRetentionSafety
+import Proofs.Properties.CrossServiceLiveness.CrossServiceLiveness
 import Proofs.Properties.HostRuntimeSafety
 import Proofs.Properties.Mode2BranchdIsolationSafety
 import Proofs.Properties.SystemRefinement.Contract
@@ -57,6 +58,7 @@ open Proofs.Models.LifecycleKernel
 open Proofs.Properties.PauseContinueSafety
 open Proofs.Properties.ResumeLineageSafety
 open Proofs.Properties.MaterialRetentionSafety
+open Proofs.Properties.CrossServiceLiveness
 open Proofs.Properties.HostRuntimeSafety
 open Proofs.Properties.Mode2BranchdIsolationSafety
 open Proofs.Properties.SystemRefinement
@@ -536,7 +538,8 @@ and unloaded capture progression guards (`L3:KernelProved`, 0 external axioms). 
     "unit:center_core::lifecycle_state#next_capture_step_exact",
     "unit:center_core::lifecycle_state#next_capture_value_exact",
     "unit:center_core::lifecycle_state#resumed_renew_facts_match_prior_exact",
-    "unit:center_core::lifecycle_state#permits_unload_record_clock_domain_exact"
+    "unit:center_core::lifecycle_state#permits_unload_record_clock_domain_exact",
+    "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact"
   ],
   stack := "pure_lean"]
 def V9CenterLifecycleStateSafety : Prop :=
@@ -553,7 +556,8 @@ def V9CenterLifecycleStateSafety : Prop :=
   NextCaptureStepExact ∧
   NextCaptureValueExact ∧
   ResumedRenewFactsMatchPriorExact ∧
-  PermitsUnloadRecordClockDomainExact
+  PermitsUnloadRecordClockDomainExact ∧
+  PermitsFollowupOperationSlotExact
 
 @[qedup.proof of := V9CenterLifecycleStateSafety]
 theorem v9_center_lifecycle_state_safety_ok : V9CenterLifecycleStateSafety :=
@@ -570,7 +574,8 @@ theorem v9_center_lifecycle_state_safety_ok : V9CenterLifecycleStateSafety :=
    next_capture_step_exact_ok,
    next_capture_value_exact_ok,
    resumed_renew_facts_match_prior_exact_ok,
-   permits_unload_record_clock_domain_exact_ok⟩
+   permits_unload_record_clock_domain_exact_ok,
+   permits_followup_operation_slot_exact_ok⟩
 
 /-- V5 `sandproof-controller-service` lifecycle inbox bounds, SQLite row/codec guards,
 native retirement readiness, full-capture reservation, and local access/checkpoint routing
@@ -864,7 +869,8 @@ isolation across 9 verified crates. -/
     "prop:system_composition_v9#v9_runtime_template_restore_safety",
     "prop:system_composition_v9#v9_controller_coordinator_flow_safety",
     "prop:system_composition_v9#v9_startup_inventory_completeness_safety",
-    "prop:system_composition_v9#v9_crash_dispatch_routing_safety"
+    "prop:system_composition_v9#v9_crash_dispatch_routing_safety",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master"
   ],
   stack := "pure_lean"]
 def V9SystemCompositionMaster : Prop :=
@@ -896,7 +902,8 @@ def V9SystemCompositionMaster : Prop :=
   V9RuntimeTemplateRestoreSafety ∧
   V9ControllerCoordinatorFlowSafety ∧
   V9StartupInventoryCompletenessSafety ∧
-  V9CrashDispatchRoutingSafety
+  V9CrashDispatchRoutingSafety ∧
+  CrossServiceLivenessMaster
 
 @[qedup.proof of := V9SystemCompositionMaster]
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
@@ -928,6 +935,7 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_runtime_template_restore_safety_ok,
    v9_controller_coordinator_flow_safety_ok,
    v9_startup_inventory_completeness_safety_ok,
-   v9_crash_dispatch_routing_safety_ok⟩
+   v9_crash_dispatch_routing_safety_ok,
+   cross_service_liveness_master_ok⟩
 
 end Proofs.Properties.SystemCompositionV9
