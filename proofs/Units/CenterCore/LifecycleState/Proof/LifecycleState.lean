@@ -957,9 +957,13 @@ theorem permits_followup_operation_slot_exact_ok :
     set lim := core.num.Usize.saturating_sub cap 1#usize
     have hlim : lim.val = operations_per_sandbox.val - 1 := by
       simp only [lim, core.num.Usize.saturating_sub, UScalar.saturating_sub, UScalar.val]
-      have hbd := cap.hmax
       have hcap' : cap.bv.toNat = operations_per_sandbox.bv.toNat := hcap
       have h1' : (1#usize : Std.Usize).bv.toNat = 1 := rfl
+      have hbd : operations_per_sandbox.bv.toNat < 2 ^ UScalarTy.Usize.numBits := by
+        have := cap.hBounds
+        change cap.bv.toNat < 2 ^ UScalarTy.Usize.numBits at this
+        rw [hcap'] at this
+        exact this
       simp only [Nat.max_eq_right (Nat.zero_le _), BitVec.toNat_ofNat]
       rw [hcap', h1']
       exact Nat.mod_eq_of_lt (by omega)
