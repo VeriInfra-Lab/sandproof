@@ -2454,3 +2454,456 @@ fn mid_pause_crash_between_begin_host_slot_release_and_physical_release_reopens_
         obs.outcome
     );
 }
+
+#[test]
+#[allow(
+    clippy::too_many_lines,
+    reason = "exhaustive 12-command crash routing matrix"
+)]
+fn classify_crash_dispatch_route_exhaustive_12_command_matrix() {
+    use super::crash_dispatch::{CrashDispatchRoute, classify_crash_dispatch_route};
+
+    let s = core::SandboxId(1);
+    let e: core::Epoch = 1;
+    let g: core::Generation = 1;
+    let vm = core::VmId(1);
+    let slot = core::NetSlotId(1);
+    let fs = core::FsId(1);
+    let snap = core::SnapshotId(1);
+    let fp = core::FilePolicyRef {
+        digest: core::PolicyDigest(1),
+    };
+    let manifest = core::SnapshotManifestRef {
+        digest: core::ManifestDigest(1),
+    };
+    let commands = [
+        core::Command::InstallFence {
+            sandbox: s,
+            epoch: e,
+            terminal: false,
+        },
+        core::Command::InstallFence {
+            sandbox: s,
+            epoch: e,
+            terminal: true,
+        },
+        core::Command::PrepareVm {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+            slot,
+            source: None,
+        },
+        core::Command::ConfigureNetwork {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+            slot,
+            policy: core::NetworkPolicy::DenyAll,
+        },
+        core::Command::ConfigureNetwork {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+            slot,
+            policy: core::NetworkPolicy::Ipv4 {
+                internet_access: true,
+                allow_out: vec![],
+                deny_out: vec![],
+            },
+        },
+        core::Command::ConfigureNetwork {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+            slot,
+            policy: core::NetworkPolicy::StaticAllowlist(vec![]),
+        },
+        core::Command::ActivateVm {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+        },
+        core::Command::FreezeVm {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+        },
+        core::Command::ApplyFilePolicy {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            workspace: fs,
+            policy: fp,
+        },
+        core::Command::SealSnapshot {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+            workspace: fs,
+            snapshot: snap,
+            manifest,
+        },
+        core::Command::CommitSnapshot {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            snapshot: snap,
+            manifest,
+        },
+        core::Command::StopVm {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+        },
+        core::Command::AbortPrepare {
+            sandbox: s,
+            epoch: e,
+            generation: g,
+            vm,
+            slot,
+        },
+        core::Command::CleanupVm {
+            sandbox: s,
+            generation: g,
+            vm,
+        },
+        core::Command::CleanupSlot {
+            sandbox: s,
+            generation: g,
+            slot,
+        },
+    ];
+    let statuses = [
+        None,
+        Some(core::EffectStatus::Committed),
+        Some(core::EffectStatus::Dispatched),
+        Some(core::EffectStatus::OutcomeUnknown),
+        Some(core::EffectStatus::Acknowledged(
+            core::EffectOutcome::Succeeded(core::ResultDigest(1)),
+        )),
+    ];
+    let phases = [
+        core::Phase::Starting,
+        core::Phase::Running,
+        core::Phase::Pausing,
+        core::Phase::Paused,
+        core::Phase::Revoking,
+        core::Phase::Destroyed,
+    ];
+    let commits = [
+        None,
+        Some(core::capture::CaptureCommit::NotRegistered),
+        Some(core::capture::CaptureCommit::Unknown),
+        Some(core::capture::CaptureCommit::Registered),
+    ];
+    let journal_matches = [None, Some(false), Some(true)];
+
+    for cmd in &commands {
+        for &status in &statuses {
+            let uncertain = matches!(
+                status,
+                Some(core::EffectStatus::Dispatched | core::EffectStatus::OutcomeUnknown)
+            );
+            for &phase in &phases {
+                for terminal in [false, true] {
+                    for &cc in &commits {
+                        for obs in [false, true] {
+                            for &jb in &journal_matches {
+                                for hce in [false, true] {
+                                    for cam in [false, true] {
+                                        for tcm in [false, true] {
+                                            for huap in [false, true] {
+                                                for acm in [false, true] {
+                                                    let route = classify_crash_dispatch_route(
+                                                        cmd, status, phase, terminal, cc, obs, jb,
+                                                        hce, cam, tcm, huap, acm,
+                                                    );
+                                                    if !uncertain {
+                                                        assert_eq!(
+                                                            route,
+                                                            CrashDispatchRoute::RejectInvalid
+                                                        );
+                                                        continue;
+                                                    }
+                                                    // NoUnsafeRedispatch invariant
+                                                    if matches!(
+                                                        cmd,
+                                                        core::Command::FreezeVm { .. }
+                                                            | core::Command::SealSnapshot { .. }
+                                                            | core::Command::CommitSnapshot { .. }
+                                                    ) || (matches!(
+                                                        cmd,
+                                                        core::Command::StopVm { .. }
+                                                    ) && !terminal
+                                                        && cc
+                                                            != Some(
+                                                                core::capture::CaptureCommit::Registered
+                                                            ))
+                                                    {
+                                                        assert_ne!(
+                                                            route,
+                                                            CrashDispatchRoute::SafeResumeAction
+                                                        );
+                                                    }
+                                                    // DenyAll and ApplyFilePolicy always ObserveOnly or RejectInvalid
+                                                    if matches!(
+                                                        cmd,
+                                                        core::Command::ConfigureNetwork {
+                                                            policy: core::NetworkPolicy::DenyAll,
+                                                            ..
+                                                        } | core::Command::ApplyFilePolicy { .. }
+                                                    ) {
+                                                        assert!(matches!(
+                                                            route,
+                                                            CrashDispatchRoute::ObserveOnly
+                                                                | CrashDispatchRoute::RejectInvalid
+                                                        ));
+                                                    }
+                                                    // StaticAllowlist always rejected
+                                                    if matches!(
+                                                        cmd,
+                                                        core::Command::ConfigureNetwork {
+                                                            policy:
+                                                                core::NetworkPolicy::StaticAllowlist(
+                                                                    _
+                                                                ),
+                                                            ..
+                                                        }
+                                                    ) {
+                                                        assert_eq!(
+                                                            route,
+                                                            CrashDispatchRoute::RejectInvalid
+                                                        );
+                                                    }
+                                                    // Terminal Revoking never resumes or reclaims startup commands
+                                                    if terminal
+                                                        && phase == core::Phase::Revoking
+                                                        && matches!(
+                                                            cmd,
+                                                            core::Command::InstallFence {
+                                                                terminal: false,
+                                                                ..
+                                                            } | core::Command::PrepareVm { .. }
+                                                                | core::Command::ActivateVm { .. }
+                                                        )
+                                                    {
+                                                        assert!(!matches!(
+                                                            route,
+                                                            CrashDispatchRoute::SafeResumeAction
+                                                                | CrashDispatchRoute::SafeCompensateFailLive
+                                                                | CrashDispatchRoute::SafeAbortTerminal
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Spot-check key Linux-grounded routing semantics across all 12 commands.
+    let disp = Some(core::EffectStatus::Dispatched);
+    let reg = Some(core::capture::CaptureCommit::Registered);
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[0],
+            disp,
+            core::Phase::Starting,
+            false,
+            None,
+            false,
+            Some(true),
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        CrashDispatchRoute::SafeResumeAction
+    );
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[1],
+            disp,
+            core::Phase::Revoking,
+            true,
+            None,
+            false,
+            Some(true),
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        CrashDispatchRoute::SafeAbortTerminal
+    );
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[2],
+            disp,
+            core::Phase::Starting,
+            false,
+            None,
+            false,
+            Some(true),
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        CrashDispatchRoute::SafeCompensateFailLive
+    );
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[3],
+            disp,
+            core::Phase::Starting,
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        CrashDispatchRoute::ObserveOnly
+    );
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[4],
+            disp,
+            core::Phase::Starting,
+            false,
+            None,
+            false,
+            Some(true),
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        CrashDispatchRoute::SafeCompensateFailLive
+    );
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[8],
+            disp,
+            core::Phase::Starting,
+            false,
+            None,
+            false,
+            None,
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        CrashDispatchRoute::ObserveOnly
+    );
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[11],
+            disp,
+            core::Phase::Pausing,
+            false,
+            reg,
+            false,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        ),
+        CrashDispatchRoute::SafeResumeAction
+    );
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[12],
+            disp,
+            core::Phase::Revoking,
+            true,
+            None,
+            false,
+            Some(true),
+            false,
+            false,
+            false,
+            true,
+            false,
+        ),
+        CrashDispatchRoute::ObserveOnly
+    );
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[12],
+            disp,
+            core::Phase::Revoking,
+            true,
+            None,
+            false,
+            Some(true),
+            false,
+            false,
+            false,
+            false,
+            false,
+        ),
+        CrashDispatchRoute::SafeAbortTerminal
+    );
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[13],
+            disp,
+            core::Phase::Paused,
+            false,
+            reg,
+            false,
+            None,
+            true,
+            true,
+            false,
+            false,
+            false,
+        ),
+        CrashDispatchRoute::SafeResumeAction
+    );
+    assert_eq!(
+        classify_crash_dispatch_route(
+            &commands[14],
+            disp,
+            core::Phase::Destroyed,
+            true,
+            None,
+            false,
+            None,
+            false,
+            false,
+            true,
+            false,
+            false,
+        ),
+        CrashDispatchRoute::SafeAbortTerminal
+    );
+}

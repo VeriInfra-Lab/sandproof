@@ -15,6 +15,7 @@ import Proofs.Units.ControllerCore.StateMachine.Proof.StateMachine
 import Proofs.Units.ControllerCore.TerminalCleanup.Proof.TerminalCleanup
 import Proofs.Units.ControllerCore.WorkflowEffects.Proof.WorkflowEffects
 import Proofs.Units.ControllerService.CoordinatorFlow.Proof.CoordinatorFlow
+import Proofs.Units.ControllerService.CrashDispatch.Proof.CrashDispatch
 import Proofs.Units.ControllerService.DeltaBoxGuard.Proof.DeltaBoxGuard
 import Proofs.Units.ControllerService.LifecycleInbox.Proof.LifecycleInbox
 import Proofs.Units.ControllerService.StartupInventory.Proof.StartupInventory
@@ -68,6 +69,7 @@ open Proofs.Units.ControllerCore.StateMachine
 open Proofs.Units.ControllerCore.TerminalCleanup
 open Proofs.Units.ControllerCore.WorkflowEffects
 open Proofs.Units.ControllerService.CoordinatorFlow
+open Proofs.Units.ControllerService.CrashDispatch
 open Proofs.Units.ControllerService.DeltaBoxGuard
 open Proofs.Units.ControllerService.LifecycleInbox
 open Proofs.Units.ControllerService.StartupInventory
@@ -755,6 +757,80 @@ theorem v9_startup_inventory_completeness_safety_ok : V9StartupInventoryComplete
    crash_startup_admission_completeness_ok,
    crash_startup_admission_completeness_rejects_invalid_lag_ok⟩
 
+/-- All-12-command `Dispatched` crash-dispatch routing table across `execution.rs` and
+`recovery.rs` (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_crash_dispatch_routing_safety",
+  uses := [
+    "unit:controller_service::crash_dispatch#open_fence_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#terminal_fence_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#prepare_vm_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#configure_network_deny_all_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#configure_network_ipv4_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#configure_network_static_allowlist_rejected_iff",
+    "unit:controller_service::crash_dispatch#activate_vm_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#freeze_vm_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#apply_file_policy_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#seal_snapshot_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#commit_snapshot_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#stop_vm_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#abort_prepare_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#cleanup_vm_and_slot_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#no_unsafe_redispatch",
+    "unit:controller_service::crash_dispatch#deny_all_and_file_policy_always_observe_only",
+    "unit:controller_service::crash_dispatch#terminal_startup_never_resumed_or_reclaimed",
+    "unit:controller_service::crash_dispatch#post_commit_and_terminal_cleanup_exact",
+    "unit:controller_service::crash_dispatch#startup_commands_crash_progress",
+    "unit:controller_service::crash_dispatch#pause_and_terminal_commands_crash_progress",
+    "unit:controller_service::crash_dispatch#all12_commands_crash_progress"
+  ],
+  stack := "pure_lean"]
+def V9CrashDispatchRoutingSafety : Prop :=
+  OpenFenceCrashRouteExhaustive ∧
+  TerminalFenceCrashRouteExhaustive ∧
+  PrepareVmCrashRouteExhaustive ∧
+  ConfigureNetworkDenyAllCrashRouteExhaustive ∧
+  ConfigureNetworkIpv4CrashRouteExhaustive ∧
+  ConfigureNetworkStaticAllowlistRejectedIff ∧
+  ActivateVmCrashRouteExhaustive ∧
+  FreezeVmCrashRouteExhaustive ∧
+  ApplyFilePolicyCrashRouteExhaustive ∧
+  SealSnapshotCrashRouteExhaustive ∧
+  CommitSnapshotCrashRouteExhaustive ∧
+  StopVmCrashRouteExhaustive ∧
+  AbortPrepareCrashRouteExhaustive ∧
+  CleanupVmAndSlotCrashRouteExhaustive ∧
+  NoUnsafeRedispatch ∧
+  DenyAllAndFilePolicyAlwaysObserveOnly ∧
+  TerminalStartupNeverResumedOrReclaimed ∧
+  PostCommitAndTerminalCleanupExact ∧
+  StartupCommandsCrashProgress ∧
+  PauseAndTerminalCommandsCrashProgress ∧
+  All12CommandsCrashProgress
+
+@[qedup.proof of := V9CrashDispatchRoutingSafety]
+theorem v9_crash_dispatch_routing_safety_ok : V9CrashDispatchRoutingSafety :=
+  ⟨open_fence_crash_route_exhaustive_ok,
+   terminal_fence_crash_route_exhaustive_ok,
+   prepare_vm_crash_route_exhaustive_ok,
+   configure_network_deny_all_crash_route_exhaustive_ok,
+   configure_network_ipv4_crash_route_exhaustive_ok,
+   configure_network_static_allowlist_rejected_iff_ok,
+   activate_vm_crash_route_exhaustive_ok,
+   freeze_vm_crash_route_exhaustive_ok,
+   apply_file_policy_crash_route_exhaustive_ok,
+   seal_snapshot_crash_route_exhaustive_ok,
+   commit_snapshot_crash_route_exhaustive_ok,
+   stop_vm_crash_route_exhaustive_ok,
+   abort_prepare_crash_route_exhaustive_ok,
+   cleanup_vm_and_slot_crash_route_exhaustive_ok,
+   no_unsafe_redispatch_ok,
+   deny_all_and_file_policy_always_observe_only_ok,
+   terminal_startup_never_resumed_or_reclaimed_ok,
+   post_commit_and_terminal_cleanup_exact_ok,
+   startup_commands_crash_progress_ok,
+   pause_and_terminal_commands_crash_progress_ok,
+   all12_commands_crash_progress_ok⟩
+
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
 pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness, M1–M3, V1/V2/V3/V4/V5/V6/V8,
 center dispatch routing, protocol invariants, main controller state machine, cross-layer `Promote`,
@@ -787,7 +863,8 @@ isolation across 9 verified crates. -/
     "prop:system_composition_v9#v9_controller_lifecycle_inbox_safety",
     "prop:system_composition_v9#v9_runtime_template_restore_safety",
     "prop:system_composition_v9#v9_controller_coordinator_flow_safety",
-    "prop:system_composition_v9#v9_startup_inventory_completeness_safety"
+    "prop:system_composition_v9#v9_startup_inventory_completeness_safety",
+    "prop:system_composition_v9#v9_crash_dispatch_routing_safety"
   ],
   stack := "pure_lean"]
 def V9SystemCompositionMaster : Prop :=
@@ -818,7 +895,8 @@ def V9SystemCompositionMaster : Prop :=
   V9ControllerLifecycleInboxSafety ∧
   V9RuntimeTemplateRestoreSafety ∧
   V9ControllerCoordinatorFlowSafety ∧
-  V9StartupInventoryCompletenessSafety
+  V9StartupInventoryCompletenessSafety ∧
+  V9CrashDispatchRoutingSafety
 
 @[qedup.proof of := V9SystemCompositionMaster]
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
@@ -849,6 +927,7 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_controller_lifecycle_inbox_safety_ok,
    v9_runtime_template_restore_safety_ok,
    v9_controller_coordinator_flow_safety_ok,
-   v9_startup_inventory_completeness_safety_ok⟩
+   v9_startup_inventory_completeness_safety_ok,
+   v9_crash_dispatch_routing_safety_ok⟩
 
 end Proofs.Properties.SystemCompositionV9
