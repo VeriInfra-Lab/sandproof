@@ -21,6 +21,7 @@ import Proofs.Units.ControllerService.DeltaBoxGuard.Proof.DeltaBoxGuard
 import Proofs.Units.ControllerService.LifecycleInbox.Proof.LifecycleInbox
 import Proofs.Units.ControllerService.StartupInventory.Proof.StartupInventory
 import Proofs.Units.HostNode.Inventory.Proof.Inventory
+import Proofs.Units.HostService.Scheduler.Proof.Scheduler
 import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
 import Proofs.Units.SandboxRuntime.RetirementPlan.Proof.RetirementPlan
 import Proofs.Units.SandboxRuntime.TemplateRestore.Proof.TemplateRestore
@@ -32,7 +33,7 @@ Assembles the pure control-plane, lifecycle protocol, center dispatch/reconcile 
 host-controller state machine, host-runtime decision & retirement verification, concurrent
 write-drain, DeltaBox kernel-mode guard, V4 terminal cleanup, Mode 2 `sandproof-branchd`
 isolation, and state-machine stuttering refinement verification kernel (`L3:KernelProved`,
-0 unresolved internal boundaries) across 9 verified Rust crates:
+0 unresolved internal boundaries) across 11 verified Rust crates:
 - **Mode 1 crash-resilient pause/unload/restore**: `LC_G1_StateContinuity ∧ LC_G2_UniqueExecution ∧
   LC_G3_SafeMaterialRetention`, genuine stuttering refinement & multi-step trace safety
   (`SystemRefinement`), `LC-G4` historical unload non-interference, formal rejection of
@@ -76,6 +77,7 @@ open Proofs.Units.ControllerService.DeltaBoxGuard
 open Proofs.Units.ControllerService.LifecycleInbox
 open Proofs.Units.ControllerService.StartupInventory
 open Proofs.Units.HostNode.Inventory
+open Proofs.Units.HostService.Scheduler
 open Proofs.Units.Protocol.Lifecycle
 open Proofs.Units.SandboxRuntime.RetirementPlan
 open Proofs.Units.SandboxRuntime.TemplateRestore
@@ -836,12 +838,53 @@ theorem v9_crash_dispatch_routing_safety_ok : V9CrashDispatchRoutingSafety :=
    pause_and_terminal_commands_crash_progress_ok,
    all12_commands_crash_progress_ok⟩
 
+/-- `sandproof-host-service` scheduler quiescence, non-empty progress, drain priority,
+and maintenance non-self-wake invariants (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_host_scheduler_safety",
+  uses := [
+    "unit:host_service::scheduler#sandbox_needs_scheduling_iff",
+    "unit:host_service::scheduler#classify_candidate_exhaustive",
+    "unit:host_service::scheduler#decide_scheduler_tick_sleep_iff",
+    "unit:host_service::scheduler#decide_scheduler_tick_drain_iff",
+    "unit:host_service::scheduler#decide_scheduler_tick_dispatch_iff",
+    "unit:host_service::scheduler#scheduler_quiescence",
+    "unit:host_service::scheduler#scheduler_progress",
+    "unit:host_service::scheduler#scheduler_drain_priority_and_non_starvation",
+    "unit:host_service::scheduler#decide_worker_wake_exhaustive",
+    "unit:host_service::scheduler#maintenance_never_self_wakes"
+  ],
+  stack := "pure_lean"]
+def V9HostSchedulerSafety : Prop :=
+  SandboxNeedsSchedulingIff ∧
+  ClassifyCandidateExhaustive ∧
+  DecideSchedulerTickSleepIff ∧
+  DecideSchedulerTickDrainIff ∧
+  DecideSchedulerTickDispatchIff ∧
+  SchedulerQuiescence ∧
+  SchedulerProgress ∧
+  SchedulerDrainPriorityAndNonStarvation ∧
+  DecideWorkerWakeExhaustive ∧
+  MaintenanceNeverSelfWakes
+
+@[qedup.proof of := V9HostSchedulerSafety]
+theorem v9_host_scheduler_safety_ok : V9HostSchedulerSafety :=
+  ⟨sandbox_needs_scheduling_iff_ok,
+   classify_candidate_exhaustive_ok,
+   decide_scheduler_tick_sleep_iff_ok,
+   decide_scheduler_tick_drain_iff_ok,
+   decide_scheduler_tick_dispatch_iff_ok,
+   scheduler_quiescence_ok,
+   scheduler_progress_ok,
+   scheduler_drain_priority_and_non_starvation_ok,
+   decide_worker_wake_exhaustive_ok,
+   maintenance_never_self_wakes_ok⟩
+
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
 pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness, M1–M3, V1/V2/V3/V4/V5/V6/V8,
 center dispatch routing, protocol invariants, main controller state machine, cross-layer `Promote`,
 DeltaBox kernel-mode guards, V4/V6 terminal cleanup & physical retirement, and genuine
 stuttering refinement trace safety) and Mode 2 `sandproof-branchd` multi-branch token/path/process
-isolation across 9 verified crates. -/
+isolation across 11 verified crates. -/
 @[qedup.property id := "v9_system_composition_master",
   uses := [
     "prop:pause_continue_safety#v9_pause_continue_safety",
@@ -870,7 +913,8 @@ isolation across 9 verified crates. -/
     "prop:system_composition_v9#v9_controller_coordinator_flow_safety",
     "prop:system_composition_v9#v9_startup_inventory_completeness_safety",
     "prop:system_composition_v9#v9_crash_dispatch_routing_safety",
-    "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master"
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master",
+    "prop:system_composition_v9#v9_host_scheduler_safety"
   ],
   stack := "pure_lean"]
 def V9SystemCompositionMaster : Prop :=
@@ -903,7 +947,8 @@ def V9SystemCompositionMaster : Prop :=
   V9ControllerCoordinatorFlowSafety ∧
   V9StartupInventoryCompletenessSafety ∧
   V9CrashDispatchRoutingSafety ∧
-  CrossServiceLivenessMaster
+  CrossServiceLivenessMaster ∧
+  V9HostSchedulerSafety
 
 @[qedup.proof of := V9SystemCompositionMaster]
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
@@ -936,6 +981,7 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_controller_coordinator_flow_safety_ok,
    v9_startup_inventory_completeness_safety_ok,
    v9_crash_dispatch_routing_safety_ok,
-   cross_service_liveness_master_ok⟩
+   cross_service_liveness_master_ok,
+   v9_host_scheduler_safety_ok⟩
 
 end Proofs.Properties.SystemCompositionV9
