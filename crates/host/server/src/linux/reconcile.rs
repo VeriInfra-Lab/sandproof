@@ -2,8 +2,13 @@
 
 use core::maintenance::slots::HostSlotPhase;
 use sandbox_controller_core as core;
-use sandproof_controller_service::application::{
-    can_install_host_slot_binding, host_slot_requires_launch_options,
+use sandproof_controller_service::application::can_install_host_slot_binding;
+use sandproof_controller_service::startup_inventory::{
+    ContextPairAdmission, ObservedNetworkRecordAudit, ObservedPhysicalResources,
+    ObservedPrepareFlags, ObservedProcessState, ObservedSlotAuditAction, ObservedSlotAuditInput,
+    ObservedSlotOwnership, ObservedVmRecordAudit, SlotRecordUniqueness, StartupSlotLaunchAction,
+    UncertainPrepareStatus, audit_host_slot_context_pair, audit_observed_slot_state,
+    classify_observed_slot_ownership, classify_slot_record_uniqueness, startup_slot_launch_action,
 };
 use sandproof_controller_service::{ControllerJournal, CreateOptions, HostSlotContext};
 use sandproof_node::{CredentialFault, LaunchCredentialStatus, LinuxWorker, ObservedSlot};
@@ -128,13 +133,15 @@ fn startup_launch_options(
     let mut launches = std::collections::BTreeMap::new();
     for (context, phase) in durable {
         let observed_phase = observed_phase_by_position.get(&context.position.0).copied();
-        if !host_slot_requires_launch_options(*phase, observed_phase) {
-            continue;
+        match startup_slot_launch_action(*phase, observed_phase) {
+            StartupSlotLaunchAction::IncludeLaunchOptions => {
+                launches.insert(
+                    context.binding.sandbox,
+                    (*context, create_options(context.binding.sandbox)?),
+                );
+            }
+            StartupSlotLaunchAction::SkipSlot => {}
         }
-        launches.insert(
-            context.binding.sandbox,
-            (*context, create_options(context.binding.sandbox)?),
-        );
     }
     Ok(launches)
 }
@@ -151,10 +158,15 @@ fn audit_host_slot_contexts(
     for records in [durable, observed] {
         let mut positions = std::collections::BTreeSet::new();
         let mut identities = std::collections::BTreeSet::new();
-        if records.iter().any(|(context, _)| {
-            !positions.insert(context.position.0) || !identities.insert(context.binding.vm.0)
-        }) {
-            return Err("duplicate bounded host position or VM identity".into());
+        for (context, _) in records {
+            let position_is_new = positions.insert(context.position.0);
+            let vm_id_is_new = identities.insert(context.binding.vm.0);
+            match classify_slot_record_uniqueness(position_is_new, vm_id_is_new) {
+                SlotRecordUniqueness::Unique => {}
+                SlotRecordUniqueness::DuplicatePositionOrVmId => {
+                    return Err("duplicate bounded host position or VM identity".into());
+                }
+            }
         }
     }
     let observed_by_position: std::collections::BTreeMap<_, _> = observed
@@ -165,29 +177,29 @@ fn audit_host_slot_contexts(
         durable.iter().map(|record| record.0.position.0).collect();
     for (context, phase) in durable {
         let host = observed_by_position.get(&context.position.0).copied();
-        let valid = match (phase, host) {
-            (HostSlotPhase::Occupied, None) => {
-                context.expected_previous.is_none() && can_install(context)
+        let install_allowed = can_install(context);
+        match audit_host_slot_context_pair(*context, *phase, host.copied(), install_allowed) {
+            ContextPairAdmission::AdmitFreshInstall
+            | ContextPairAdmission::AdmitRebindAfterFree
+            | ContextPairAdmission::AdmitExactMatch
+            | ContextPairAdmission::AdmitReleaseLagOccupied
+            | ContextPairAdmission::AdmitReleaseLagRetiring
+            | ContextPairAdmission::AdmitFreeTombstone => {}
+            ContextPairAdmission::RejectBindingMismatch
+            | ContextPairAdmission::RejectNonMonotoneVmId
+            | ContextPairAdmission::RejectInstallForbidden
+            | ContextPairAdmission::RejectInvalidPhaseLag => {
+                return Err("bounded host binding differs from durable controller position".into());
             }
-            (HostSlotPhase::Occupied, Some((prior, HostSlotPhase::Free))) => {
-                context.expected_previous == Some(prior.binding.vm)
-                    && context.binding.vm.0 > prior.binding.vm.0
-                    && can_install(context)
-            }
-            (HostSlotPhase::Occupied, Some((current, HostSlotPhase::Occupied)))
-            | (HostSlotPhase::Releasing, Some((current, _)))
-            | (HostSlotPhase::Free, Some((current, HostSlotPhase::Free))) => context == current,
-            _ => false,
-        };
-        if !valid {
-            return Err("bounded host binding differs from durable controller position".into());
         }
     }
-    if observed
-        .iter()
-        .any(|(context, _)| !durable_positions.contains(&context.position.0))
-    {
-        return Err("bounded host position has no durable controller binding".into());
+    for (context, _) in observed {
+        match classify_observed_slot_ownership(durable_positions.contains(&context.position.0)) {
+            ObservedSlotOwnership::MatchedDurable => {}
+            ObservedSlotOwnership::OrphanObserved => {
+                return Err("bounded host position has no durable controller binding".into());
+            }
+        }
     }
     Ok(())
 }
@@ -215,69 +227,82 @@ fn audit_host_slot(
     if !planned {
         return Err("host slot has no matching durable resource plan".into());
     }
-    if slot.helper_pending {
-        // The exact occupied incarnation has a known live helper. Keep
-        // its outcome unknown locally; other positions may recover and
-        // serve queries. Identity/config corruption already failed above.
-        return Ok(());
-    }
-    if (slot.aborted_unlaunched || slot.failed_prepare_reclaimed)
-        && ((slot.aborted_unlaunched && slot.process.is_some())
-            || slot.network_inode.is_some()
-            || slot.disk_inode.is_some()
-            || slot.cgroup_inode.is_some())
-    {
-        return Err("reclaimed failed PrepareVm still has physical resources".into());
-    }
-    if slot.claim_present && slot.process.is_none() && !slot.aborted_unlaunched {
-        // A claim from the exact current uncertain PrepareVm may be
-        // an interrupted pre-launch. The per-sandbox recovery path
-        // will reclaim it or park this sandbox. All other claims
-        // remain a global startup error, never an inferred stop.
-        if record.phase == core::Phase::Destroyed
-            || !has_current_uncertain_prepare(journal, world, slot, uncertain)?
-        {
-            return Err(
-                "VM claim has no exact process record; manual reconciliation required".into(),
-            );
+    let process_state = match slot.process.as_ref() {
+        None => ObservedProcessState::Absent,
+        Some(process) if process.state == sandbox_runtime::VmState::Stopped => {
+            ObservedProcessState::Stopped
+        }
+        Some(_) => ObservedProcessState::LiveOrUnknown,
+    };
+    let vm_record = world.vm_record(slot.vm).map(|vm| ObservedVmRecordAudit {
+        identity_matches: vm.sandbox == slot.sandbox && vm.generation == slot.generation,
+        reclaimed: vm.status == core::VmStatus::Reclaimed,
+    });
+    let network_record = world
+        .slot_record(slot.slot)
+        .map(|network| ObservedNetworkRecordAudit {
+            identity_matches: network.sandbox == slot.sandbox
+                && network.generation == slot.generation
+                && network.vm == slot.vm,
+            reclaimed: network.reclaimed,
+        });
+    let input = ObservedSlotAuditInput {
+        sandbox_phase: record.phase,
+        helper_pending: slot.helper_pending,
+        prepare_flags: ObservedPrepareFlags {
+            aborted_unlaunched: slot.aborted_unlaunched,
+            failed_prepare_reclaimed: slot.failed_prepare_reclaimed,
+        },
+        claim_present: slot.claim_present,
+        process_state,
+        resources: ObservedPhysicalResources {
+            has_network: slot.network_inode.is_some(),
+            has_disk: slot.disk_inode.is_some(),
+            has_cgroup: slot.cgroup_inode.is_some(),
+        },
+        uncertain_prepare: UncertainPrepareStatus::NotQueried,
+        vm_record,
+        network_record,
+    };
+    let action = match audit_observed_slot_state(input) {
+        ObservedSlotAuditAction::RequireCurrentUncertainPrepare => {
+            let status = if has_current_uncertain_prepare(journal, world, slot, uncertain)? {
+                UncertainPrepareStatus::Matched
+            } else {
+                UncertainPrepareStatus::Absent
+            };
+            audit_observed_slot_state(ObservedSlotAuditInput {
+                uncertain_prepare: status,
+                ..input
+            })
+        }
+        other => other,
+    };
+    match action {
+        ObservedSlotAuditAction::Accept | ObservedSlotAuditAction::AcceptHelperPending => Ok(()),
+        ObservedSlotAuditAction::RequireCurrentUncertainPrepare
+        | ObservedSlotAuditAction::RejectClaimWithoutProcess => {
+            Err("VM claim has no exact process record; manual reconciliation required".into())
+        }
+        ObservedSlotAuditAction::RejectFailedPrepareResidue => {
+            Err("reclaimed failed PrepareVm still has physical resources".into())
+        }
+        ObservedSlotAuditAction::RejectVmIdentityMismatch => {
+            Err("host VM identity differs from durable resource".into())
+        }
+        ObservedSlotAuditAction::RejectReclaimedVmResidue => {
+            Err("reclaimed VM still has physical resources".into())
+        }
+        ObservedSlotAuditAction::RejectNetworkIdentityMismatch => {
+            Err("host network identity differs from durable resource".into())
+        }
+        ObservedSlotAuditAction::RejectReclaimedNetworkResidue => {
+            Err("reclaimed network slot still exists on host".into())
+        }
+        ObservedSlotAuditAction::RejectDestroyedLiveVm => {
+            Err("terminal sandbox still has a live or unobservable VM".into())
         }
     }
-    if let Some(vm) = world.vm_record(slot.vm) {
-        if vm.sandbox != slot.sandbox || vm.generation != slot.generation {
-            return Err("host VM identity differs from durable resource".into());
-        }
-        if vm.status == core::VmStatus::Reclaimed
-            && (slot.disk_inode.is_some()
-                || slot.network_inode.is_some()
-                || slot.cgroup_inode.is_some()
-                || slot
-                    .process
-                    .as_ref()
-                    .is_some_and(|process| process.state != sandbox_runtime::VmState::Stopped))
-        {
-            return Err("reclaimed VM still has physical resources".into());
-        }
-    }
-    if let Some(network) = world.slot_record(slot.slot) {
-        if network.sandbox != slot.sandbox
-            || network.generation != slot.generation
-            || network.vm != slot.vm
-        {
-            return Err("host network identity differs from durable resource".into());
-        }
-        if network.reclaimed && slot.network_inode.is_some() {
-            return Err("reclaimed network slot still exists on host".into());
-        }
-    }
-    if record.phase == core::Phase::Destroyed
-        && slot
-            .process
-            .as_ref()
-            .is_some_and(|process| process.state != sandbox_runtime::VmState::Stopped)
-    {
-        return Err("terminal sandbox still has a live or unobservable VM".into());
-    }
-    Ok(())
 }
 
 fn audit_launch_credential_binding(

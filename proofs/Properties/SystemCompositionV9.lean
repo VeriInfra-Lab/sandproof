@@ -17,6 +17,8 @@ import Proofs.Units.ControllerCore.WorkflowEffects.Proof.WorkflowEffects
 import Proofs.Units.ControllerService.CoordinatorFlow.Proof.CoordinatorFlow
 import Proofs.Units.ControllerService.DeltaBoxGuard.Proof.DeltaBoxGuard
 import Proofs.Units.ControllerService.LifecycleInbox.Proof.LifecycleInbox
+import Proofs.Units.ControllerService.StartupInventory.Proof.StartupInventory
+import Proofs.Units.HostNode.Inventory.Proof.Inventory
 import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
 import Proofs.Units.SandboxRuntime.RetirementPlan.Proof.RetirementPlan
 import Proofs.Units.SandboxRuntime.TemplateRestore.Proof.TemplateRestore
@@ -68,6 +70,8 @@ open Proofs.Units.ControllerCore.WorkflowEffects
 open Proofs.Units.ControllerService.CoordinatorFlow
 open Proofs.Units.ControllerService.DeltaBoxGuard
 open Proofs.Units.ControllerService.LifecycleInbox
+open Proofs.Units.ControllerService.StartupInventory
+open Proofs.Units.HostNode.Inventory
 open Proofs.Units.Protocol.Lifecycle
 open Proofs.Units.SandboxRuntime.RetirementPlan
 open Proofs.Units.SandboxRuntime.TemplateRestore
@@ -696,6 +700,61 @@ theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSa
    reconcile_dispatched_post_commit_action_exhaustive_ok,
    host_slot_requires_launch_options_iff_ok⟩
 
+/-- Cold-start host-slot inventory completeness across `sandproof-controller-service`
+(`startup_inventory`) and `sandproof-node` (`linux::inventory`), proving exact admission
+of all 6 legal WAL lag pairs and 100% launch-option agreement (`L3:KernelProved`,
+0 external axioms). -/
+@[qedup.property id := "v9_startup_inventory_completeness_safety",
+  uses := [
+    "unit:controller_service::startup_inventory#host_slot_contexts_equal_iff",
+    "unit:controller_service::startup_inventory#classify_slot_record_uniqueness_exhaustive",
+    "unit:controller_service::startup_inventory#classify_observed_slot_ownership_exhaustive",
+    "unit:controller_service::startup_inventory#audit_host_slot_context_pair_exhaustive",
+    "unit:controller_service::startup_inventory#audit_host_slot_context_pair_rejects_non_monotone_and_mismatch",
+    "unit:controller_service::startup_inventory#startup_slot_launch_action_exhaustive",
+    "unit:controller_service::startup_inventory#audit_observed_slot_state_exhaustive",
+    "unit:controller_service::startup_inventory#audit_observed_slot_state_lazy_query_resolves",
+    "unit:controller_service::startup_inventory#audit_observed_slot_state_guards_destroyed_and_reclaimed",
+    "unit:host_node::inventory#classify_physical_slot_record_exhaustive",
+    "unit:host_node::inventory#decide_inventory_launch_lookup_exhaustive",
+    "unit:host_node::inventory#node_inventory_launch_agreement",
+    "unit:host_node::inventory#crash_startup_admission_completeness",
+    "unit:host_node::inventory#crash_startup_admission_completeness_rejects_invalid_lag"
+  ],
+  stack := "pure_lean"]
+def V9StartupInventoryCompletenessSafety : Prop :=
+  HostSlotContextsEqualIff ∧
+  ClassifySlotRecordUniquenessExhaustive ∧
+  ClassifyObservedSlotOwnershipExhaustive ∧
+  AuditHostSlotContextPairExhaustive ∧
+  AuditHostSlotContextPairRejectsNonMonotoneAndMismatch ∧
+  StartupSlotLaunchActionExhaustive ∧
+  AuditObservedSlotStateExhaustive ∧
+  AuditObservedSlotStateLazyQueryResolves ∧
+  AuditObservedSlotStateGuardsDestroyedAndReclaimed ∧
+  ClassifyPhysicalSlotRecordExhaustive ∧
+  DecideInventoryLaunchLookupExhaustive ∧
+  NodeInventoryLaunchAgreement ∧
+  CrashStartupAdmissionCompleteness ∧
+  CrashStartupAdmissionCompletenessRejectsInvalidLag
+
+@[qedup.proof of := V9StartupInventoryCompletenessSafety]
+theorem v9_startup_inventory_completeness_safety_ok : V9StartupInventoryCompletenessSafety :=
+  ⟨host_slot_contexts_equal_iff_ok,
+   classify_slot_record_uniqueness_exhaustive_ok,
+   classify_observed_slot_ownership_exhaustive_ok,
+   audit_host_slot_context_pair_exhaustive_ok,
+   audit_host_slot_context_pair_rejects_non_monotone_and_mismatch_ok,
+   startup_slot_launch_action_exhaustive_ok,
+   audit_observed_slot_state_exhaustive_ok,
+   audit_observed_slot_state_lazy_query_resolves_ok,
+   audit_observed_slot_state_guards_destroyed_and_reclaimed_ok,
+   classify_physical_slot_record_exhaustive_ok,
+   decide_inventory_launch_lookup_exhaustive_ok,
+   node_inventory_launch_agreement_ok,
+   crash_startup_admission_completeness_ok,
+   crash_startup_admission_completeness_rejects_invalid_lag_ok⟩
+
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
 pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness, M1–M3, V1/V2/V3/V4/V5/V6/V8,
 center dispatch routing, protocol invariants, main controller state machine, cross-layer `Promote`,
@@ -727,7 +786,8 @@ isolation across 9 verified crates. -/
     "prop:system_composition_v9#v9_center_lifecycle_state_safety",
     "prop:system_composition_v9#v9_controller_lifecycle_inbox_safety",
     "prop:system_composition_v9#v9_runtime_template_restore_safety",
-    "prop:system_composition_v9#v9_controller_coordinator_flow_safety"
+    "prop:system_composition_v9#v9_controller_coordinator_flow_safety",
+    "prop:system_composition_v9#v9_startup_inventory_completeness_safety"
   ],
   stack := "pure_lean"]
 def V9SystemCompositionMaster : Prop :=
@@ -757,7 +817,8 @@ def V9SystemCompositionMaster : Prop :=
   V9CenterLifecycleStateSafety ∧
   V9ControllerLifecycleInboxSafety ∧
   V9RuntimeTemplateRestoreSafety ∧
-  V9ControllerCoordinatorFlowSafety
+  V9ControllerCoordinatorFlowSafety ∧
+  V9StartupInventoryCompletenessSafety
 
 @[qedup.proof of := V9SystemCompositionMaster]
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
@@ -787,6 +848,7 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_center_lifecycle_state_safety_ok,
    v9_controller_lifecycle_inbox_safety_ok,
    v9_runtime_template_restore_safety_ok,
-   v9_controller_coordinator_flow_safety_ok⟩
+   v9_controller_coordinator_flow_safety_ok,
+   v9_startup_inventory_completeness_safety_ok⟩
 
 end Proofs.Properties.SystemCompositionV9
