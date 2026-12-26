@@ -463,49 +463,44 @@ async fn branchd_registers_and_serves_64_branches_concurrently() {
     server.shutdown().await;
 }
 
+async fn assert_proc_root_rejections(client: &mut ControlClient) {
+    // B5: /proc/<self>/root and /proc/1/root must be rejected fail-closed.
+    let self_proc_root = std::path::PathBuf::from(format!("/proc/{}/root", std::process::id()));
+    for (branch_id, root_path, keeper_pid) in [
+        ("branch-self-proc-root", self_proc_root, None),
+        (
+            "branch-init-proc-root",
+            std::path::PathBuf::from("/proc/1/root"),
+            Some(1),
+        ),
+    ] {
+        assert!(
+            client
+                .register_branch(RegisterBranchRequest {
+                    branch_id: branch_id.into(),
+                    port: 0,
+                    bind_host: None,
+                    root_path,
+                    keeper_pid,
+                    cgroup_path: None,
+                    auth_token: "sdk-251-token".into(),
+                    default_user: Some("root".into()),
+                    default_workdir: None,
+                    env_vars: None,
+                })
+                .await
+                .is_err()
+        );
+    }
+}
+
 #[tokio::test]
 async fn branchd_sdk_251_files_and_proc_root() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let sock = tmp.path().join("branchd-sdk251-files.sock");
     let server = BranchdServer::start(test_daemon_config(sock.clone())).unwrap();
     let mut client = ControlClient::connect(&sock).await.unwrap();
-
-    // B5: /proc/<self>/root and /proc/1/root must be rejected fail-closed.
-    let self_proc_root = std::path::PathBuf::from(format!("/proc/{}/root", std::process::id()));
-    assert!(
-        client
-            .register_branch(RegisterBranchRequest {
-                branch_id: "branch-self-proc-root".into(),
-                port: 0,
-                bind_host: None,
-                root_path: self_proc_root,
-                keeper_pid: None,
-                cgroup_path: None,
-                auth_token: "sdk-251-token".into(),
-                default_user: Some("root".into()),
-                default_workdir: None,
-                env_vars: None,
-            })
-            .await
-            .is_err()
-    );
-    assert!(
-        client
-            .register_branch(RegisterBranchRequest {
-                branch_id: "branch-init-proc-root".into(),
-                port: 0,
-                bind_host: None,
-                root_path: std::path::PathBuf::from("/proc/1/root"),
-                keeper_pid: Some(1),
-                cgroup_path: None,
-                auth_token: "sdk-251-token".into(),
-                default_user: Some("root".into()),
-                default_workdir: None,
-                env_vars: None,
-            })
-            .await
-            .is_err()
-    );
+    assert_proc_root_rejections(&mut client).await;
 
     let mut keeper = std::process::Command::new("sleep")
         .arg("30")
