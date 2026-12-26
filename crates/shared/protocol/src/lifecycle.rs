@@ -45,8 +45,8 @@ pub use promote::{
 pub use promote_diff::{
     MAX_PROMOTE_DIFF_BYTES, MAX_PROMOTE_DIFF_ENTRIES, MAX_PROMOTE_PATH_BYTES,
     PROMOTE_DIFF_FORMAT_VERSION, PROMOTE_DIFF_HASH_DOMAIN, PromoteDiffEntryDecision,
-    PromoteDiffManifest, PromoteDiffOp, PromoteDiffValidationError, PromoteDiffValidationSummary,
-    PromotePathFlags, decide_promote_diff_entry, inspect_promote_diff_path, validate_diff_manifest,
+    PromoteDiffManifest, PromoteDiffOp, PromotePathFlags, decide_promote_diff_entry,
+    inspect_promote_diff_path,
 };
 pub use public::{
     CreateParameters, PublicAcceptance, PublicCreateRequest, PublicDestroyRequest,

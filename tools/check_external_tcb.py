@@ -21,6 +21,8 @@ FORBIDDEN_KEYWORDS = (
     "unsafe",
     "partial",
     "opaque",
+    "extern",
+    "implemented_by",
 )
 FORBIDDEN_RE = re.compile(r"\b(?:" + "|".join(FORBIDDEN_KEYWORDS) + r")\b")
 ATTR_RE = re.compile(r'@\[\s*(rust_type|rust_fun)\s+"([^"]+)"\s*\]', re.DOTALL)

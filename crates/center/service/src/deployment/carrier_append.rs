@@ -1,5 +1,6 @@
 use super::CenterAssemblyInputs;
 use crate::{CheckpointSavePolicy, business::RegistryMetadata};
+use sandproof_center_core::DecisionError;
 use sandproof_center_store::{
     RedisLedger, StoreError, WriterLease,
     authority::{AuthorityError, AuthorityState, CenterAuthority},
@@ -150,13 +151,15 @@ impl CenterAssemblyInputs {
         }
         let already_registered = original.metadata.registration_matches(expanded);
         let revision = if already_registered {
-            // Reaffirm the exact original payload through CenterAuthority::attach
-            // so attachment bounds and fencing checks are never bypassed.
-            let authority = CenterAuthority::attach(ledger).map_err(|error| match error {
-                AuthorityError::Store(store) => store,
-                AuthorityError::Decision(_) => StoreError::Capacity,
-                AuthorityError::RecoveryRequired => StoreError::WriteFenced,
-            })?;
+            // Reaffirm the exact verified snapshot through CenterAuthority::attach_observed
+            // so attachment bounds, fencing checks, and the CAS revision pin all hold.
+            let authority =
+                CenterAuthority::attach_observed(ledger, observed).map_err(|error| match error {
+                    AuthorityError::Store(store) => store,
+                    AuthorityError::Decision(DecisionError::Capacity) => StoreError::Capacity,
+                    AuthorityError::Decision(_) => StoreError::Conflict,
+                    AuthorityError::RecoveryRequired => StoreError::WriteFenced,
+                })?;
             authority.revision().map_err(|_| StoreError::WriteFenced)?
         } else {
             if !original.metadata.registration_matches(expected) {
