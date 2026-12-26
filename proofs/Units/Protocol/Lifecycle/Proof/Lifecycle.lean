@@ -712,7 +712,7 @@ theorem validate_accepted_intent_guards_ok : ValidateAcceptedIntentGuards := by
           · simp only [hRet, decide_false, Bool.false_eq_true, ↓reduceIte, ok.injEq,
               core.result.Result.Err.injEq, reduceCtorEq, false_iff, not_and, true_implies]
             intro h1 h2
-            exact hRet ⟨h1, h2⟩
+            exact False.elim (hRet ⟨h1, h2⟩)
   · intro cm cd req ret ver
     unfold lifecycle.authority.validate_accepted_intent_fields
     cases cm
@@ -734,7 +734,7 @@ theorem validate_accepted_intent_guards_ok : ValidateAcceptedIntentGuards := by
           · simp only [hRet, decide_false, Bool.false_eq_true, ↓reduceIte, ok.injEq,
               reduceCtorEq, false_iff, not_and, true_implies]
             intro h1 h2
-            exact hRet ⟨h1, h2⟩
+            exact False.elim (hRet ⟨h1, h2⟩)
 
 /-! ## Theorem 6: `is_terminal_result_fields` -/
 
@@ -1225,11 +1225,11 @@ theorem resume_observation_guards_ok : ResumeObservationGuards := by
           cases hExt : fields.current_renew_extend_only
           · simp only [hExt] at hEnd
             have hEqEnd : facts.end_at_ms = IScalar.hcast .U64 fields.current_renew_end_at_ms :=
-              UScalar.eq_of_val_eq (by omega)
+              UScalar.eq_of_val_eq (by rw [hCast]; omega)
             simp [hNotNeg, hCf, hExt, hEqEnd, lift, bind_tc_ok]
           · simp only [hExt] at hEnd
             have hLeEnd : facts.end_at_ms ≥ IScalar.hcast .U64 fields.current_renew_end_at_ms := by
-              scalar_tac
+              rw [UScalar.ge_iff]; rw [hCast]; omega
             simp [hNotNeg, hCf, hExt, hLeEnd, lift, bind_tc_ok]
       · have hNc := hOther (fun h => by cases hOp.symm.trans h) (fun h => by cases hOp.symm.trans h)
         subst hNc
@@ -1718,7 +1718,7 @@ theorem create_observation_guards_ok : CreateObservationGuards := by
         ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte, bind_tc_ok]
       cases hRead : readiness with
       | Refused reason =>
-        rcases hRef reason rfl with ⟨hHist, hV1, hOe, _, hCur⟩
+        rcases hRef reason hRead with ⟨hHist, hV1, hOe, _, hCur⟩
         have hV1' : fields.original_accepted_version = 1#u64 := UScalar.eq_of_val_eq hV1
         rw [hOe] at hOo
         unfold lifecycle.observation.create_refusal_matches_fields
@@ -1739,17 +1739,17 @@ theorem create_observation_guards_ok : CreateObservationGuards := by
           have hNotLe : ¬(fields.current_accepted_version ≤ fields.original_accepted_version) := by
             scalar_tac
           cases hOp : fields.current_op_kind
-          · have hNc := hOther (by intro h; cases h) (by intro h; cases h)
-            cases readiness <;> simp at hNc
+          · have hNc := hOther (fun h => by cases hOp.symm.trans h) (fun h => by cases hOp.symm.trans h)
+            cases hRead <;> simp at hNc
             simp [hGt, hKd]
-          · cases readiness with
+          · cases hRead with
             | NotCurrent => simp [hGt, hKd]
             | NotRunning | Expired | Pending =>
-              rcases hUnl rfl (by intro h; cases h) with ⟨hSrc, _⟩
+              rcases hUnl hOp (by intro h; cases h) with ⟨hSrc, _⟩
               have hCr := continued_request_fields_of_eq (t := target_inc) hGt hOo hOc
               simp [hSrc, hKd, hCr, bind_tc_ok]
             | Observed facts =>
-              rcases hUnl rfl (by intro h; cases h) with ⟨hSrc, hObs⟩
+              rcases hUnl hOp (by intro h; cases h) with ⟨hSrc, hObs⟩
               rcases hObs facts rfl with ⟨hHist, hD, hS1, hLeMax, hMaxVal, hS2, hObsLt, hMaxLe⟩
               have hCr := continued_request_fields_of_eq (t := target_inc) hGt hOo hOc
               have hCf := (continued_facts_iff facts).mpr ⟨hS1, hS2, hObsLt, hMaxLe⟩
@@ -1762,17 +1762,17 @@ theorem create_observation_guards_ok : CreateObservationGuards := by
                 have hMax1Eq : max1 = facts.max_end_at_ms := UScalar.eq_of_val_eq (by omega)
                 simp [hSrc, hKd, hCr, hHist, hCf, hD, hAdd, hMax1Eq, option_u64_eq_spec,
                   lift, bind_tc_ok]
-            | Refused r => exact False.elim (hNotRef r rfl)
-          · have hNc := hOther (by intro h; cases h) (by intro h; cases h)
-            cases readiness <;> simp at hNc
+            | Refused r => exact False.elim (hNotRef r hRead)
+          · have hNc := hOther (fun h => by cases hOp.symm.trans h) (fun h => by cases hOp.symm.trans h)
+            cases hRead <;> simp at hNc
             simp [hGt, hKd]
-          · rcases hRen rfl with ⟨hInc, _, hNotNc, hObs⟩
+          · rcases hRen hOp with ⟨hInc, _, hNotNc, hObs⟩
             simp only [hInc, hNotLe, hKd, inc_ne_spec, ne_eq, not_true_eq_false, decide_false,
               Bool.false_eq_true, ↓reduceIte, bind_tc_ok]
-            cases readiness with
+            cases hRead with
             | NotCurrent => exact False.elim (hNotNc rfl)
             | NotRunning | Expired | Pending => simp
-            | Refused r => exact False.elim (hNotRef r rfl)
+            | Refused r => exact False.elim (hNotRef r hRead)
             | Observed facts =>
               rcases hObs facts rfl with ⟨hHist, hGe, hD, hS1, hLeMax, hMaxVal, hS2, hObsLt, hMaxLe, hEnd⟩
               unfold lifecycle.observation.facts_match_renewed
@@ -1793,22 +1793,22 @@ theorem create_observation_guards_ok : CreateObservationGuards := by
                 cases hExt : fields.current_renew_extend_only
                 · simp only [hExt] at hEnd
                   have hEqEnd : facts.end_at_ms = IScalar.hcast .U64 fields.current_renew_end_at_ms :=
-                    UScalar.eq_of_val_eq (by omega)
+                    UScalar.eq_of_val_eq (by rw [hCast]; omega)
                   simp [hHist, hNotNeg, hD, hS1', hAdd, hMax1Eq, hS2', hObs', hMax', hExt,
                     hEqEnd, inc_eq_spec, option_u64_eq_spec, lift, bind_tc_ok]
                 · simp only [hExt] at hEnd
                   have hLeEnd : facts.end_at_ms ≥ IScalar.hcast .U64 fields.current_renew_end_at_ms := by
-                    scalar_tac
+                    rw [UScalar.ge_iff]; rw [hCast]; omega
                   simp [hHist, hNotNeg, hD, hS1', hAdd, hMax1Eq, hS2', hObs', hMax', hExt,
                     hLeEnd, inc_eq_spec, option_u64_eq_spec, lift, bind_tc_ok]
-          · have hNc := hOther (by intro h; cases h) (by intro h; cases h)
-            cases readiness <;> simp at hNc
+          · have hNc := hOther (fun h => by cases hOp.symm.trans h) (fun h => by cases hOp.symm.trans h)
+            cases hRead <;> simp at hNc
             simp [hGt, hKd]
         · rcases hSame hMatch hNotRef with ⟨hNotNc, hObs⟩
-          cases readiness with
+          cases hRead with
           | NotCurrent => exact False.elim (hNotNc rfl)
           | NotRunning | Expired | Pending => simp
-          | Refused r => exact False.elim (hNotRef r rfl)
+          | Refused r => exact False.elim (hNotRef r hRead)
           | Observed facts =>
             rcases hObs facts rfl with ⟨hHist, hD, hS1, hLe1, hEndVal, hLe2, hMaxVal, hS2, hObsLt, hMaxLe⟩
             unfold lifecycle.observation.facts_match_create
@@ -1934,7 +1934,8 @@ theorem manifest_file_and_drive_bounds_spec_ok : ManifestFileAndDriveBoundsSpec 
   | State =>
     by_cases h0 : index = 0#usize
     · have h0v : index.val = 0 := by rw [h0]; rfl
-      simp only [h0, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, h0v, ne_eq,
+      have h0z : (0#usize : Std.Usize).val = 0 := rfl
+      simp only [h0, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, h0v, h0z, ne_eq,
         not_true_eq_false, true_and, and_true, false_and, reduceCtorEq, false_or, true_or]
       exact ⟨hTail.1, ⟨fun h => False.elim (hTail.2.1 h), by simp⟩,
         hTail.2.2.1, hTail.2.2.2.1, hTail.2.2.2.2⟩
@@ -1944,7 +1945,8 @@ theorem manifest_file_and_drive_bounds_spec_ok : ManifestFileAndDriveBoundsSpec 
   | Memory =>
     by_cases h1 : index = 1#usize
     · have h1v : index.val = 1 := by rw [h1]; rfl
-      simp only [h1, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, h1v, ne_eq,
+      have h1o : (1#usize : Std.Usize).val = 1 := rfl
+      simp only [h1, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, h1v, h1o, ne_eq,
         not_true_eq_false, true_and, and_true, false_and, reduceCtorEq, false_or, true_or]
       exact ⟨hTail.1, ⟨fun h => False.elim (hTail.2.1 h), by simp⟩,
         hTail.2.2.1, hTail.2.2.2.1, hTail.2.2.2.2⟩
