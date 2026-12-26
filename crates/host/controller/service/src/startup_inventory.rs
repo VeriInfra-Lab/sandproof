@@ -187,13 +187,28 @@ pub enum StartupSlotLaunchAction {
     SkipSlot,
 }
 
+/// Return `true` iff `durable_phase` is `Occupied | Releasing` and the
+/// physical host slot is still `Some(HostSlotPhase::Occupied)`, covering the
+/// crash window between durable `BeginRelease` (`Releasing`) and physical
+/// host-slot release while excluding `Free` or already-retiring physical slots.
+#[must_use]
+pub fn host_slot_requires_launch_options(
+    durable_phase: HostSlotPhase,
+    observed_phase: Option<HostSlotPhase>,
+) -> bool {
+    matches!(
+        durable_phase,
+        HostSlotPhase::Occupied | HostSlotPhase::Releasing
+    ) && matches!(observed_phase, Some(HostSlotPhase::Occupied))
+}
+
 /// Decide whether cold-start inventory must include original launch options
 /// for a durable host slot.
 pub fn startup_slot_launch_action(
     durable_phase: HostSlotPhase,
     observed_phase: Option<HostSlotPhase>,
 ) -> StartupSlotLaunchAction {
-    if crate::application::host_slot_requires_launch_options(durable_phase, observed_phase) {
+    if host_slot_requires_launch_options(durable_phase, observed_phase) {
         StartupSlotLaunchAction::IncludeLaunchOptions
     } else {
         StartupSlotLaunchAction::SkipSlot

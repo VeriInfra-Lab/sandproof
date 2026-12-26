@@ -186,12 +186,10 @@ theorem startup_slot_launch_action_exhaustive_ok :
   intro durable_phase observed_phase
   cases durable_phase <;> cases observed_phase with
   | none =>
-    simp [startup_slot_launch_action,
-      application.coordinator.recovery.host_slot_requires_launch_options, bind_tc_ok]
+    simp [startup_slot_launch_action, host_slot_requires_launch_options, bind_tc_ok]
   | some obs =>
     cases obs <;>
-      simp [startup_slot_launch_action,
-        application.coordinator.recovery.host_slot_requires_launch_options, bind_tc_ok]
+      simp [startup_slot_launch_action, host_slot_requires_launch_options, bind_tc_ok]
 
 private def isAbsentB : ObservedProcessState → Bool
   | .Absent => true
