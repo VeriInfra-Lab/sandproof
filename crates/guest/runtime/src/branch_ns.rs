@@ -2457,11 +2457,12 @@ mod tests {
         requeue_symlink_target("next", &mut followed_ok, &mut stack, &mut pending).unwrap();
         assert_eq!(followed_ok, MAX_SYMLINK_DEPTH);
 
-        let (state, ticks) = parse_proc_stat(
+        let (state, pgrp, ticks) = parse_proc_stat_fields(
             "1234 (odd ) proc) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20",
         )
         .unwrap();
         assert_eq!(state, 'S');
+        assert_eq!(pgrp, 2);
         assert_eq!(ticks, 987_654);
     }
 
