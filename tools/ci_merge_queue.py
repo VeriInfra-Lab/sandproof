@@ -16,7 +16,7 @@ QUEUE_PREFIX = 'refs/heads/gh-readonly-queue/main/'
 PREFIX = '/repos/' + REPOSITORY + '/'
 QUERY = '''
 query ($ref: String!) {
-  repository(owner: "VeriInfra-Lab", name: "sandproof") {
+  repository(owner: "VeriInfra-Lab", name: "verinest") {
     nameWithOwner databaseId
     base: ref(qualifiedName: "refs/heads/main") { target { oid } }
     integration: ref(qualifiedName: "refs/heads/integration") { target { oid } }

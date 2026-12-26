@@ -56,6 +56,7 @@ pub(super) mod checkpoint_preparation;
 mod checkpoint_restore_control;
 #[cfg(unix)]
 mod checkpoint_sdk_data;
+mod crash_dispatch;
 pub use branching::{HostBranchControl, HostBranchPermit};
 #[cfg(unix)]
 pub use checkpoint_restore_control::{

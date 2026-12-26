@@ -3,6 +3,7 @@ import Proofs.Models.LifecycleKernel
 import Proofs.Properties.PauseContinueSafety
 import Proofs.Properties.ResumeLineageSafety
 import Proofs.Properties.MaterialRetentionSafety
+import Proofs.Properties.CrossServiceLiveness.CrossServiceLiveness
 import Proofs.Properties.HostRuntimeSafety
 import Proofs.Properties.Mode2BranchdIsolationSafety
 import Proofs.Properties.SystemRefinement.Contract
@@ -15,8 +16,12 @@ import Proofs.Units.ControllerCore.StateMachine.Proof.StateMachine
 import Proofs.Units.ControllerCore.TerminalCleanup.Proof.TerminalCleanup
 import Proofs.Units.ControllerCore.WorkflowEffects.Proof.WorkflowEffects
 import Proofs.Units.ControllerService.CoordinatorFlow.Proof.CoordinatorFlow
+import Proofs.Units.ControllerService.CrashDispatch.Proof.CrashDispatch
 import Proofs.Units.ControllerService.DeltaBoxGuard.Proof.DeltaBoxGuard
 import Proofs.Units.ControllerService.LifecycleInbox.Proof.LifecycleInbox
+import Proofs.Units.ControllerService.StartupInventory.Proof.StartupInventory
+import Proofs.Units.HostNode.Inventory.Proof.Inventory
+import Proofs.Units.HostService.Scheduler.Proof.Scheduler
 import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
 import Proofs.Units.SandboxRuntime.RetirementPlan.Proof.RetirementPlan
 import Proofs.Units.SandboxRuntime.TemplateRestore.Proof.TemplateRestore
@@ -28,7 +33,7 @@ Assembles the pure control-plane, lifecycle protocol, center dispatch/reconcile 
 host-controller state machine, host-runtime decision & retirement verification, concurrent
 write-drain, DeltaBox kernel-mode guard, V4 terminal cleanup, Mode 2 `sandproof-branchd`
 isolation, and state-machine stuttering refinement verification kernel (`L3:KernelProved`,
-0 unresolved internal boundaries) across 9 verified Rust crates:
+0 unresolved internal boundaries) across 11 verified Rust crates:
 - **Mode 1 crash-resilient pause/unload/restore**: `LC_G1_StateContinuity ∧ LC_G2_UniqueExecution ∧
   LC_G3_SafeMaterialRetention`, genuine stuttering refinement & multi-step trace safety
   (`SystemRefinement`), `LC-G4` historical unload non-interference, formal rejection of
@@ -54,6 +59,7 @@ open Proofs.Models.LifecycleKernel
 open Proofs.Properties.PauseContinueSafety
 open Proofs.Properties.ResumeLineageSafety
 open Proofs.Properties.MaterialRetentionSafety
+open Proofs.Properties.CrossServiceLiveness
 open Proofs.Properties.HostRuntimeSafety
 open Proofs.Properties.Mode2BranchdIsolationSafety
 open Proofs.Properties.SystemRefinement
@@ -66,8 +72,12 @@ open Proofs.Units.ControllerCore.StateMachine
 open Proofs.Units.ControllerCore.TerminalCleanup
 open Proofs.Units.ControllerCore.WorkflowEffects
 open Proofs.Units.ControllerService.CoordinatorFlow
+open Proofs.Units.ControllerService.CrashDispatch
 open Proofs.Units.ControllerService.DeltaBoxGuard
 open Proofs.Units.ControllerService.LifecycleInbox
+open Proofs.Units.ControllerService.StartupInventory
+open Proofs.Units.HostNode.Inventory
+open Proofs.Units.HostService.Scheduler
 open Proofs.Units.Protocol.Lifecycle
 open Proofs.Units.SandboxRuntime.RetirementPlan
 open Proofs.Units.SandboxRuntime.TemplateRestore
@@ -530,7 +540,8 @@ and unloaded capture progression guards (`L3:KernelProved`, 0 external axioms). 
     "unit:center_core::lifecycle_state#next_capture_step_exact",
     "unit:center_core::lifecycle_state#next_capture_value_exact",
     "unit:center_core::lifecycle_state#resumed_renew_facts_match_prior_exact",
-    "unit:center_core::lifecycle_state#permits_unload_record_clock_domain_exact"
+    "unit:center_core::lifecycle_state#permits_unload_record_clock_domain_exact",
+    "unit:center_core::lifecycle_state#permits_followup_operation_slot_exact"
   ],
   stack := "pure_lean"]
 def V9CenterLifecycleStateSafety : Prop :=
@@ -547,7 +558,8 @@ def V9CenterLifecycleStateSafety : Prop :=
   NextCaptureStepExact ∧
   NextCaptureValueExact ∧
   ResumedRenewFactsMatchPriorExact ∧
-  PermitsUnloadRecordClockDomainExact
+  PermitsUnloadRecordClockDomainExact ∧
+  PermitsFollowupOperationSlotExact
 
 @[qedup.proof of := V9CenterLifecycleStateSafety]
 theorem v9_center_lifecycle_state_safety_ok : V9CenterLifecycleStateSafety :=
@@ -564,7 +576,8 @@ theorem v9_center_lifecycle_state_safety_ok : V9CenterLifecycleStateSafety :=
    next_capture_step_exact_ok,
    next_capture_value_exact_ok,
    resumed_renew_facts_match_prior_exact_ok,
-   permits_unload_record_clock_domain_exact_ok⟩
+   permits_unload_record_clock_domain_exact_ok,
+   permits_followup_operation_slot_exact_ok⟩
 
 /-- V5 `sandproof-controller-service` lifecycle inbox bounds, SQLite row/codec guards,
 native retirement readiness, full-capture reservation, and local access/checkpoint routing
@@ -666,7 +679,9 @@ and recovery identity guards (`L3:KernelProved`, 0 external axioms). -/
     "unit:controller_service::coordinator_flow#permits_host_slot_binding_iff",
     "unit:controller_service::coordinator_flow#needs_effect_recovery_iff",
     "unit:controller_service::coordinator_flow#matches_reclaim_target_iff",
-    "unit:controller_service::coordinator_flow#permits_workflow_resource_reclaimed_iff"
+    "unit:controller_service::coordinator_flow#permits_workflow_resource_reclaimed_iff",
+    "unit:controller_service::coordinator_flow#reconcile_dispatched_post_commit_action_exhaustive",
+    "unit:controller_service::coordinator_flow#host_slot_requires_launch_options_iff"
   ],
   stack := "pure_lean"]
 def V9ControllerCoordinatorFlowSafety : Prop :=
@@ -677,7 +692,9 @@ def V9ControllerCoordinatorFlowSafety : Prop :=
   PermitsHostSlotBindingIff ∧
   NeedsEffectRecoveryIff ∧
   MatchesReclaimTargetIff ∧
-  PermitsWorkflowResourceReclaimedIff
+  PermitsWorkflowResourceReclaimedIff ∧
+  ReconcileDispatchedPostCommitActionExhaustive ∧
+  HostSlotRequiresLaunchOptionsIff
 
 @[qedup.proof of := V9ControllerCoordinatorFlowSafety]
 theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSafety :=
@@ -688,14 +705,186 @@ theorem v9_controller_coordinator_flow_safety_ok : V9ControllerCoordinatorFlowSa
    permits_host_slot_binding_iff_ok,
    needs_effect_recovery_iff_ok,
    matches_reclaim_target_iff_ok,
-   permits_workflow_resource_reclaimed_iff_ok⟩
+   permits_workflow_resource_reclaimed_iff_ok,
+   reconcile_dispatched_post_commit_action_exhaustive_ok,
+   host_slot_requires_launch_options_iff_ok⟩
+
+/-- Cold-start host-slot inventory completeness across `sandproof-controller-service`
+(`startup_inventory`) and `sandproof-node` (`linux::inventory`), proving exact admission
+of all 6 legal WAL lag pairs and 100% launch-option agreement (`L3:KernelProved`,
+0 external axioms). -/
+@[qedup.property id := "v9_startup_inventory_completeness_safety",
+  uses := [
+    "unit:controller_service::startup_inventory#host_slot_contexts_equal_iff",
+    "unit:controller_service::startup_inventory#classify_slot_record_uniqueness_exhaustive",
+    "unit:controller_service::startup_inventory#classify_observed_slot_ownership_exhaustive",
+    "unit:controller_service::startup_inventory#audit_host_slot_context_pair_exhaustive",
+    "unit:controller_service::startup_inventory#audit_host_slot_context_pair_rejects_non_monotone_and_mismatch",
+    "unit:controller_service::startup_inventory#startup_slot_launch_action_exhaustive",
+    "unit:controller_service::startup_inventory#audit_observed_slot_state_exhaustive",
+    "unit:controller_service::startup_inventory#audit_observed_slot_state_lazy_query_resolves",
+    "unit:controller_service::startup_inventory#audit_observed_slot_state_guards_destroyed_and_reclaimed",
+    "unit:host_node::inventory#classify_physical_slot_record_exhaustive",
+    "unit:host_node::inventory#decide_inventory_launch_lookup_exhaustive",
+    "unit:host_node::inventory#node_inventory_launch_agreement",
+    "unit:host_node::inventory#crash_startup_admission_completeness",
+    "unit:host_node::inventory#crash_startup_admission_completeness_rejects_invalid_lag"
+  ],
+  stack := "pure_lean"]
+def V9StartupInventoryCompletenessSafety : Prop :=
+  HostSlotContextsEqualIff ∧
+  ClassifySlotRecordUniquenessExhaustive ∧
+  ClassifyObservedSlotOwnershipExhaustive ∧
+  AuditHostSlotContextPairExhaustive ∧
+  AuditHostSlotContextPairRejectsNonMonotoneAndMismatch ∧
+  StartupSlotLaunchActionExhaustive ∧
+  AuditObservedSlotStateExhaustive ∧
+  AuditObservedSlotStateLazyQueryResolves ∧
+  AuditObservedSlotStateGuardsDestroyedAndReclaimed ∧
+  ClassifyPhysicalSlotRecordExhaustive ∧
+  DecideInventoryLaunchLookupExhaustive ∧
+  NodeInventoryLaunchAgreement ∧
+  CrashStartupAdmissionCompleteness ∧
+  CrashStartupAdmissionCompletenessRejectsInvalidLag
+
+@[qedup.proof of := V9StartupInventoryCompletenessSafety]
+theorem v9_startup_inventory_completeness_safety_ok : V9StartupInventoryCompletenessSafety :=
+  ⟨host_slot_contexts_equal_iff_ok,
+   classify_slot_record_uniqueness_exhaustive_ok,
+   classify_observed_slot_ownership_exhaustive_ok,
+   audit_host_slot_context_pair_exhaustive_ok,
+   audit_host_slot_context_pair_rejects_non_monotone_and_mismatch_ok,
+   startup_slot_launch_action_exhaustive_ok,
+   audit_observed_slot_state_exhaustive_ok,
+   audit_observed_slot_state_lazy_query_resolves_ok,
+   audit_observed_slot_state_guards_destroyed_and_reclaimed_ok,
+   classify_physical_slot_record_exhaustive_ok,
+   decide_inventory_launch_lookup_exhaustive_ok,
+   node_inventory_launch_agreement_ok,
+   crash_startup_admission_completeness_ok,
+   crash_startup_admission_completeness_rejects_invalid_lag_ok⟩
+
+/-- All-12-command `Dispatched` crash-dispatch routing table across `execution.rs` and
+`recovery.rs` (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_crash_dispatch_routing_safety",
+  uses := [
+    "unit:controller_service::crash_dispatch#open_fence_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#terminal_fence_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#prepare_vm_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#configure_network_deny_all_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#configure_network_ipv4_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#configure_network_static_allowlist_rejected_iff",
+    "unit:controller_service::crash_dispatch#activate_vm_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#freeze_vm_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#apply_file_policy_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#seal_snapshot_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#commit_snapshot_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#stop_vm_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#abort_prepare_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#cleanup_vm_and_slot_crash_route_exhaustive",
+    "unit:controller_service::crash_dispatch#no_unsafe_redispatch",
+    "unit:controller_service::crash_dispatch#deny_all_and_file_policy_always_observe_only",
+    "unit:controller_service::crash_dispatch#terminal_startup_never_resumed_or_reclaimed",
+    "unit:controller_service::crash_dispatch#post_commit_and_terminal_cleanup_exact",
+    "unit:controller_service::crash_dispatch#startup_commands_crash_progress",
+    "unit:controller_service::crash_dispatch#pause_and_terminal_commands_crash_progress",
+    "unit:controller_service::crash_dispatch#all12_commands_crash_progress"
+  ],
+  stack := "pure_lean"]
+def V9CrashDispatchRoutingSafety : Prop :=
+  OpenFenceCrashRouteExhaustive ∧
+  TerminalFenceCrashRouteExhaustive ∧
+  PrepareVmCrashRouteExhaustive ∧
+  ConfigureNetworkDenyAllCrashRouteExhaustive ∧
+  ConfigureNetworkIpv4CrashRouteExhaustive ∧
+  ConfigureNetworkStaticAllowlistRejectedIff ∧
+  ActivateVmCrashRouteExhaustive ∧
+  FreezeVmCrashRouteExhaustive ∧
+  ApplyFilePolicyCrashRouteExhaustive ∧
+  SealSnapshotCrashRouteExhaustive ∧
+  CommitSnapshotCrashRouteExhaustive ∧
+  StopVmCrashRouteExhaustive ∧
+  AbortPrepareCrashRouteExhaustive ∧
+  CleanupVmAndSlotCrashRouteExhaustive ∧
+  NoUnsafeRedispatch ∧
+  DenyAllAndFilePolicyAlwaysObserveOnly ∧
+  TerminalStartupNeverResumedOrReclaimed ∧
+  PostCommitAndTerminalCleanupExact ∧
+  StartupCommandsCrashProgress ∧
+  PauseAndTerminalCommandsCrashProgress ∧
+  All12CommandsCrashProgress
+
+@[qedup.proof of := V9CrashDispatchRoutingSafety]
+theorem v9_crash_dispatch_routing_safety_ok : V9CrashDispatchRoutingSafety :=
+  ⟨open_fence_crash_route_exhaustive_ok,
+   terminal_fence_crash_route_exhaustive_ok,
+   prepare_vm_crash_route_exhaustive_ok,
+   configure_network_deny_all_crash_route_exhaustive_ok,
+   configure_network_ipv4_crash_route_exhaustive_ok,
+   configure_network_static_allowlist_rejected_iff_ok,
+   activate_vm_crash_route_exhaustive_ok,
+   freeze_vm_crash_route_exhaustive_ok,
+   apply_file_policy_crash_route_exhaustive_ok,
+   seal_snapshot_crash_route_exhaustive_ok,
+   commit_snapshot_crash_route_exhaustive_ok,
+   stop_vm_crash_route_exhaustive_ok,
+   abort_prepare_crash_route_exhaustive_ok,
+   cleanup_vm_and_slot_crash_route_exhaustive_ok,
+   no_unsafe_redispatch_ok,
+   deny_all_and_file_policy_always_observe_only_ok,
+   terminal_startup_never_resumed_or_reclaimed_ok,
+   post_commit_and_terminal_cleanup_exact_ok,
+   startup_commands_crash_progress_ok,
+   pause_and_terminal_commands_crash_progress_ok,
+   all12_commands_crash_progress_ok⟩
+
+/-- `sandproof-host-service` scheduler quiescence, non-empty progress, drain priority,
+and maintenance non-self-wake invariants (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_host_scheduler_safety",
+  uses := [
+    "unit:host_service::scheduler#sandbox_needs_scheduling_iff",
+    "unit:host_service::scheduler#classify_candidate_exhaustive",
+    "unit:host_service::scheduler#decide_scheduler_tick_sleep_iff",
+    "unit:host_service::scheduler#decide_scheduler_tick_drain_iff",
+    "unit:host_service::scheduler#decide_scheduler_tick_dispatch_iff",
+    "unit:host_service::scheduler#scheduler_quiescence",
+    "unit:host_service::scheduler#scheduler_progress",
+    "unit:host_service::scheduler#scheduler_drain_priority_and_non_starvation",
+    "unit:host_service::scheduler#decide_worker_wake_exhaustive",
+    "unit:host_service::scheduler#maintenance_never_self_wakes"
+  ],
+  stack := "pure_lean"]
+def V9HostSchedulerSafety : Prop :=
+  SandboxNeedsSchedulingIff ∧
+  ClassifyCandidateExhaustive ∧
+  DecideSchedulerTickSleepIff ∧
+  DecideSchedulerTickDrainIff ∧
+  DecideSchedulerTickDispatchIff ∧
+  SchedulerQuiescence ∧
+  SchedulerProgress ∧
+  SchedulerDrainPriorityAndNonStarvation ∧
+  DecideWorkerWakeExhaustive ∧
+  MaintenanceNeverSelfWakes
+
+@[qedup.proof of := V9HostSchedulerSafety]
+theorem v9_host_scheduler_safety_ok : V9HostSchedulerSafety :=
+  ⟨sandbox_needs_scheduling_iff_ok,
+   classify_candidate_exhaustive_ok,
+   decide_scheduler_tick_sleep_iff_ok,
+   decide_scheduler_tick_drain_iff_ok,
+   decide_scheduler_tick_dispatch_iff_ok,
+   scheduler_quiescence_ok,
+   scheduler_progress_ok,
+   scheduler_drain_priority_and_non_starvation_ok,
+   decide_worker_wake_exhaustive_ok,
+   maintenance_never_self_wakes_ok⟩
 
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
 pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness, M1–M3, V1/V2/V3/V4/V5/V6/V8,
 center dispatch routing, protocol invariants, main controller state machine, cross-layer `Promote`,
 DeltaBox kernel-mode guards, V4/V6 terminal cleanup & physical retirement, and genuine
 stuttering refinement trace safety) and Mode 2 `sandproof-branchd` multi-branch token/path/process
-isolation across 9 verified crates. -/
+isolation across 11 verified crates. -/
 @[qedup.property id := "v9_system_composition_master",
   uses := [
     "prop:pause_continue_safety#v9_pause_continue_safety",
@@ -721,7 +910,11 @@ isolation across 9 verified crates. -/
     "prop:system_composition_v9#v9_center_lifecycle_state_safety",
     "prop:system_composition_v9#v9_controller_lifecycle_inbox_safety",
     "prop:system_composition_v9#v9_runtime_template_restore_safety",
-    "prop:system_composition_v9#v9_controller_coordinator_flow_safety"
+    "prop:system_composition_v9#v9_controller_coordinator_flow_safety",
+    "prop:system_composition_v9#v9_startup_inventory_completeness_safety",
+    "prop:system_composition_v9#v9_crash_dispatch_routing_safety",
+    "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master",
+    "prop:system_composition_v9#v9_host_scheduler_safety"
   ],
   stack := "pure_lean"]
 def V9SystemCompositionMaster : Prop :=
@@ -751,7 +944,11 @@ def V9SystemCompositionMaster : Prop :=
   V9CenterLifecycleStateSafety ∧
   V9ControllerLifecycleInboxSafety ∧
   V9RuntimeTemplateRestoreSafety ∧
-  V9ControllerCoordinatorFlowSafety
+  V9ControllerCoordinatorFlowSafety ∧
+  V9StartupInventoryCompletenessSafety ∧
+  V9CrashDispatchRoutingSafety ∧
+  CrossServiceLivenessMaster ∧
+  V9HostSchedulerSafety
 
 @[qedup.proof of := V9SystemCompositionMaster]
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
@@ -781,6 +978,10 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_center_lifecycle_state_safety_ok,
    v9_controller_lifecycle_inbox_safety_ok,
    v9_runtime_template_restore_safety_ok,
-   v9_controller_coordinator_flow_safety_ok⟩
+   v9_controller_coordinator_flow_safety_ok,
+   v9_startup_inventory_completeness_safety_ok,
+   v9_crash_dispatch_routing_safety_ok,
+   cross_service_liveness_master_ok,
+   v9_host_scheduler_safety_ok⟩
 
 end Proofs.Properties.SystemCompositionV9

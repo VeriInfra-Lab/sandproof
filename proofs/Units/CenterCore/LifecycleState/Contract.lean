@@ -360,4 +360,16 @@ def PermitsUnloadRecordClockDomainExact : Prop :=
          accepted_ms.val ≤ now_ms.val ∧
          now_ms.val < pe.val))
 
+/-- Exact iff characterization of `permits_followup_operation_slot`: `Destroy` may occupy up to
+`operations_per_sandbox` total slots (`op_count < operations_per_sandbox`), whereas every
+non-`Destroy` followup is strictly limited to `operations_per_sandbox - 1` (saturating at 0
+when `operations_per_sandbox = 0`, preventing underflow panic), reserving the final operation
+slot exclusively for `Destroy`. -/
+@[qedup.spec id := "permits_followup_operation_slot_exact", root := "sandproof_center_core::lifecycle::permits_followup_operation_slot"]
+def PermitsFollowupOperationSlotExact : Prop :=
+  ∀ (op_count : Std.Usize) (operations_per_sandbox : Std.U16) (is_destroy : Bool),
+    permits_followup_operation_slot op_count operations_per_sandbox is_destroy = ok true ↔
+      op_count.val <
+        (if is_destroy then operations_per_sandbox.val else operations_per_sandbox.val - 1)
+
 end Proofs.Units.CenterCore.LifecycleState

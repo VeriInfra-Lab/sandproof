@@ -6,6 +6,65 @@ use super::{
     helper_observation_pending, host_slots,
 };
 
+/// Exhaustive classification of a physical host-slot record during inventory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum PhysicalSlotRecordAction {
+    /// Physical host slot is `Occupied`: verify occupied binding and inspect
+    /// live resources via the observer (requesting original launch options).
+    InspectOccupied,
+    /// Physical host slot is `Releasing` or `Free`: verify retiring context and
+    /// skip live resource inspection / launch-option lookup.
+    SkipRetiring,
+    /// No physical host-slot entry exists for this slot file's VM ID.
+    RejectMissingHostSlot,
+}
+
+/// Classify a slot file record from its matching physical host-slot phase.
+pub(crate) fn classify_physical_slot_record(
+    physical_phase: Option<core::maintenance::slots::HostSlotPhase>,
+) -> PhysicalSlotRecordAction {
+    match physical_phase {
+        Some(core::maintenance::slots::HostSlotPhase::Occupied) => {
+            PhysicalSlotRecordAction::InspectOccupied
+        }
+        Some(
+            core::maintenance::slots::HostSlotPhase::Releasing
+            | core::maintenance::slots::HostSlotPhase::Free,
+        ) => PhysicalSlotRecordAction::SkipRetiring,
+        None => PhysicalSlotRecordAction::RejectMissingHostSlot,
+    }
+}
+
+/// Exhaustive launch-option lookup decision for `inventory_with_launch_options`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) enum InventoryLaunchLookupDecision {
+    UseLaunchOptions,
+    RejectMissingLaunchInputs,
+    RejectMismatchedHostContext,
+}
+
+/// Decide whether original controller launch options may be used to observe an
+/// occupied physical slot.
+pub(crate) fn decide_inventory_launch_lookup(
+    has_launch_options: bool,
+    matching_stored_phase: Option<core::maintenance::slots::HostSlotPhase>,
+) -> InventoryLaunchLookupDecision {
+    if !has_launch_options {
+        return InventoryLaunchLookupDecision::RejectMissingLaunchInputs;
+    }
+    match classify_physical_slot_record(matching_stored_phase) {
+        PhysicalSlotRecordAction::InspectOccupied => {
+            InventoryLaunchLookupDecision::UseLaunchOptions
+        }
+        PhysicalSlotRecordAction::SkipRetiring
+        | PhysicalSlotRecordAction::RejectMissingHostSlot => {
+            InventoryLaunchLookupDecision::RejectMismatchedHostContext
+        }
+    }
+}
+
 impl LinuxWorker {
     /// Enumerate slots, VM claims and network handles in this deployment
     /// namespace, including incomplete launches. This is evidence for
@@ -31,15 +90,31 @@ impl LinuxWorker {
     ) -> NodeResult<HostInventory> {
         let host_slots = self.host_slot_inventory()?;
         self.inventory_with(|binding| {
-            let (context, options) = launches
-                .get(&binding.sandbox)
-                .ok_or("host slot has no original controller launch inputs")?;
-            host_slots::require_slot_binding(binding, context.binding)?;
-            if !host_slots.iter().any(|(stored, phase)| {
-                stored == context && *phase == core::maintenance::slots::HostSlotPhase::Occupied
-            }) {
-                return Err("original launch has a different physical host context".into());
-            }
+            let entry = launches.get(&binding.sandbox);
+            let matching_stored_phase = entry.and_then(|(context, _)| {
+                host_slots
+                    .iter()
+                    .find(|(stored, _)| stored == context)
+                    .map(|(_, phase)| *phase)
+            });
+            let options =
+                match decide_inventory_launch_lookup(entry.is_some(), matching_stored_phase) {
+                    InventoryLaunchLookupDecision::UseLaunchOptions => {
+                        let (context, options) =
+                            entry.ok_or("host slot has no original controller launch inputs")?;
+                        host_slots::require_slot_binding(binding, context.binding)?;
+                        options
+                    }
+                    InventoryLaunchLookupDecision::RejectMissingLaunchInputs => {
+                        return Err("host slot has no original controller launch inputs".into());
+                    }
+                    InventoryLaunchLookupDecision::RejectMismatchedHostContext => {
+                        if let Some((context, _)) = entry {
+                            host_slots::require_slot_binding(binding, context.binding)?;
+                        }
+                        return Err("original launch has a different physical host context".into());
+                    }
+                };
             options.validate()?;
             let config =
                 self.observation_config(binding.sandbox, binding.vm, options.template.as_ref())?;
@@ -60,8 +135,15 @@ impl LinuxWorker {
         let host_slots = self.host_slot_inventory()?;
         let retiring: BTreeSet<_> = host_slots
             .iter()
-            .filter(|(_, phase)| *phase != core::maintenance::slots::HostSlotPhase::Occupied)
-            .map(|(context, _)| self.vm_name(context.binding.vm))
+            .filter_map(
+                |(context, phase)| match classify_physical_slot_record(Some(*phase)) {
+                    PhysicalSlotRecordAction::SkipRetiring => {
+                        Some(self.vm_name(context.binding.vm))
+                    }
+                    PhysicalSlotRecordAction::InspectOccupied
+                    | PhysicalSlotRecordAction::RejectMissingHostSlot => None,
+                },
+            )
             .collect();
         let mut bound = retiring.clone();
         for entry in fs::read_dir(self.config.state_dir.join("slots"))? {
@@ -89,15 +171,23 @@ impl LinuxWorker {
                 return Err("slot filename or VM identity mismatch".into());
             }
             let vm_name = self.vm_name(binding.vm);
-            if retiring.contains(&vm_name) {
-                let (context, _) = host_slots
-                    .iter()
-                    .find(|(context, _)| context.binding.vm == binding.vm)
-                    .ok_or("missing retiring context")?;
-                host_slots::require_slot_binding(&binding, context.binding)?;
-                continue;
+            let host_entry = host_slots
+                .iter()
+                .find(|(context, _)| context.binding.vm == binding.vm);
+            match classify_physical_slot_record(host_entry.map(|(_, phase)| *phase)) {
+                PhysicalSlotRecordAction::SkipRetiring => {
+                    let (context, _) = host_entry.ok_or("missing retiring context")?;
+                    host_slots::require_slot_binding(&binding, context.binding)?;
+                    continue;
+                }
+                PhysicalSlotRecordAction::RejectMissingHostSlot => {
+                    self.require_occupied_binding(&binding)?;
+                    return Err("missing occupied host position for slot binding".into());
+                }
+                PhysicalSlotRecordAction::InspectOccupied => {
+                    self.require_occupied_binding(&binding)?;
+                }
             }
-            self.require_occupied_binding(&binding)?;
             if !bound.insert(vm_name.clone()) {
                 return Err("one VM is bound to multiple network slots".into());
             }
@@ -312,5 +402,148 @@ impl LinuxWorker {
         }
         unbound.sort();
         Ok(unbound)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::core::maintenance::slots::{HostBinding, HostSlotId, HostSlotPhase};
+    use super::*;
+    use sandproof_controller_service::startup_inventory::{
+        ContextPairAdmission, StartupSlotLaunchAction, audit_host_slot_context_pair,
+        startup_slot_launch_action,
+    };
+
+    fn ctx(vm: u64, previous: Option<u64>) -> HostSlotContext {
+        HostSlotContext {
+            position: HostSlotId(0),
+            expected_previous: previous.map(core::VmId),
+            binding: HostBinding {
+                owner: core::TenantId(1),
+                sandbox: core::SandboxId(vm),
+                generation: 1,
+                vm: core::VmId(vm),
+                network: core::NetSlotId(vm),
+            },
+        }
+    }
+
+    #[test]
+    fn classify_physical_slot_record_exhaustive() {
+        use HostSlotPhase::{Free, Occupied, Releasing};
+        assert_eq!(
+            classify_physical_slot_record(Some(Occupied)),
+            PhysicalSlotRecordAction::InspectOccupied
+        );
+        assert_eq!(
+            classify_physical_slot_record(Some(Releasing)),
+            PhysicalSlotRecordAction::SkipRetiring
+        );
+        assert_eq!(
+            classify_physical_slot_record(Some(Free)),
+            PhysicalSlotRecordAction::SkipRetiring
+        );
+        assert_eq!(
+            classify_physical_slot_record(None),
+            PhysicalSlotRecordAction::RejectMissingHostSlot
+        );
+    }
+
+    #[test]
+    fn decide_inventory_launch_lookup_exhaustive() {
+        use HostSlotPhase::{Free, Occupied, Releasing};
+        for stored in [None, Some(Occupied), Some(Releasing), Some(Free)] {
+            assert_eq!(
+                decide_inventory_launch_lookup(false, stored),
+                InventoryLaunchLookupDecision::RejectMissingLaunchInputs
+            );
+        }
+        assert_eq!(
+            decide_inventory_launch_lookup(true, Some(Occupied)),
+            InventoryLaunchLookupDecision::UseLaunchOptions
+        );
+        for stored in [None, Some(Releasing), Some(Free)] {
+            assert_eq!(
+                decide_inventory_launch_lookup(true, stored),
+                InventoryLaunchLookupDecision::RejectMismatchedHostContext
+            );
+        }
+    }
+
+    #[test]
+    fn admitted_wal_lag_pairs_agree_between_server_and_node_inventory() {
+        use HostSlotPhase::{Free, Occupied, Releasing};
+        let first = ctx(1, None);
+        let second = ctx(2, Some(1));
+        let legal_pairs = [
+            (
+                first,
+                Occupied,
+                None,
+                true,
+                ContextPairAdmission::AdmitFreshInstall,
+            ),
+            (
+                second,
+                Occupied,
+                Some((first, Free)),
+                true,
+                ContextPairAdmission::AdmitRebindAfterFree,
+            ),
+            (
+                first,
+                Occupied,
+                Some((first, Occupied)),
+                false,
+                ContextPairAdmission::AdmitExactMatch,
+            ),
+            (
+                first,
+                Releasing,
+                Some((first, Occupied)),
+                false,
+                ContextPairAdmission::AdmitReleaseLagOccupied,
+            ),
+            (
+                first,
+                Releasing,
+                Some((first, Releasing)),
+                false,
+                ContextPairAdmission::AdmitReleaseLagRetiring,
+            ),
+            (
+                first,
+                Releasing,
+                Some((first, Free)),
+                false,
+                ContextPairAdmission::AdmitReleaseLagRetiring,
+            ),
+            (
+                first,
+                Free,
+                Some((first, Free)),
+                false,
+                ContextPairAdmission::AdmitFreeTombstone,
+            ),
+        ];
+        for (durable, durable_phase, observed, can_install, expected_admission) in legal_pairs {
+            assert_eq!(
+                audit_host_slot_context_pair(durable, durable_phase, observed, can_install),
+                expected_admission
+            );
+            let obs_phase = observed.map(|(_, phase)| phase);
+            let launch_action = startup_slot_launch_action(durable_phase, obs_phase);
+            let physical_action = classify_physical_slot_record(obs_phase);
+            assert_eq!(
+                launch_action == StartupSlotLaunchAction::IncludeLaunchOptions,
+                physical_action == PhysicalSlotRecordAction::InspectOccupied
+            );
+            if physical_action == PhysicalSlotRecordAction::InspectOccupied {
+                assert_eq!(
+                    decide_inventory_launch_lookup(true, obs_phase),
+                    InventoryLaunchLookupDecision::UseLaunchOptions
+                );
+            }
+        }
     }
 }

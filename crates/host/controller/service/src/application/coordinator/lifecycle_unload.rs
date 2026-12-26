@@ -765,7 +765,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
 // CleanupVm deliberately has Maintenance origin in the original core (no
 // epoch on that command). Bind it instead to the current nonterminal Paused
 // operation and its original planned VM, never merely to a sandbox ID.
-fn capture_action_matches(
+pub(super) fn capture_action_matches(
     world: &core::World,
     record: &SourceWorkRecord,
     action: &WorkAction<core::EffectId>,

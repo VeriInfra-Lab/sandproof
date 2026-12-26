@@ -527,6 +527,8 @@ impl WorkExecution for NodeHost {
         permit: &sandproof_controller_service::capture::OriginalContinuePermit,
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
         time_command(action.command.command(), || {
+            #[cfg(debug_assertions)]
+            faults::before_execute(action);
             restore_action_receipt(
                 action,
                 self.original_continue_observation(action, work, Some(permit), false),
@@ -541,6 +543,8 @@ impl WorkExecution for NodeHost {
         activation: Option<&sandproof_controller_service::capture::RestoreActivationPermit>,
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
         time_command(action.command.command(), || {
+            #[cfg(debug_assertions)]
+            faults::before_execute(action);
             restore_action_receipt(
                 action,
                 self.restore_action_observation(action, work, activation, false),
@@ -557,6 +561,8 @@ impl WorkExecution for NodeHost {
         committed: Option<&sandproof_controller_service::capture::CommittedCaptureExpectation>,
     ) -> Result<WorkReceipt<Self::Evidence>, WorkerTransportError> {
         time_command(action.command.command(), || {
+            #[cfg(debug_assertions)]
+            faults::before_execute(action);
             capture_action_receipt(
                 action,
                 self.capture_action_observation(action, full, source, worker, committed, false),
@@ -972,7 +978,10 @@ impl HostSlots for NodeHost {
         &self,
         context: &HostSlotContext,
     ) -> Result<Option<sandproof_controller_service::HostSaveBacking>, ApplicationError> {
-        self.worker
+        #[cfg(debug_assertions)]
+        faults::before_host_slot_release();
+        let backing = self
+            .worker
             .release_host_slot_with_save_backing(context)
             .map_err(|error| {
                 busy(
@@ -980,7 +989,10 @@ impl HostSlots for NodeHost {
                     FaultStage::ReleaseSlot,
                     FaultContext::slot(context),
                 )
-            })
+            })?;
+        #[cfg(debug_assertions)]
+        faults::after_host_slot_release();
+        Ok(backing)
     }
 
     fn release_lifecycle_host_slot(
@@ -1006,6 +1018,8 @@ impl HostSlots for NodeHost {
             .map_err(|_| ApplicationError::Busy)?;
         self.observe_committed_capture(committed)
             .map_err(|_| ApplicationError::Busy)?;
+        #[cfg(debug_assertions)]
+        faults::before_host_slot_release();
         self.worker
             .release_unload_host_slot(context, full, source, committed.seal_action())
             .map_err(|error| {
@@ -1014,7 +1028,10 @@ impl HostSlots for NodeHost {
                     FaultStage::ReleaseSlot,
                     FaultContext::slot(context),
                 )
-            })
+            })?;
+        #[cfg(debug_assertions)]
+        faults::after_host_slot_release();
+        Ok(())
     }
 
     fn bind_host_slot(
@@ -1034,13 +1051,18 @@ impl HostSlots for NodeHost {
     }
 
     fn release_host_slot(&self, context: &HostSlotContext) -> Result<(), ApplicationError> {
+        #[cfg(debug_assertions)]
+        faults::before_host_slot_release();
         self.worker.release_host_slot(context).map_err(|error| {
             busy(
                 error.as_ref(),
                 FaultStage::ReleaseSlot,
                 FaultContext::slot(context),
             )
-        })
+        })?;
+        #[cfg(debug_assertions)]
+        faults::after_host_slot_release();
+        Ok(())
     }
 }
 
@@ -1526,6 +1548,8 @@ impl sandproof_controller_service::capture::PreparedFullCapture<HostObservation>
             }
         }
         #[cfg(debug_assertions)]
+        faults::before_execute(permit.action());
+        #[cfg(debug_assertions)]
         let original_action = permit.action().clone();
         let command = step_timing_enabled().then(|| permit.action().command.command().clone());
         let started = command.as_ref().map(|_| Instant::now());
@@ -1677,3 +1701,7 @@ mod restore_receipt_tests;
 #[cfg(test)]
 #[path = "adapter/capture_receipt_tests.rs"]
 mod capture_receipt_tests;
+
+#[cfg(test)]
+#[path = "adapter/fault_matrix_tests.rs"]
+mod fault_matrix_tests;

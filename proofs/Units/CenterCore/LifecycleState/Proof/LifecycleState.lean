@@ -942,4 +942,46 @@ theorem permits_unload_record_clock_domain_exact_ok :
       have hNotEnd : ¬(now_ms >= pe) := by scalar_tac
       simp [h1, h2, h3, h4, h5', h6', hNotAcc, hNotEnd, bind_tc_ok]
 
+@[qedup.proof of := PermitsFollowupOperationSlotExact]
+theorem permits_followup_operation_slot_exact_ok :
+    PermitsFollowupOperationSlotExact := by
+  intro op_count operations_per_sandbox is_destroy
+  unfold permits_followup_operation_slot
+  simp only [lift, bind_tc_ok]
+  have hcap : (core.convert.num.FromUsizeU16.from operations_per_sandbox).val =
+      operations_per_sandbox.val := by
+    scalar_tac
+  cases is_destroy
+  · simp only [Bool.false_eq_true, ↓reduceIte, bind_tc_ok]
+    set cap := core.convert.num.FromUsizeU16.from operations_per_sandbox
+    set lim := core.num.Usize.saturating_sub cap 1#usize
+    have hlim : lim.val = operations_per_sandbox.val - 1 := by
+      simp only [lim, core.num.Usize.saturating_sub, UScalar.saturating_sub, UScalar.val]
+      have hcap' : cap.bv.toNat = operations_per_sandbox.bv.toNat := hcap
+      have h1' : (1#usize : Std.Usize).bv.toNat = 1 := rfl
+      have hbd : operations_per_sandbox.bv.toNat < 2 ^ UScalarTy.Usize.numBits := by
+        have := cap.hBounds
+        change cap.bv.toNat < 2 ^ UScalarTy.Usize.numBits at this
+        rw [hcap'] at this
+        exact this
+      simp only [Nat.max_eq_right (Nat.zero_le _), BitVec.toNat_ofNat]
+      rw [hcap', h1']
+      exact Nat.mod_eq_of_lt (by omega)
+    constructor
+    · intro h
+      simp only [ok.injEq, decide_eq_true_eq] at h
+      have : op_count.val < lim.val := by scalar_tac
+      omega
+    · intro h
+      have : op_count < lim := by scalar_tac
+      simp [this]
+  · simp only [↓reduceIte, bind_tc_ok, ok.injEq, decide_eq_true_eq]
+    constructor
+    · intro h
+      have : op_count.val < (core.convert.num.FromUsizeU16.from operations_per_sandbox).val := by
+        scalar_tac
+      omega
+    · intro h
+      scalar_tac
+
 end Proofs.Units.CenterCore.LifecycleState

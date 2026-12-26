@@ -416,6 +416,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
     }
 
     // The caller owns ActiveSandbox; host observations remain outside the lock.
+    #[allow(clippy::too_many_lines)]
     fn reconcile_current_actions(
         &self,
         sandbox: core::SandboxId,
@@ -434,15 +435,143 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 .collect::<Vec<_>>()
         };
         for action in uncertain {
-            let receipt = match self.observe_capture_action(host, &action)? {
-                Some(receipt) => Some(receipt),
-                None => match self.continue_original_activation(host, &action)? {
-                    Some(receipt) => Some(receipt),
-                    None => match self.continue_restore_activation(host, &action)? {
-                        Some(receipt) => Some(receipt),
-                        None => self.continue_current_terminal_stop(host, &action)?,
-                    },
-                },
+            let (should_observe, unlaunched_abort_permit, phase, sandbox_terminal) = {
+                let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                let world = inner.journal.world().map_err(map_journal)?;
+                let Some(record) = world.sandbox_record(sandbox) else {
+                    continue;
+                };
+                let permit =
+                    if matches!(action.command.command(), core::Command::AbortPrepare { .. }) {
+                        inner
+                            .journal
+                            .unlaunched_abort_permit(&action)
+                            .map_err(map_journal)?
+                    } else {
+                        None
+                    };
+                let should_observe =
+                    !(matches!(action.command.command(), core::Command::ActivateVm { .. })
+                        && record.terminal);
+                (should_observe, permit, record.phase, record.terminal)
+            };
+            let observed = if should_observe {
+                self.observe_capture_action(host, &action)?
+                    .and_then(|receipt| {
+                        super::crash_dispatch::filter_observed_receipt(
+                            action.command.command(),
+                            receipt,
+                            phase,
+                            sandbox_terminal,
+                        )
+                    })
+            } else {
+                None
+            };
+            let Some(resolution) = ({
+                let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+                let world = inner.journal.world().map_err(map_journal)?;
+                super::crash_dispatch::resolve_crash_dispatch(
+                    &inner.journal,
+                    &world,
+                    &action,
+                    observed.is_some(),
+                    unlaunched_abort_permit,
+                )?
+            }) else {
+                continue;
+            };
+            let receipt = match resolution.route {
+                super::crash_dispatch::CrashDispatchRoute::ObserveOnly => observed,
+                super::crash_dispatch::CrashDispatchRoute::SafeResumeAction => {
+                    match action.command.command() {
+                        core::Command::InstallFence {
+                            terminal: false, ..
+                        } => {
+                            host.reclaim_incomplete_open_fence(&action)?;
+                            host.observe(&action)
+                        }
+                        core::Command::ActivateVm { .. } => {
+                            if let Some(receipt) =
+                                self.continue_original_activation(host, &action)?
+                            {
+                                Some(receipt)
+                            } else if let Some(receipt) =
+                                self.continue_restore_activation(host, &action)?
+                            {
+                                Some(receipt)
+                            } else if resolution.journal_binding_matched {
+                                host.reclaim_incomplete_activation(&action)?;
+                                host.observe(&action)
+                            } else {
+                                None
+                            }
+                        }
+                        core::Command::StopVm { .. }
+                        | core::Command::CleanupVm { .. }
+                        | core::Command::CleanupSlot { .. } => {
+                            let Some((src_record, expected)) = resolution.capture_ctx else {
+                                continue;
+                            };
+                            let full = src_record
+                                .full_capture()
+                                .ok_or(ApplicationError::OutcomeUnknown)?;
+                            let _ = host
+                                .execute_lifecycle_capture_action(
+                                    &action,
+                                    full,
+                                    src_record.work.requirement(),
+                                    src_record.capture_worker(),
+                                    Some(&expected),
+                                )
+                                .map_err(|_| ApplicationError::Busy)?;
+                            self.observe_capture_action(host, &action)?
+                        }
+                        _ => None,
+                    }
+                }
+                super::crash_dispatch::CrashDispatchRoute::SafeCompensateFailLive => {
+                    match action.command.command() {
+                        core::Command::PrepareVm { .. } => {
+                            host.reclaim_incomplete_prepare(&action)?;
+                            self.observe_capture_action(host, &action)?
+                        }
+                        core::Command::ConfigureNetwork {
+                            policy: core::NetworkPolicy::Ipv4 { .. },
+                            ..
+                        } => {
+                            host.reclaim_incomplete_network(&action)?;
+                            self.observe_capture_action(host, &action)?
+                        }
+                        _ => None,
+                    }
+                }
+                super::crash_dispatch::CrashDispatchRoute::SafeAbortTerminal => {
+                    match action.command.command() {
+                        core::Command::InstallFence { terminal: true, .. } => {
+                            host.reclaim_incomplete_terminal_fence(&action)?;
+                            host.observe(&action)
+                        }
+                        core::Command::StopVm { .. } => {
+                            host.reclaim_incomplete_stop(&action)?;
+                            host.observe(&action)
+                        }
+                        core::Command::AbortPrepare { .. } => {
+                            host.reclaim_incomplete_abort_prepare(&action)?;
+                            host.observe(&action)
+                        }
+                        core::Command::CleanupVm { .. } => {
+                            host.reclaim_incomplete_cleanup(&action)?;
+                            host.observe(&action)
+                        }
+                        core::Command::CleanupSlot { .. } => {
+                            let _ = host.execute(&action).map_err(|_| ApplicationError::Busy)?;
+                            host.observe(&action)
+                        }
+                        _ => None,
+                    }
+                }
+                super::crash_dispatch::CrashDispatchRoute::RejectInvalid => None,
             };
             if let Some(receipt) = receipt {
                 let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
@@ -455,34 +584,6 @@ impl<H: ControllerHost> ControllerApplication<H> {
             }
         }
         Ok(())
-    }
-
-    // ActiveSandbox still owns this turn. Reuse the existing current-stop
-    // predicate and physical recovery provider; do not redispatch the outbox.
-    fn continue_current_terminal_stop(
-        &self,
-        host: &H,
-        action: &sandproof_protocol::WorkAction<core::EffectId>,
-    ) -> Result<Option<sandproof_protocol::WorkReceipt<H::Evidence>>, ApplicationError> {
-        if !matches!(action.command.command(), core::Command::StopVm { .. }) {
-            return Ok(None);
-        }
-        {
-            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
-            let world = inner.journal.world().map_err(map_journal)?;
-            if !inner
-                .journal
-                .matches_current_stop(&world, action)
-                .map_err(map_journal)?
-            {
-                return Ok(None);
-            }
-        }
-        // Host I/O is outside the journal lock. The provider rechecks the
-        // terminal fence, saved workspace and exact process identity/pidfd.
-        // Only the subsequent real stop observation may settle the old claim.
-        host.reclaim_incomplete_stop(action)?;
-        Ok(host.observe(action))
     }
 
     // The caller owns ActiveSandbox. All checks remain against original state;
@@ -632,6 +733,78 @@ impl<H: ControllerHost> ControllerApplication<H> {
         inner.original_data_drains.remove(&sandbox.0);
         inner.branch_data_pins.remove(&sandbox.0);
         Ok(true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DispatchedRecoveryAction {
+    Reject,
+    ResumePostCommitUnload,
+    ResumeTerminalCleanup,
+}
+
+/// Pure crash-recovery decision guard for an uncertain (`Dispatched` or
+/// `OutcomeUnknown`) action whose initial read-only observation returned `None`.
+///
+/// Permits resuming idempotent execution ONLY when:
+/// - `effect_status` is `Some(EffectStatus::Dispatched | EffectStatus::OutcomeUnknown)`;
+/// - **Post-commit Unload (`ResumePostCommitUnload`)**: non-terminal sandbox,
+///   `capture_commit == Some(CaptureCommit::Registered)`, `has_committed_expectation`,
+///   `capture_action_matched`, and either `StopVm` in `Phase::Pausing` OR
+///   `CleanupVm` / `CleanupSlot` in `Phase::Paused`;
+/// - **Terminal cleanup (`ResumeTerminalCleanup`)**: terminal sandbox in
+///   `Phase::Revoking | Phase::Destroyed`, `terminal_cleanup_matched`, and
+///   `CleanupVm` / `CleanupSlot`.
+///
+/// Strictly forbids `StopVm` before `CaptureCommit::Registered` as well as
+/// `FreezeVm`, `SealSnapshot`, `CommitSnapshot`, and all startup/fence commands.
+#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
+pub(crate) fn reconcile_dispatched_post_commit_action(
+    command: &core::Command,
+    effect_status: Option<core::EffectStatus>,
+    phase: core::Phase,
+    sandbox_terminal: bool,
+    capture_commit: Option<core::capture::CaptureCommit>,
+    has_committed_expectation: bool,
+    capture_action_matched: bool,
+    terminal_cleanup_matched: bool,
+) -> DispatchedRecoveryAction {
+    if !matches!(
+        effect_status,
+        Some(core::EffectStatus::Dispatched | core::EffectStatus::OutcomeUnknown)
+    ) {
+        return DispatchedRecoveryAction::Reject;
+    }
+    if sandbox_terminal {
+        if matches!(phase, core::Phase::Revoking | core::Phase::Destroyed)
+            && terminal_cleanup_matched
+            && matches!(
+                command,
+                core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. }
+            )
+        {
+            return DispatchedRecoveryAction::ResumeTerminalCleanup;
+        }
+        return DispatchedRecoveryAction::Reject;
+    }
+    if !matches!(
+        capture_commit,
+        Some(core::capture::CaptureCommit::Registered)
+    ) || !has_committed_expectation
+        || !capture_action_matched
+    {
+        return DispatchedRecoveryAction::Reject;
+    }
+    match command {
+        core::Command::StopVm { .. } if matches!(phase, core::Phase::Pausing) => {
+            DispatchedRecoveryAction::ResumePostCommitUnload
+        }
+        core::Command::CleanupVm { .. } | core::Command::CleanupSlot { .. }
+            if matches!(phase, core::Phase::Paused) =>
+        {
+            DispatchedRecoveryAction::ResumePostCommitUnload
+        }
+        _ => DispatchedRecoveryAction::Reject,
     }
 }
 

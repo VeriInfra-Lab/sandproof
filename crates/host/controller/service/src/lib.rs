@@ -27,6 +27,7 @@ mod host_contract;
 #[cfg(feature = "durable")]
 mod journal;
 pub mod physical_storage;
+pub mod startup_inventory;
 pub mod template_registry;
 pub mod templates;
 #[cfg(feature = "durable")]

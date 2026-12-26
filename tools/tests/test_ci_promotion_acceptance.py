@@ -93,7 +93,7 @@ class PromotionTest(unittest.TestCase):
         original = '\n'.join(f'{value}\t{ref}' for value, ref in zip(
             (self.candidate.head, self.candidate.base, self.candidate.merge), refs))
         def branch(ref, commit):
-            return dict(ref=ref, sha=commit, repo=dict(full_name='VeriInfra-Lab/sandproof'))
+            return dict(ref=ref, sha=commit, repo=dict(full_name='VeriInfra-Lab/verinest'))
         pull = Mock(return_value=dict(number=681, state='open', draft=False, mergeable=True,
             merge_commit_sha=self.candidate.merge, head=branch('integration', self.candidate.head),
             base=branch('main', self.candidate.base)))
@@ -116,7 +116,7 @@ class PromotionTest(unittest.TestCase):
         candidate = gate.Candidate(**fields)
         pairs = zip((candidate.head, candidate.base, candidate.merge), candidate.refs())
         remote = '\n'.join(f'{sha} {ref}' for sha, ref in pairs)
-        repo = dict(full_name='VeriInfra-Lab/sandproof')
+        repo = dict(full_name='VeriInfra-Lab/verinest')
         pull = dict(number=candidate.pull, state='open', draft=False, mergeable=True,
                     merge_commit_sha=candidate.merge, head=dict(ref=candidate.source, sha=candidate.head, repo=repo),
                     base=dict(ref='main', sha=candidate.base, repo=repo))
@@ -224,7 +224,7 @@ class PromotionTest(unittest.TestCase):
         self.api.commits[actual_merge] = dict(sha=actual_merge, tree=dict(sha=self.candidate.tree),
             parents=[dict(sha=self.candidate.base), dict(sha=self.candidate.head)])
         event = dict(ref='refs/heads/main', before=self.candidate.base, after=actual_merge,
-                     repository=dict(full_name='VeriInfra-Lab/sandproof'), forced=False, deleted=False)
+                     repository=dict(full_name='VeriInfra-Lab/verinest'), forced=False, deleted=False)
         self.assertTrue(gate.equivalent_push(event, self.api))
         self.assertFalse(gate.equivalent_push(dict(event, before=sha('1')), self.api))
         self.assertFalse(gate.equivalent_push(dict(event, ref='refs/heads/test'), self.api))

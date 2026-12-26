@@ -822,8 +822,11 @@ impl CenterState {
             return self.accept_lifecycle_resume(index, submission, version, now_ms);
         }
         let destroy = matches!(submission, LifecycleSubmission::Destroy { .. });
-        let cap = usize::from(self.bounds.operations_per_sandbox);
-        if previous.operations.len() >= cap - usize::from(!destroy) {
+        if !permits_followup_operation_slot(
+            previous.operations.len(),
+            self.bounds.operations_per_sandbox,
+            destroy,
+        ) {
             return Err(DecisionError::Capacity);
         }
         if previous.terminating() || (!destroy && previous.phase() != SessionPhase::Running) {
@@ -906,5 +909,84 @@ impl CenterState {
             return Err(DecisionError::Invalid);
         }
         Ok((next, intent))
+    }
+}
+
+/// Pure guard reserving the final per-sandbox operation slot exclusively for
+/// `Destroy`, preventing non-`Destroy` followups from consuming the last slot
+/// (`operations_per_sandbox - 1`) and avoiding underflow when the bound is 0.
+#[must_use]
+pub(crate) fn permits_followup_operation_slot(
+    op_count: usize,
+    operations_per_sandbox: u16,
+    is_destroy: bool,
+) -> bool {
+    let cap = usize::from(operations_per_sandbox);
+    let limit = if is_destroy {
+        cap
+    } else {
+        cap.saturating_sub(1)
+    };
+    op_count < limit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::permits_followup_operation_slot;
+
+    #[test]
+    fn followup_operation_slot_reserves_final_slot_for_destroy() {
+        // Bound 0 never underflows and rejects both regular and destroy operations.
+        assert!(!permits_followup_operation_slot(0, 0, false));
+        assert!(!permits_followup_operation_slot(0, 0, true));
+
+        // Bound 1 reserves its single slot exclusively for Destroy.
+        assert!(!permits_followup_operation_slot(0, 1, false));
+        assert!(permits_followup_operation_slot(0, 1, true));
+        assert!(!permits_followup_operation_slot(1, 1, false));
+        assert!(!permits_followup_operation_slot(1, 1, true));
+
+        // Standard bounds (e.g. 3 and 8) block regular followups at cap - 1 while
+        // admitting Destroy, and reject both at cap.
+        for cap in [3_u16, 8_u16] {
+            let boundary = usize::from(cap) - 1;
+            assert!(permits_followup_operation_slot(boundary - 1, cap, false));
+            assert!(permits_followup_operation_slot(boundary - 1, cap, true));
+            assert!(!permits_followup_operation_slot(boundary, cap, false));
+            assert!(permits_followup_operation_slot(boundary, cap, true));
+            assert!(!permits_followup_operation_slot(
+                usize::from(cap),
+                cap,
+                false
+            ));
+            assert!(!permits_followup_operation_slot(
+                usize::from(cap),
+                cap,
+                true
+            ));
+        }
+
+        // Maximum u16 bound preserves the exact single reserved Destroy slot.
+        let max_boundary = usize::from(u16::MAX) - 1;
+        assert!(permits_followup_operation_slot(
+            max_boundary - 1,
+            u16::MAX,
+            false
+        ));
+        assert!(!permits_followup_operation_slot(
+            max_boundary,
+            u16::MAX,
+            false
+        ));
+        assert!(permits_followup_operation_slot(
+            max_boundary,
+            u16::MAX,
+            true
+        ));
+        assert!(!permits_followup_operation_slot(
+            usize::from(u16::MAX),
+            u16::MAX,
+            true
+        ));
     }
 }

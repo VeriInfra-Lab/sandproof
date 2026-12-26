@@ -53,7 +53,7 @@ pub use clock::{Clock, SystemClock};
 #[cfg(all(feature = "durable", unix))]
 pub use coordinator::RestoredDataPermit;
 #[cfg(feature = "durable")]
-pub use coordinator::recovery::can_install_host_slot_binding;
+pub use coordinator::recovery::{can_install_host_slot_binding, host_slot_requires_launch_options};
 #[cfg(feature = "durable")]
 pub use coordinator::{
     ApplicationConfig, ControllerApplication, DataPermit, ExpiryReport, HostBranchControl,

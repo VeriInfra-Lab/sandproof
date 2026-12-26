@@ -5,6 +5,7 @@ use super::super::{
 use super::*;
 use sandbox_controller_core::maintenance::slots::{HostBinding, HostSlotId};
 use sandproof_controller_service::WorkerTransportError;
+use sandproof_controller_service::application::host_slot_requires_launch_options;
 use sandproof_node::HostObservation;
 use std::{fs, path::PathBuf};
 
@@ -427,4 +428,406 @@ fn reopening_with_a_local_credential_fault_preserves_the_original_unknown_occupa
     assert_eq!(journal.world().unwrap(), before);
     assert_eq!(journal.host_slot_inventory().unwrap(), slots);
     assert_eq!(journal.uncertain_actions().unwrap(), unknown);
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "end-to-end reopen regression test")]
+fn startup_launch_options_includes_releasing_durable_slot_while_physical_is_occupied() {
+    use HostSlotPhase::{Free, Occupied, Releasing};
+    use sandproof_controller_service::{HostEvidence, NeverCrash, finish_admitted_create, kill};
+    use sandproof_protocol::{ResourceEvidence, ResourceRef, WorkOutcome, WorkReceipt};
+
+    #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+    struct TestEvidence {
+        resource: ResourceRef,
+        command: core::Command,
+    }
+    impl ResourceEvidence for TestEvidence {
+        fn resource(&self) -> &ResourceRef {
+            &self.resource
+        }
+    }
+    impl HostEvidence for TestEvidence {
+        fn validates(&self, command: &core::Command) -> bool {
+            &self.command == command
+        }
+    }
+    let mut worker = |action: &WorkAction<core::EffectId>| -> Result<WorkReceipt<TestEvidence>, WorkerTransportError> {
+        Ok(WorkReceipt {
+            identity: action.identity.clone(),
+            outcome: WorkOutcome::ObservedSuccess(TestEvidence {
+                resource: action.identity.resource.clone(),
+                command: action.command.command().clone(),
+            }),
+        })
+    };
+
+    // 1. Exhaustive truth table for pure guard `host_slot_requires_launch_options`.
+    for durable in [Occupied, Releasing, Free] {
+        for observed in [None, Some(Occupied), Some(Releasing), Some(Free)] {
+            let expected =
+                matches!(durable, Occupied | Releasing) && matches!(observed, Some(Occupied));
+            assert_eq!(
+                host_slot_requires_launch_options(durable, observed),
+                expected,
+                "durable={durable:?} observed={observed:?}"
+            );
+        }
+    }
+
+    // 2. Real SQLite reopen crash scenario: durable committed `Releasing` via
+    //    `release_host_slot` (`BeginRelease`) before SIGKILL, while physical host
+    //    slot is still `Occupied` (`t = 5.40 s` mid-pause crash window).
+    let directory = credential_scratch();
+    let database = directory.0.join("releasing-restart.db");
+    let value = settings();
+    let config: NativeSettings = serde_json::from_value(value.clone()).unwrap();
+    let bounded = resolve(value);
+    let sandbox = core::SandboxId(1);
+    let slot_context = {
+        let mut journal = ControllerJournal::open_complete(
+            &database,
+            &config.namespace,
+            bounded.clone(),
+            config.maintenance.clone().unwrap(),
+            0,
+        )
+        .unwrap();
+        journal
+            .admit_create(
+                core::CreateRequest {
+                    actor: core::Actor::Tenant(core::TenantId(1)),
+                    owner: core::TenantId(1),
+                    sandbox,
+                    workspace: core::FsId(1),
+                    file_policy: core::FilePolicyRef {
+                        digest: core::PolicyDigest(1),
+                    },
+                    policy: core::NetworkPolicy::DenyAll,
+                    operation: core::OperationId(1),
+                },
+                0,
+                60,
+                1024,
+                application_config(&config, 1024).unwrap().limits,
+                &mut NeverCrash,
+            )
+            .unwrap();
+        finish_admitted_create(&mut journal, sandbox, core::OperationId(1), &mut worker).unwrap();
+        kill(
+            &mut journal,
+            core::KillRequest {
+                actor: core::Actor::Tenant(core::TenantId(1)),
+                sandbox,
+                operation: core::OperationId(2),
+            },
+            &mut worker,
+        )
+        .unwrap();
+        let (slot_context, phase) = journal.host_slot_inventory().unwrap()[0];
+        assert_eq!(phase, Occupied);
+        // Simulate SIGKILL right after durable `BeginRelease` commits and before
+        // physical host-slot release finishes.
+        assert!(
+            journal
+                .release_host_slot(
+                    slot_context,
+                    |_| Err(WorkerTransportError::ConnectionLost),
+                    &mut NeverCrash,
+                )
+                .is_err()
+        );
+        slot_context
+    };
+
+    // Reopen fresh journal from disk and verify cold-start audit + launch options.
+    let reopened = ControllerJournal::open_complete(
+        &database,
+        &config.namespace,
+        bounded,
+        config.maintenance.unwrap(),
+        1,
+    )
+    .unwrap();
+    let durable = reopened.host_slot_inventory().unwrap();
+    assert_eq!(durable, vec![(slot_context, Releasing)]);
+
+    let physical_occupied = vec![(slot_context, Occupied)];
+    audit_host_slot_contexts(&durable, &physical_occupied, |_| false).unwrap();
+
+    let launches = startup_launch_options(&durable, &physical_occupied, |id| {
+        Ok(reopened.create_options(id)?)
+    })
+    .unwrap();
+    assert_eq!(
+        launches.len(),
+        1,
+        "(durable=Releasing, physical=Occupied) must supply launch options to inventory_with_launch_options"
+    );
+    let (launch_context, launch_options) = launches.get(&sandbox).unwrap();
+    assert_eq!(*launch_context, slot_context);
+    assert_eq!(*launch_options, reopened.create_options(sandbox).unwrap());
+
+    // Once the physical host slot has moved to Releasing or Free, inventory_with
+    // skips it via `retiring`, so startup_launch_options must omit it without
+    // even querying create_options.
+    for physical_phase in [Releasing, Free] {
+        let observed = vec![(slot_context, physical_phase)];
+        audit_host_slot_contexts(&durable, &observed, |_| false).unwrap();
+        let launches = startup_launch_options(&durable, &observed, |_| {
+            panic!("retired/free physical slot must not query create_options")
+        })
+        .unwrap();
+        assert!(launches.is_empty());
+    }
+}
+
+#[test]
+fn startup_inventory_pure_decisions_cover_all_wal_lag_and_audit_branches() {
+    use HostSlotPhase::{Free, Occupied, Releasing};
+    let first = context(1, None);
+    let second = context(2, Some(1));
+    let other_pos = HostSlotContext {
+        position: HostSlotId(1),
+        ..second
+    };
+
+    // Uniqueness and ownership classifiers.
+    assert_eq!(
+        classify_slot_record_uniqueness(true, true),
+        SlotRecordUniqueness::Unique
+    );
+    for (p, v) in [(false, true), (true, false), (false, false)] {
+        assert_eq!(
+            classify_slot_record_uniqueness(p, v),
+            SlotRecordUniqueness::DuplicatePositionOrVmId
+        );
+    }
+    assert_eq!(
+        classify_observed_slot_ownership(true),
+        ObservedSlotOwnership::MatchedDurable
+    );
+    assert_eq!(
+        classify_observed_slot_ownership(false),
+        ObservedSlotOwnership::OrphanObserved
+    );
+
+    // Context-pair admission across all 6 legal WAL lag pairs and rejections.
+    assert_eq!(
+        audit_host_slot_context_pair(first, Occupied, None, true),
+        ContextPairAdmission::AdmitFreshInstall
+    );
+    assert_eq!(
+        audit_host_slot_context_pair(first, Occupied, None, false),
+        ContextPairAdmission::RejectInstallForbidden
+    );
+    assert_eq!(
+        audit_host_slot_context_pair(second, Occupied, None, true),
+        ContextPairAdmission::RejectBindingMismatch
+    );
+    assert_eq!(
+        audit_host_slot_context_pair(second, Occupied, Some((first, Free)), true),
+        ContextPairAdmission::AdmitRebindAfterFree
+    );
+    assert_eq!(
+        audit_host_slot_context_pair(other_pos, Occupied, Some((first, Free)), true),
+        ContextPairAdmission::RejectBindingMismatch
+    );
+    assert_eq!(
+        audit_host_slot_context_pair(context(1, Some(1)), Occupied, Some((first, Free)), true),
+        ContextPairAdmission::RejectNonMonotoneVmId
+    );
+    assert_eq!(
+        audit_host_slot_context_pair(second, Occupied, Some((first, Free)), false),
+        ContextPairAdmission::RejectInstallForbidden
+    );
+    assert_eq!(
+        audit_host_slot_context_pair(first, Occupied, Some((first, Occupied)), false),
+        ContextPairAdmission::AdmitExactMatch
+    );
+    assert_eq!(
+        audit_host_slot_context_pair(first, Releasing, Some((first, Occupied)), false),
+        ContextPairAdmission::AdmitReleaseLagOccupied
+    );
+    for retiring in [Releasing, Free] {
+        assert_eq!(
+            audit_host_slot_context_pair(first, Releasing, Some((first, retiring)), false),
+            ContextPairAdmission::AdmitReleaseLagRetiring
+        );
+    }
+    assert_eq!(
+        audit_host_slot_context_pair(first, Free, Some((first, Free)), false),
+        ContextPairAdmission::AdmitFreeTombstone
+    );
+    for (dp, op) in [
+        (Occupied, Some(Releasing)),
+        (Releasing, None),
+        (Free, None),
+        (Free, Some(Occupied)),
+        (Free, Some(Releasing)),
+    ] {
+        assert_eq!(
+            audit_host_slot_context_pair(first, dp, op.map(|p| (first, p)), true),
+            ContextPairAdmission::RejectInvalidPhaseLag
+        );
+    }
+
+    // Launch-option action agrees with `host_slot_requires_launch_options` everywhere.
+    for durable in [Occupied, Releasing, Free] {
+        for observed in [None, Some(Occupied), Some(Releasing), Some(Free)] {
+            let expected = if host_slot_requires_launch_options(durable, observed) {
+                StartupSlotLaunchAction::IncludeLaunchOptions
+            } else {
+                StartupSlotLaunchAction::SkipSlot
+            };
+            assert_eq!(startup_slot_launch_action(durable, observed), expected);
+        }
+    }
+}
+
+fn base_observed_slot_audit_input() -> ObservedSlotAuditInput {
+    ObservedSlotAuditInput {
+        sandbox_phase: core::Phase::Running,
+        helper_pending: false,
+        prepare_flags: ObservedPrepareFlags {
+            aborted_unlaunched: false,
+            failed_prepare_reclaimed: false,
+        },
+        claim_present: false,
+        process_state: ObservedProcessState::Stopped,
+        resources: ObservedPhysicalResources {
+            has_network: false,
+            has_disk: false,
+            has_cgroup: false,
+        },
+        uncertain_prepare: UncertainPrepareStatus::NotQueried,
+        vm_record: Some(ObservedVmRecordAudit {
+            identity_matches: true,
+            reclaimed: false,
+        }),
+        network_record: Some(ObservedNetworkRecordAudit {
+            identity_matches: true,
+            reclaimed: false,
+        }),
+    }
+}
+
+#[test]
+fn audit_observed_slot_state_covers_all_audit_and_lazy_query_branches() {
+    let base = base_observed_slot_audit_input();
+    assert_eq!(
+        audit_observed_slot_state(base),
+        ObservedSlotAuditAction::Accept
+    );
+    assert_eq!(
+        audit_observed_slot_state(ObservedSlotAuditInput {
+            helper_pending: true,
+            process_state: ObservedProcessState::LiveOrUnknown,
+            sandbox_phase: core::Phase::Destroyed,
+            ..base
+        }),
+        ObservedSlotAuditAction::AcceptHelperPending
+    );
+    assert_eq!(
+        audit_observed_slot_state(ObservedSlotAuditInput {
+            prepare_flags: ObservedPrepareFlags {
+                aborted_unlaunched: true,
+                failed_prepare_reclaimed: false,
+            },
+            process_state: ObservedProcessState::Stopped,
+            ..base
+        }),
+        ObservedSlotAuditAction::RejectFailedPrepareResidue
+    );
+    let claim_missing_proc = ObservedSlotAuditInput {
+        claim_present: true,
+        process_state: ObservedProcessState::Absent,
+        ..base
+    };
+    assert_eq!(
+        audit_observed_slot_state(claim_missing_proc),
+        ObservedSlotAuditAction::RequireCurrentUncertainPrepare
+    );
+    assert_eq!(
+        audit_observed_slot_state(ObservedSlotAuditInput {
+            uncertain_prepare: UncertainPrepareStatus::Matched,
+            ..claim_missing_proc
+        }),
+        ObservedSlotAuditAction::Accept
+    );
+    assert_eq!(
+        audit_observed_slot_state(ObservedSlotAuditInput {
+            uncertain_prepare: UncertainPrepareStatus::Absent,
+            ..claim_missing_proc
+        }),
+        ObservedSlotAuditAction::RejectClaimWithoutProcess
+    );
+    assert_eq!(
+        audit_observed_slot_state(ObservedSlotAuditInput {
+            sandbox_phase: core::Phase::Destroyed,
+            ..claim_missing_proc
+        }),
+        ObservedSlotAuditAction::RejectClaimWithoutProcess
+    );
+}
+
+#[test]
+fn audit_observed_slot_state_covers_vm_network_and_destroyed_branches() {
+    let base = base_observed_slot_audit_input();
+    assert_eq!(
+        audit_observed_slot_state(ObservedSlotAuditInput {
+            vm_record: Some(ObservedVmRecordAudit {
+                identity_matches: false,
+                reclaimed: false,
+            }),
+            ..base
+        }),
+        ObservedSlotAuditAction::RejectVmIdentityMismatch
+    );
+    assert_eq!(
+        audit_observed_slot_state(ObservedSlotAuditInput {
+            vm_record: Some(ObservedVmRecordAudit {
+                identity_matches: true,
+                reclaimed: true,
+            }),
+            resources: ObservedPhysicalResources {
+                has_disk: true,
+                ..base.resources
+            },
+            ..base
+        }),
+        ObservedSlotAuditAction::RejectReclaimedVmResidue
+    );
+    assert_eq!(
+        audit_observed_slot_state(ObservedSlotAuditInput {
+            network_record: Some(ObservedNetworkRecordAudit {
+                identity_matches: false,
+                reclaimed: false,
+            }),
+            ..base
+        }),
+        ObservedSlotAuditAction::RejectNetworkIdentityMismatch
+    );
+    assert_eq!(
+        audit_observed_slot_state(ObservedSlotAuditInput {
+            network_record: Some(ObservedNetworkRecordAudit {
+                identity_matches: true,
+                reclaimed: true,
+            }),
+            resources: ObservedPhysicalResources {
+                has_network: true,
+                ..base.resources
+            },
+            ..base
+        }),
+        ObservedSlotAuditAction::RejectReclaimedNetworkResidue
+    );
+    assert_eq!(
+        audit_observed_slot_state(ObservedSlotAuditInput {
+            sandbox_phase: core::Phase::Destroyed,
+            process_state: ObservedProcessState::LiveOrUnknown,
+            ..base
+        }),
+        ObservedSlotAuditAction::RejectDestroyedLiveVm
+    );
 }
