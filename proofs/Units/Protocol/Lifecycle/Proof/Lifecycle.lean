@@ -1223,13 +1223,14 @@ theorem resume_observation_guards_ok : ResumeObservationGuards := by
           have hCf := (current_facts_iff facts).mpr ⟨h1, h2, h3, h4⟩
           have hCast := hcast_i64_to_u64_val fields.current_renew_end_at_ms hGe
           cases hExt : fields.current_renew_extend_only
-          · simp only [hExt] at hEnd
+          · simp only [hExt, Bool.false_eq_true, ↓reduceIte] at hEnd
             have hEqEnd : facts.end_at_ms = IScalar.hcast .U64 fields.current_renew_end_at_ms :=
-              UScalar.eq_of_val_eq (by rw [hCast]; omega)
+              UScalar.eq_of_val_eq (by rw [hCast]; exact hEnd)
             simp [hNotNeg, hCf, hExt, hEqEnd, lift, bind_tc_ok]
-          · simp only [hExt] at hEnd
+          · simp only [hExt, ↓reduceIte] at hEnd
             have hLeEnd : facts.end_at_ms ≥ IScalar.hcast .U64 fields.current_renew_end_at_ms := by
-              rw [UScalar.ge_iff]; rw [hCast]; omega
+              change (IScalar.hcast .U64 fields.current_renew_end_at_ms).val ≤ facts.end_at_ms.val
+              rw [hCast]; exact hEnd
             simp [hNotNeg, hCf, hExt, hLeEnd, lift, bind_tc_ok]
       · have hNc := hOther (fun h => by cases hOp.symm.trans h) (fun h => by cases hOp.symm.trans h)
         subst hNc
@@ -1716,23 +1717,23 @@ theorem create_observation_guards_ok : CreateObservationGuards := by
       simp only [hTgt, hReq, hOrv, hDep, hOavNe0, hOo, hCem, hCrv, hNotLt, hOc,
         option_u64_ne_spec, retention_valid_for_4096_bool, hRetBool, decide_true,
         ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true, ↓reduceIte, bind_tc_ok]
-      cases hRead : readiness with
-      | Refused reason =>
-        rcases hRef reason hRead with ⟨hHist, hV1, hOe, _, hCur⟩
+      by_cases hIsRef : ∃ reason, readiness = lifecycle.observation.CurrentCreateReadiness.Refused reason
+      · rcases hIsRef with ⟨reason, hRead⟩
+        subst hRead
+        rcases hRef reason rfl with ⟨hHist, hV1, hOe, _, hCur⟩
         have hV1' : fields.original_accepted_version = 1#u64 := UScalar.eq_of_val_eq hV1
         rw [hOe] at hOo
         unfold lifecycle.observation.create_refusal_matches_fields
         simp only [hHist, Bool.false_eq_true, ↓reduceIte, hV1', bne_self_eq_false, hOe, hOo,
           option_u64_ne_spec, ne_eq, not_true_eq_false, decide_false, bind_tc_ok]
         rcases hCur with hM | ⟨hDestroy, hVerGt, hCexp, hKd⟩
-        · simp [hM]
+        · simp [hM, hOrv]
         · have hGt : fields.current_accepted_version > 1#u64 := by scalar_tac
           cases fields.current_matches_original
-          · simp [hDestroy, hGt, hCexp, hKd, option_u64_ne_spec, option_u64_eq_spec, bind_tc_ok]
-          · simp
-      | NotCurrent | NotRunning | Expired | Pending | Observed _ =>
-        have hNotRef : ∀ r, readiness ≠ lifecycle.observation.CurrentCreateReadiness.Refused r := by
-          intro r hr; rw [hRead] at hr; cases hr
+          · simp [hDestroy, hGt, hCexp, hKd, hOrv, option_u64_ne_spec, option_u64_eq_spec, bind_tc_ok]
+          · simp [hOrv]
+      · have hNotRef : ∀ r, readiness ≠ lifecycle.observation.CurrentCreateReadiness.Refused r :=
+          fun r hr => hIsRef ⟨r, hr⟩
         cases hMatch : fields.current_matches_original
         · rcases hDiff hMatch hNotRef with ⟨hGtVal, hKd, hUnl, hRen, hOther⟩
           have hGt : fields.current_accepted_version > fields.original_accepted_version := by scalar_tac
@@ -1740,9 +1741,9 @@ theorem create_observation_guards_ok : CreateObservationGuards := by
             scalar_tac
           cases hOp : fields.current_op_kind
           · have hNc := hOther (fun h => by cases hOp.symm.trans h) (fun h => by cases hOp.symm.trans h)
-            cases hRead <;> simp at hNc
+            subst hNc
             simp [hGt, hKd]
-          · cases hRead with
+          · cases readiness with
             | NotCurrent => simp [hGt, hKd]
             | NotRunning | Expired | Pending =>
               rcases hUnl hOp (by intro h; cases h) with ⟨hSrc, _⟩
@@ -1762,17 +1763,17 @@ theorem create_observation_guards_ok : CreateObservationGuards := by
                 have hMax1Eq : max1 = facts.max_end_at_ms := UScalar.eq_of_val_eq (by omega)
                 simp [hSrc, hKd, hCr, hHist, hCf, hD, hAdd, hMax1Eq, option_u64_eq_spec,
                   lift, bind_tc_ok]
-            | Refused r => exact False.elim (hNotRef r hRead)
+            | Refused r => exact False.elim (hNotRef r rfl)
           · have hNc := hOther (fun h => by cases hOp.symm.trans h) (fun h => by cases hOp.symm.trans h)
-            cases hRead <;> simp at hNc
+            subst hNc
             simp [hGt, hKd]
           · rcases hRen hOp with ⟨hInc, _, hNotNc, hObs⟩
             simp only [hInc, hNotLe, hKd, inc_ne_spec, ne_eq, not_true_eq_false, decide_false,
               Bool.false_eq_true, ↓reduceIte, bind_tc_ok]
-            cases hRead with
+            cases readiness with
             | NotCurrent => exact False.elim (hNotNc rfl)
             | NotRunning | Expired | Pending => simp
-            | Refused r => exact False.elim (hNotRef r hRead)
+            | Refused r => exact False.elim (hNotRef r rfl)
             | Observed facts =>
               rcases hObs facts rfl with ⟨hHist, hGe, hD, hS1, hLeMax, hMaxVal, hS2, hObsLt, hMaxLe, hEnd⟩
               unfold lifecycle.observation.facts_match_renewed
@@ -1791,24 +1792,25 @@ theorem create_observation_guards_ok : CreateObservationGuards := by
                 have hMax1Val := (u64_checked_add_some_val hAdd).2
                 have hMax1Eq : max1 = facts.max_end_at_ms := UScalar.eq_of_val_eq (by omega)
                 cases hExt : fields.current_renew_extend_only
-                · simp only [hExt] at hEnd
+                · simp only [hExt, Bool.false_eq_true, ↓reduceIte] at hEnd
                   have hEqEnd : facts.end_at_ms = IScalar.hcast .U64 fields.current_renew_end_at_ms :=
-                    UScalar.eq_of_val_eq (by rw [hCast]; omega)
+                    UScalar.eq_of_val_eq (by rw [hCast]; exact hEnd)
                   simp [hHist, hNotNeg, hD, hS1', hAdd, hMax1Eq, hS2', hObs', hMax', hExt,
                     hEqEnd, inc_eq_spec, option_u64_eq_spec, lift, bind_tc_ok]
-                · simp only [hExt] at hEnd
+                · simp only [hExt, ↓reduceIte] at hEnd
                   have hLeEnd : facts.end_at_ms ≥ IScalar.hcast .U64 fields.current_renew_end_at_ms := by
-                    rw [UScalar.ge_iff]; rw [hCast]; omega
+                    change (IScalar.hcast .U64 fields.current_renew_end_at_ms).val ≤ facts.end_at_ms.val
+                    rw [hCast]; exact hEnd
                   simp [hHist, hNotNeg, hD, hS1', hAdd, hMax1Eq, hS2', hObs', hMax', hExt,
                     hLeEnd, inc_eq_spec, option_u64_eq_spec, lift, bind_tc_ok]
           · have hNc := hOther (fun h => by cases hOp.symm.trans h) (fun h => by cases hOp.symm.trans h)
-            cases hRead <;> simp at hNc
+            subst hNc
             simp [hGt, hKd]
         · rcases hSame hMatch hNotRef with ⟨hNotNc, hObs⟩
-          cases hRead with
+          cases readiness with
           | NotCurrent => exact False.elim (hNotNc rfl)
           | NotRunning | Expired | Pending => simp
-          | Refused r => exact False.elim (hNotRef r hRead)
+          | Refused r => exact False.elim (hNotRef r rfl)
           | Observed facts =>
             rcases hObs facts rfl with ⟨hHist, hD, hS1, hLe1, hEndVal, hLe2, hMaxVal, hS2, hObsLt, hMaxLe⟩
             unfold lifecycle.observation.facts_match_create

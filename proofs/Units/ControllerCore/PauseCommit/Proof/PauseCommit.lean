@@ -324,6 +324,7 @@ theorem stop_vm_pausing_requires_stop_permit_ok : StopVmPausingRequiresStopPermi
                           rcases bind_eq_ok h9 with ⟨cf, hcf, h10⟩
                           cases cf with
                           | Break residual =>
+                            cases residual
                             simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
                               core.convert.FromSame.from] at h10
                           | Continue pair =>
