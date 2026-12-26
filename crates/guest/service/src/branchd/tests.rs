@@ -1171,3 +1171,98 @@ async fn m9_inactive_branch_init_and_signal_propagate_close_true() {
 
     server.shutdown().await;
 }
+
+#[test]
+fn b5_registry_rejects_mismatched_or_missing_keeper_pid_for_proc_root() {
+    use super::registry::validate_proc_root_binding;
+    use std::path::Path;
+
+    assert!(validate_proc_root_binding(Path::new("/proc/4242/root"), None).is_err());
+    assert!(validate_proc_root_binding(Path::new("/proc/4242/root"), Some(9999)).is_err());
+    assert!(validate_proc_root_binding(Path::new("/proc/4242/root/"), Some(9999)).is_err());
+    assert!(validate_proc_root_binding(Path::new("/proc/4242/root"), Some(4242)).is_ok());
+    assert!(validate_proc_root_binding(Path::new("/proc/4242/root/"), Some(4242)).is_ok());
+    assert!(validate_proc_root_binding(Path::new("/var/lib/branch"), None).is_ok());
+}
+
+#[tokio::test]
+async fn b5_inactive_branch_rejected_by_all_file_and_process_handlers() {
+    use axum::http::StatusCode;
+    use sandproof_guest_runtime::protocol::{ProcessConfig, StartRequest};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("branchd-b5-inactive.sock");
+    let root = tmp.path().join("branch_b5");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("secret.txt"), b"top-secret").unwrap();
+
+    let server = BranchdServer::start(test_daemon_config(sock.clone())).unwrap();
+    let mut client = ControlClient::connect(&sock).await.unwrap();
+    let _ = register_test_branch(&mut client, "branch-b5", root, "tok-b5").await;
+    let handle = server.registry().get_handle_for_test("branch-b5").unwrap();
+    handle.revoke_and_kill_all();
+
+    let dl_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/files?path=/secret.txt")
+        .header("x-access-token", "tok-b5")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let dl_resp = super::http_plane::handle_file_download_for_test(&handle, dl_req).await;
+    assert_eq!(dl_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let ul_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/files?path=/pwn.txt")
+        .header("x-access-token", "tok-b5")
+        .body(axum::body::Body::from("pwn"))
+        .unwrap();
+    let ul_resp = super::http_plane::handle_file_upload_for_test(&handle, ul_req).await;
+    assert_eq!(ul_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let fs_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/filesystem.Filesystem/Stat")
+        .header("x-access-token", "tok-b5")
+        .body(axum::body::Body::from(r#"{"path":"/secret.txt"}"#))
+        .unwrap();
+    let fs_resp = super::http_plane::handle_filesystem_rpc_for_test(
+        &handle,
+        "/filesystem.Filesystem/Stat",
+        fs_req,
+    )
+    .await;
+    assert_eq!(fs_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let list_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/process.Process/List")
+        .header("x-access-token", "tok-b5")
+        .body(axum::body::Body::from("{}"))
+        .unwrap();
+    let list_resp = super::http_plane::handle_process_list_for_test(&handle, list_req).await;
+    assert_eq!(list_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let start_req = StartRequest {
+        process: Some(ProcessConfig {
+            cmd: "/bin/true".into(),
+            args: vec![],
+            envs: std::collections::BTreeMap::new(),
+            cwd: None,
+        }),
+        pty: None,
+        tag: None,
+        stdin: Some(false),
+    };
+    let exec_resp = super::http_plane::run_unary_exec_with_limits_for_test(
+        &handle,
+        &start_req,
+        None,
+        4096,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(exec_resp.status(), StatusCode::UNAUTHORIZED);
+
+    server.shutdown().await;
+}

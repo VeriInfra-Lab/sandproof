@@ -25,7 +25,8 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use rustix::process::{
-    Pid, PidfdFlags, WaitOptions, kill_process, kill_process_group, pidfd_open, wait,
+    Pid, PidfdFlags, WaitOptions, kill_process, kill_process_group, pidfd_open, pidfd_send_signal,
+    wait,
 };
 use tokio::process::Command;
 
@@ -119,17 +120,70 @@ pub struct ContainedRoot {
     root_fd: Arc<OwnedFd>,
 }
 
-fn is_forbidden_proc_root_alias(path: &Path) -> bool {
+fn is_forbidden_proc_root_alias_for_pid(path: &Path, current_pid: u32) -> bool {
     use std::path::Component;
     let mut comps = path.components();
-    matches!(
-        (comps.next(), comps.next(), comps.next()),
+    let (
+        Some(Component::RootDir),
+        Some(Component::Normal(proc_seg)),
+        Some(Component::Normal(pid_seg)),
+    ) = (comps.next(), comps.next(), comps.next())
+    else {
+        return false;
+    };
+    if proc_seg != "proc" {
+        return false;
+    }
+    if pid_seg == "self" || pid_seg == "thread-self" {
+        return true;
+    }
+    let Some(pid_str) = pid_seg.to_str() else {
+        return false;
+    };
+    let digits_ok = !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit());
+    if !digits_ok {
+        return false;
+    }
+    let Ok(pid) = pid_str.parse::<u32>() else {
+        return false;
+    };
+    pid == 1 || pid == current_pid
+}
+
+fn is_forbidden_proc_root_alias(path: &Path) -> bool {
+    is_forbidden_proc_root_alias_for_pid(path, std::process::id())
+}
+
+/// Parse an exact `/proc/<pid>/root` (allowing trailing slash / `.` segments)
+/// and return the numeric PID if it matches a valid Linux PID (`1..=2_147_483_647`).
+#[must_use]
+pub fn proc_root_pid(path: &Path) -> Option<u32> {
+    use std::path::Component;
+    let mut comps = path.components();
+    match (
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+    ) {
         (
             Some(Component::RootDir),
             Some(Component::Normal(proc_seg)),
             Some(Component::Normal(pid_seg)),
-        ) if proc_seg == "proc" && (pid_seg == "self" || pid_seg == "thread-self")
-    )
+            Some(Component::Normal(root_seg)),
+            None,
+        ) if proc_seg == "proc" && root_seg == "root" => {
+            let pid_str = pid_seg.to_str()?;
+            let digits_ok = !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit());
+            let parsed = pid_str.parse::<u32>().unwrap_or(0);
+            if !accepts_proc_pid_root_meta(true, true, digits_ok, parsed) {
+                return None;
+            }
+            Some(parsed)
+        }
+        _ => None,
+    }
 }
 
 impl ContainedRoot {
@@ -1568,7 +1622,7 @@ impl KeeperIdentity {
     }
 }
 
-fn parse_proc_stat(raw: &str) -> Result<(char, u64), BranchPathError> {
+fn parse_proc_stat_fields(raw: &str) -> Result<(char, u32, u64), BranchPathError> {
     let rparen = raw.rfind(')').ok_or(BranchPathError::NotFound)?;
     let rest = raw.get(rparen + 1..).ok_or(BranchPathError::NotFound)?;
     let mut fields = rest.split_ascii_whitespace();
@@ -1576,17 +1630,28 @@ fn parse_proc_stat(raw: &str) -> Result<(char, u64), BranchPathError> {
         .next()
         .and_then(|s| s.chars().next())
         .ok_or(BranchPathError::NotFound)?;
-    let start_str = fields.nth(18).ok_or(BranchPathError::NotFound)?;
+    let _ppid = fields.next().ok_or(BranchPathError::NotFound)?;
+    let pgrp = fields
+        .next()
+        .ok_or(BranchPathError::NotFound)?
+        .parse::<u32>()
+        .map_err(|_| BranchPathError::NotFound)?;
+    let start_str = fields.nth(16).ok_or(BranchPathError::NotFound)?;
     let start_time_ticks = start_str
         .parse::<u64>()
         .map_err(|_| BranchPathError::NotFound)?;
-    Ok((state, start_time_ticks))
+    Ok((state, pgrp, start_time_ticks))
+}
+
+fn read_proc_stat_fields(pid: u32) -> Result<(char, u32, u64), BranchPathError> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .map_err(|_| BranchPathError::NotFound)?;
+    parse_proc_stat_fields(&raw)
 }
 
 fn read_proc_stat(pid: u32) -> Result<(char, u64), BranchPathError> {
-    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .map_err(|_| BranchPathError::NotFound)?;
-    parse_proc_stat(&raw)
+    let (state, _, start_time_ticks) = read_proc_stat_fields(pid)?;
+    Ok((state, start_time_ticks))
 }
 
 /// Pin `(pidfd, start_time_ticks)` for a live or newly spawned process.
@@ -1671,36 +1736,14 @@ pub struct BranchExecSpec {
     pub root_path: PathBuf,
     pub keeper_pid: Option<u32>,
     pub keeper: Option<KeeperIdentity>,
-    pub cgroup_path: Option<PathBuf>,
 }
 
 fn normalize_proc_pid_root(path: &Path) -> Option<PathBuf> {
-    use std::path::Component;
-    let mut comps = path.components();
-    match (
-        comps.next(),
-        comps.next(),
-        comps.next(),
-        comps.next(),
-        comps.next(),
-    ) {
-        (
-            Some(Component::RootDir),
-            Some(Component::Normal(proc_seg)),
-            Some(Component::Normal(pid_seg)),
-            Some(Component::Normal(root_seg)),
-            None,
-        ) if proc_seg == "proc" && root_seg == "root" => {
-            let pid_str = pid_seg.to_str()?;
-            let digits_ok = !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit());
-            let parsed = pid_str.parse::<u32>().unwrap_or(0);
-            if !accepts_proc_pid_root_meta(true, true, digits_ok, parsed) {
-                return None;
-            }
-            Some(PathBuf::from(format!("/proc/{pid_str}/root")))
-        }
-        _ => None,
+    let parsed = proc_root_pid(path)?;
+    if parsed == 1 || parsed == std::process::id() {
+        return None;
     }
+    Some(PathBuf::from(format!("/proc/{parsed}/root")))
 }
 
 /// Build a `tokio::process::Command` scoped to the branch's namespace (via
@@ -1855,11 +1898,35 @@ pub fn signal_branch_process(
     kill_process(pid, sig).map_err(BranchPathError::from_errno)
 }
 
-/// Verify `(pidfd, start_time_ticks)` identity and send `SIGTERM` or `SIGKILL`
-/// to the entire branch-owned process group (`-pgid`, where `pgid == pid`).
+fn verify_group_leader_identity(
+    pid: u32,
+    pidfd: &OwnedFd,
+    expected_start_time_ticks: u64,
+) -> Result<(), BranchPathError> {
+    if pid == 0 || pid > MAX_LINUX_PID || !pidfd_matches_pid(pidfd, pid) {
+        return Err(BranchPathError::NotFound);
+    }
+    let (state, pgrp, ticks) = read_proc_stat_fields(pid)?;
+    if state == 'X' || pgrp != pid || ticks != expected_start_time_ticks {
+        return Err(BranchPathError::NotFound);
+    }
+    Ok(())
+}
+
+/// Verify `(pidfd, start_time_ticks, pgrp == pid)` identity and send `SIGTERM`
+/// or `SIGKILL` to the pinned leader via `pidfd_send_signal`, then sweep any
+/// remaining members of its process group (`-pgid`, where `pgid == pid`).
+///
+/// The leader is ALWAYS signaled atomically through `pidfd` first so a reaped
+/// or reused PID immediately returns `NotFound` (`ESRCH`) and never hits an
+/// unrelated process. Because `rustix`'s safe `pidfd_send_signal` wrapper does
+/// not expose Linux 6.13+ `PIDFD_SIGNAL_PROCESS_GROUP` (and `#![forbid(unsafe_code)]`
+/// forbids raw `syscall`), process-group cleanup re-verifies `(pidfd, pgrp == pid,
+/// start_time_ticks)` immediately before calling `kill_process_group`.
 ///
 /// # Errors
-/// Fails closed if `pidfd` is dead/mismatched or signal delivery fails.
+/// Fails closed if `pidfd` is dead/mismatched, not the group leader, or signal
+/// delivery fails.
 pub fn signal_verified_process_group(
     pid: u32,
     pidfd: &OwnedFd,
@@ -1871,14 +1938,19 @@ pub fn signal_verified_process_group(
         return Err(BranchPathError::InvalidPath);
     };
     let sig = map_signal(signal)?;
-    if !pidfd_matches_pid(pidfd, pid) {
-        return Err(BranchPathError::NotFound);
+    verify_group_leader_identity(pid, pidfd, expected_start_time_ticks)?;
+    match pidfd_send_signal(pidfd, sig) {
+        Ok(()) => {}
+        Err(Errno::SRCH) => return Err(BranchPathError::NotFound),
+        Err(err) => return Err(BranchPathError::from_errno(err)),
     }
-    let (_, ticks) = read_proc_stat(pid)?;
-    if ticks != expected_start_time_ticks {
-        return Err(BranchPathError::NotFound);
+    if verify_group_leader_identity(pid, pidfd, expected_start_time_ticks).is_ok() {
+        match kill_process_group(rpid, sig) {
+            Ok(()) | Err(Errno::SRCH) => {}
+            Err(err) => return Err(BranchPathError::from_errno(err)),
+        }
     }
-    kill_process_group(rpid, sig).map_err(BranchPathError::from_errno)
+    Ok(())
 }
 
 /// Check if `CWD` exists (exposed to confirm rustix linkage cleanly).
@@ -1988,7 +2060,6 @@ mod tests {
             root_path: dir.path().to_path_buf(),
             keeper_pid: Some(keeper_pid),
             keeper: Some(keeper),
-            cgroup_path: None,
         };
         let ns_cmd = build_branch_command(&ns_spec).unwrap();
         let std_cmd = ns_cmd.as_std();
@@ -2049,7 +2120,32 @@ mod tests {
 
     #[test]
     fn contained_root_preserves_proc_pid_root_without_canonicalize() {
-        let pid = std::process::id();
+        let self_pid = std::process::id();
+        let self_proc_root = format!("/proc/{self_pid}/root");
+        let self_proc_root_slash = format!("/proc/{self_pid}/root/");
+        let self_proc_root_sub = format!("/proc/{self_pid}/root/etc");
+        // B5: `/proc/1/root` and `/proc/<self_pid>/root` (including slash/subpath variants) must fail closed.
+        for forbidden in [
+            "/proc/1/root",
+            "/proc/1/root/",
+            "/proc/1/root/etc",
+            "/proc/01/root",
+            self_proc_root.as_str(),
+            self_proc_root_slash.as_str(),
+            self_proc_root_sub.as_str(),
+        ] {
+            assert_eq!(
+                ContainedRoot::open(Path::new(forbidden)).unwrap_err(),
+                BranchPathError::InvalidRoot,
+                "forbidden proc root alias must be rejected: {forbidden}"
+            );
+        }
+
+        let mut child = std::process::Command::new("sleep")
+            .arg("10")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
         let proc_root_str = format!("/proc/{pid}/root");
         let proc_root_with_slash = format!("/proc/{pid}/root/");
 
@@ -2081,6 +2177,9 @@ mod tests {
         let mut content = String::new();
         rf.read_to_string(&mut content).unwrap();
         assert_eq!(content, "proc-root-ok");
+
+        let _ = child.kill();
+        let _ = child.wait();
 
         // Non-existent PID, PID 0, PID > i32::MAX, `/proc/self/root`, and `/` all fail with InvalidRoot.
         assert_eq!(
@@ -2128,7 +2227,6 @@ mod tests {
             root_path: dir.path().to_path_buf(),
             keeper_pid: Some(keeper_pid),
             keeper: Some(keeper.clone()),
-            cgroup_path: None,
         };
         let cmd = build_branch_command(&spec).unwrap();
         let std_cmd = cmd.as_std();
@@ -2233,7 +2331,6 @@ mod tests {
             root_path: dir.path().to_path_buf(),
             keeper_pid: Some(pid),
             keeper: Some(mismatched),
-            cgroup_path: None,
         };
         assert_eq!(
             build_branch_command(&mismatched_spec).unwrap_err(),
@@ -2468,5 +2565,119 @@ mod tests {
             root_mode_before
         );
         root.sync_filesystem().unwrap();
+    }
+
+    #[test]
+    fn b5_forbidden_proc_root_aliases_and_proc_stat_pgrp_parsing() {
+        assert!(is_forbidden_proc_root_alias_for_pid(
+            Path::new("/proc/1/root"),
+            42
+        ));
+        assert!(is_forbidden_proc_root_alias_for_pid(
+            Path::new("/proc/1/root/"),
+            42
+        ));
+        assert!(is_forbidden_proc_root_alias_for_pid(
+            Path::new("/proc/1/root/etc"),
+            42
+        ));
+        assert!(is_forbidden_proc_root_alias_for_pid(
+            Path::new("/proc/42/root"),
+            42
+        ));
+        assert!(is_forbidden_proc_root_alias_for_pid(
+            Path::new("/proc/42/root/"),
+            42
+        ));
+        assert!(is_forbidden_proc_root_alias_for_pid(
+            Path::new("/proc/42/root/sub"),
+            42
+        ));
+        assert!(is_forbidden_proc_root_alias_for_pid(
+            Path::new("/proc/0042/root"),
+            42
+        ));
+        assert!(is_forbidden_proc_root_alias_for_pid(
+            Path::new("/proc/self/root"),
+            42
+        ));
+        assert!(is_forbidden_proc_root_alias_for_pid(
+            Path::new("/proc/thread-self/root"),
+            42
+        ));
+        assert!(!is_forbidden_proc_root_alias_for_pid(
+            Path::new("/proc/99/root"),
+            42
+        ));
+        assert_eq!(proc_root_pid(Path::new("/proc/99/root")), Some(99));
+        assert_eq!(proc_root_pid(Path::new("/proc/99/root/")), Some(99));
+        assert_eq!(proc_root_pid(Path::new("/proc/99/root/etc")), None);
+
+        // Verify `/proc/<pid>/stat` parsing handles spaces/parens in comm and extracts (state, pgrp, starttime).
+        let sample = "1234 (my (prog)) S 100 1234 100 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654 0 0";
+        assert_eq!(
+            parse_proc_stat_fields(sample).unwrap(),
+            ('S', 1234, 987_654)
+        );
+    }
+
+    #[test]
+    fn b5_signal_verified_process_group_rejects_mismatched_and_dead_pidfd() {
+        use std::os::unix::process::CommandExt as _;
+
+        let mut victim = std::process::Command::new("sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let pid = victim.id();
+        let (pidfd, ticks) = pin_child_identity(pid).unwrap();
+
+        // Wrong start_time_ticks must fail closed without killing victim.
+        assert_eq!(
+            signal_verified_process_group(
+                pid,
+                &pidfd,
+                ticks.wrapping_add(1),
+                crate::protocol::Signal::Kill,
+            )
+            .unwrap_err(),
+            BranchPathError::NotFound
+        );
+        assert!(victim.try_wait().unwrap().is_none());
+
+        // Non-group-leader child (pgrp != pid) must be rejected.
+        let mut non_leader = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let nl_pid = non_leader.id();
+        let (nl_pidfd, nl_ticks) = pin_child_identity(nl_pid).unwrap();
+        if read_proc_stat_fields(nl_pid).is_ok_and(|(_, pgrp, _)| pgrp != nl_pid) {
+            assert_eq!(
+                signal_verified_process_group(
+                    nl_pid,
+                    &nl_pidfd,
+                    nl_ticks,
+                    crate::protocol::Signal::Kill,
+                )
+                .unwrap_err(),
+                BranchPathError::NotFound
+            );
+            assert!(non_leader.try_wait().unwrap().is_none());
+        }
+        let _ = non_leader.kill();
+        let _ = non_leader.wait();
+
+        // Valid group leader signal succeeds through pidfd and exits cleanly.
+        signal_verified_process_group(pid, &pidfd, ticks, crate::protocol::Signal::Kill).unwrap();
+        let _ = victim.wait();
+
+        // Once reaped, re-signaling fails closed with NotFound.
+        assert_eq!(
+            signal_verified_process_group(pid, &pidfd, ticks, crate::protocol::Signal::Kill)
+                .unwrap_err(),
+            BranchPathError::NotFound
+        );
     }
 }

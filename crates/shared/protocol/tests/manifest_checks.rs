@@ -26,7 +26,7 @@ fn binding() -> OperationBinding {
             window: RequestWindowId::try_from(1).unwrap(),
             sequence: RequestSequence::try_from(1).unwrap(),
         },
-        expected: ExpectedSession::Version(0),
+        expected: ExpectedSession::Version(1),
     }
 }
 
@@ -192,4 +192,20 @@ fn all_sixteen_disks_match_profile_ids_and_bundle_names() {
         value.validate(&expected, &profile),
         Err(ManifestError::FileSetMismatch)
     );
+}
+
+#[test]
+fn manifest_rejects_expected_version_zero_and_accepts_one() {
+    let mut zero = manifest();
+    zero.binding.operation.expected = ExpectedSession::Version(0);
+    let zero_binding = zero.binding.clone();
+    assert_eq!(
+        zero.validate(&zero_binding, &zero.compatibility),
+        Err(ManifestError::InvalidBinding)
+    );
+
+    let mut one = manifest();
+    one.binding.operation.expected = ExpectedSession::Version(1);
+    let one_binding = one.binding.clone();
+    assert_eq!(one.validate(&one_binding, &one.compatibility), Ok(6));
 }

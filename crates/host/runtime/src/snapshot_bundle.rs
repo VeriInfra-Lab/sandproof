@@ -192,6 +192,13 @@ impl BundleMeasurements {
         cache.sync_mru_key();
     }
 
+    pub(super) fn current_epoch(slot: &Mutex<Option<Self>>) -> Result<u64, RuntimeError> {
+        let guard = slot
+            .lock()
+            .map_err(|_| invalid("bundle verification cache unavailable"))?;
+        Ok(guard.as_ref().map_or(0, |cache| cache.epoch))
+    }
+
     pub(super) fn record_success(
         slot: &Mutex<Option<Self>>,
         directory_key: [u8; 32],

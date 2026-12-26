@@ -302,7 +302,22 @@ fn parse_files_query(request: &Request<Body>) -> Result<file_query::TextQuery, B
     })
 }
 
-async fn handle_file_download(branch: &BranchHandle, request: Request<Body>) -> Response {
+fn inactive_response() -> Response {
+    error_response(StatusCode::UNAUTHORIZED, "branch inactive", true)
+}
+
+#[cfg(test)]
+pub(super) async fn handle_file_download_for_test(
+    branch: &Arc<BranchHandle>,
+    request: Request<Body>,
+) -> Response {
+    handle_file_download(branch, request).await
+}
+
+async fn handle_file_download(branch: &Arc<BranchHandle>, request: Request<Body>) -> Response {
+    if !branch.is_active() {
+        return inactive_response();
+    }
     let is_head = *request.method() == Method::HEAD;
     let query = match parse_files_query(&request) {
         Ok(q) => q,
@@ -322,8 +337,12 @@ async fn handle_file_download(branch: &BranchHandle, request: Request<Body>) -> 
         .and_then(|rt| rt.default_workdir.clone());
     let root = branch.root.clone();
     let mime_catalog = Arc::clone(&branch.mime);
+    let worker_branch = Arc::clone(branch);
 
     let result = tokio::task::spawn_blocking(move || {
+        if !worker_branch.is_active() {
+            return Ok(None);
+        }
         let (mut file, canonical_guest) =
             root.open_file_read(&guest_path, default_workdir.as_deref())?;
         let meta = file.metadata().map_err(|e| BranchPathError::Io(e.kind()))?;
@@ -355,12 +374,16 @@ async fn handle_file_download(branch: &BranchHandle, request: Request<Body>) -> 
         if is_head {
             buf.clear();
         }
-        Ok((buf, file_len, content_type))
+        Ok(Some((buf, file_len, content_type)))
     })
     .await;
 
+    if !branch.is_active() {
+        return inactive_response();
+    }
     match result {
-        Ok(Ok((body, file_len, content_type))) => {
+        Ok(Ok(None)) => inactive_response(),
+        Ok(Ok(Some((body, file_len, content_type)))) => {
             let mut resp = Response::new(Body::from(body));
             *resp.status_mut() = StatusCode::OK;
             if let Ok(ct) = HeaderValue::from_str(&content_type) {
@@ -388,7 +411,18 @@ struct UploadedEntry {
     kind: &'static str,
 }
 
-async fn handle_file_upload(branch: &BranchHandle, request: Request<Body>) -> Response {
+#[cfg(test)]
+pub(super) async fn handle_file_upload_for_test(
+    branch: &Arc<BranchHandle>,
+    request: Request<Body>,
+) -> Response {
+    handle_file_upload(branch, request).await
+}
+
+async fn handle_file_upload(branch: &Arc<BranchHandle>, request: Request<Body>) -> Response {
+    if !branch.is_active() {
+        return inactive_response();
+    }
     let query = match parse_files_query(&request) {
         Ok(q) => q,
         Err(resp) => return *resp,
@@ -418,13 +452,18 @@ async fn handle_file_upload(branch: &BranchHandle, request: Request<Body>) -> Re
         .ok()
         .and_then(|rt| rt.default_workdir.clone());
     let root = branch.root.clone();
+    let worker_branch = Arc::clone(branch);
 
     let result = tokio::task::spawn_blocking(move || {
+        if !worker_branch.is_active() {
+            return Ok(None);
+        }
         if let Some(ct) = content_type.as_deref()
             && ct.to_ascii_lowercase().starts_with("multipart/")
         {
             let boundary = boundary_detailed(ct, 1024).map_err(|_| BranchPathError::InvalidPath)?;
             return upload_multipart(
+                &worker_branch,
                 &root,
                 &boundary,
                 &body_bytes,
@@ -439,16 +478,20 @@ async fn handle_file_upload(branch: &BranchHandle, request: Request<Body>) -> Re
         file.write_all(&body_bytes)
             .map_err(|e| BranchPathError::Io(e.kind()))?;
         file.flush().map_err(|e| BranchPathError::Io(e.kind()))?;
-        Ok(vec![UploadedEntry {
+        Ok(Some(vec![UploadedEntry {
             name: String::from_utf8_lossy(basename(canonical.as_bytes())).into_owned(),
             path: canonical,
             kind: "file",
-        }])
+        }]))
     })
     .await;
 
+    if !branch.is_active() {
+        return inactive_response();
+    }
     match result {
-        Ok(Ok(entries)) => json_response(StatusCode::OK, &entries),
+        Ok(Ok(None)) => inactive_response(),
+        Ok(Ok(Some(entries))) => json_response(StatusCode::OK, &entries),
         Ok(Err(err)) => map_branch_path_error(err),
         Err(_) => error_response(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -459,12 +502,13 @@ async fn handle_file_upload(branch: &BranchHandle, request: Request<Body>) -> Re
 }
 
 fn upload_multipart(
+    branch: &BranchHandle,
     root: &sandproof_guest_runtime::branch_ns::ContainedRoot,
     boundary: &str,
     body: &[u8],
     query_path: Option<&str>,
     default_workdir: Option<&str>,
-) -> Result<Vec<UploadedEntry>, BranchPathError> {
+) -> Result<Option<Vec<UploadedEntry>>, BranchPathError> {
     let mut decoder = MultipartDecoder::new(
         boundary,
         MultipartLimits {
@@ -490,6 +534,9 @@ fn upload_multipart(
         {
             match event {
                 MultipartEvent::Part(part) => {
+                    if !branch.is_active() {
+                        return Ok(None);
+                    }
                     let target = query_path
                         .map(ToOwned::to_owned)
                         .or(part.filename)
@@ -518,7 +565,7 @@ fn upload_multipart(
                         });
                     }
                 }
-                MultipartEvent::End => return Ok(entries),
+                MultipartEvent::End => return Ok(Some(entries)),
             }
         }
         if offset < body.len() {
@@ -533,11 +580,23 @@ fn upload_multipart(
     }
 }
 
-async fn handle_filesystem_rpc(
-    branch: &BranchHandle,
+#[cfg(test)]
+pub(super) async fn handle_filesystem_rpc_for_test(
+    branch: &Arc<BranchHandle>,
     path: &str,
     request: Request<Body>,
 ) -> Response {
+    handle_filesystem_rpc(branch, path, request).await
+}
+
+async fn handle_filesystem_rpc(
+    branch: &Arc<BranchHandle>,
+    path: &str,
+    request: Request<Body>,
+) -> Response {
+    if !branch.is_active() {
+        return inactive_response();
+    }
     let method = path.strip_prefix("/filesystem.Filesystem/").unwrap_or("");
     let bytes = match read_bounded_body(
         branch,
@@ -563,35 +622,46 @@ async fn handle_filesystem_rpc(
         .read()
         .ok()
         .and_then(|rt| rt.default_workdir.clone());
+    let worker_branch = Arc::clone(branch);
 
-    let res = tokio::task::spawn_blocking(move || match req {
-        FsRequest::Stat(p) => {
-            let entry = root.stat_entry(&p, default_workdir.as_deref())?;
-            encode_fs_response(FsResponse::Entry(&entry), MAX_RPC_BODY)
-                .map_err(|_| BranchPathError::ResourceExhausted)
+    let res = tokio::task::spawn_blocking(move || {
+        if !worker_branch.is_active() {
+            return Ok(None);
         }
-        FsRequest::MakeDir(p) => {
-            let entry = root.make_dir(&p, default_workdir.as_deref())?;
-            encode_fs_response(FsResponse::Entry(&entry), MAX_RPC_BODY)
-                .map_err(|_| BranchPathError::ResourceExhausted)
-        }
-        FsRequest::ListDir { path, depth } => {
-            let entries =
-                root.list_dir(&path, default_workdir.as_deref(), depth, MAX_LIST_ENTRIES)?;
-            encode_fs_response(FsResponse::Entries(&entries), MAX_RPC_BODY)
-                .map_err(|_| BranchPathError::ResourceExhausted)
-        }
-        FsRequest::Remove(p) => {
-            root.remove_path(&p, default_workdir.as_deref())?;
-            encode_fs_response(FsResponse::Empty, MAX_RPC_BODY)
-                .map_err(|_| BranchPathError::ResourceExhausted)
-        }
-        FsRequest::Move { .. } => Err(BranchPathError::InvalidPath),
+        let encoded = match req {
+            FsRequest::Stat(p) => {
+                let entry = root.stat_entry(&p, default_workdir.as_deref())?;
+                encode_fs_response(FsResponse::Entry(&entry), MAX_RPC_BODY)
+                    .map_err(|_| BranchPathError::ResourceExhausted)
+            }
+            FsRequest::MakeDir(p) => {
+                let entry = root.make_dir(&p, default_workdir.as_deref())?;
+                encode_fs_response(FsResponse::Entry(&entry), MAX_RPC_BODY)
+                    .map_err(|_| BranchPathError::ResourceExhausted)
+            }
+            FsRequest::ListDir { path, depth } => {
+                let entries =
+                    root.list_dir(&path, default_workdir.as_deref(), depth, MAX_LIST_ENTRIES)?;
+                encode_fs_response(FsResponse::Entries(&entries), MAX_RPC_BODY)
+                    .map_err(|_| BranchPathError::ResourceExhausted)
+            }
+            FsRequest::Remove(p) => {
+                root.remove_path(&p, default_workdir.as_deref())?;
+                encode_fs_response(FsResponse::Empty, MAX_RPC_BODY)
+                    .map_err(|_| BranchPathError::ResourceExhausted)
+            }
+            FsRequest::Move { .. } => Err(BranchPathError::InvalidPath),
+        }?;
+        Ok(Some(encoded))
     })
     .await;
 
+    if !branch.is_active() {
+        return inactive_response();
+    }
     match res {
-        Ok(Ok(json_bytes)) => (
+        Ok(Ok(None)) => inactive_response(),
+        Ok(Ok(Some(json_bytes))) => (
             StatusCode::OK,
             [("content-type", "application/json")],
             json_bytes,
@@ -1219,6 +1289,9 @@ fn prepare_exec_command(
     start_req: &StartRequest,
     explicit_user: Option<&str>,
 ) -> Result<(tokio::process::Command, PreparedMeta), Box<Response>> {
+    if !branch.is_active() {
+        return Err(Box::new(inactive_response()));
+    }
     let proc_cfg = start_req.process.as_ref().ok_or_else(|| {
         Box::new(error_response(
             StatusCode::BAD_REQUEST,
@@ -1298,7 +1371,6 @@ fn prepare_exec_command(
         root_path: branch.root.path().to_path_buf(),
         keeper_pid: branch.keeper_pid,
         keeper: branch.keeper.clone(),
-        cgroup_path: branch.cgroup_path.clone(),
     };
     let command = build_branch_command_with_user(&spec, uid_gid)
         .map_err(|err| Box::new(map_branch_path_error(err)))?;
@@ -1313,7 +1385,18 @@ fn prepare_exec_command(
     ))
 }
 
+#[cfg(test)]
+pub(super) async fn handle_process_list_for_test(
+    branch: &BranchHandle,
+    request: Request<Body>,
+) -> Response {
+    handle_process_list(branch, request).await
+}
+
 async fn handle_process_list(branch: &BranchHandle, request: Request<Body>) -> Response {
+    if !branch.is_active() {
+        return inactive_response();
+    }
     let bytes = match read_bounded_body(
         branch,
         request.into_body(),
@@ -1330,10 +1413,15 @@ async fn handle_process_list(branch: &BranchHandle, request: Request<Body>) -> R
         return error_response(StatusCode::BAD_REQUEST, err.code(), false);
     }
 
-    let snapshot: Vec<ActiveCommand> = branch
-        .commands
-        .lock()
-        .map_or_else(|_| Vec::new(), |map| map.values().cloned().collect());
+    let snapshot: Vec<ActiveCommand> = {
+        let Ok(map) = branch.commands.lock() else {
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned", false);
+        };
+        if !branch.is_active() {
+            return inactive_response();
+        }
+        map.values().cloned().collect()
+    };
     let configs: Vec<ProcessConfig> = snapshot
         .iter()
         .map(|item| ProcessConfig {
@@ -1391,11 +1479,12 @@ async fn handle_process_signal(branch: &BranchHandle, request: Request<Body>) ->
         Err(err) => return error_response(StatusCode::BAD_REQUEST, err.code(), false),
     };
 
-    let target = {
+    let (active, target) = {
         let Ok(map) = branch.commands.lock() else {
             return error_response(StatusCode::INTERNAL_SERVER_ERROR, "lock poisoned", false);
         };
-        match selector {
+        let active = branch.is_active();
+        let target = match selector {
             Some(sandproof_guest_runtime::protocol::Selector::Pid(pid)) => map
                 .get(&pid)
                 .map(|e| (e.pid, Arc::clone(&e.pidfd), e.start_time_ticks)),
@@ -1404,9 +1493,9 @@ async fn handle_process_signal(branch: &BranchHandle, request: Request<Body>) ->
                 .find(|entry| entry.tag.as_deref() == Some(tag.as_str()))
                 .map(|e| (e.pid, Arc::clone(&e.pidfd), e.start_time_ticks)),
             _ => None,
-        }
+        };
+        (active, target)
     };
-    let active = branch.is_active();
     if !permits_branch_signal(active, target.is_some()) {
         if !active {
             return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);

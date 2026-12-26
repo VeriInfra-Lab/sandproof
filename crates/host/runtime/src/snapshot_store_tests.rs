@@ -1483,3 +1483,55 @@ fn unobserved_batch_copy_and_syncfs_publish_preserve_permissions_and_cold_reopen
     assert_eq!(opened.manifest_bytes(), b"batch manifest");
     assert_eq!(opened.measurements(), measured);
 }
+
+#[test]
+fn b10_stage_publish_does_not_clear_concurrent_failure_barrier() {
+    let fixture = Fixture::new();
+    let store = fixture.open();
+    let key = [99; 32];
+    let mut stage = store.begin(key).unwrap();
+    assert_eq!(stage.start_epoch, 0);
+
+    for (index, role) in [
+        SnapshotArtifact::State,
+        SnapshotArtifact::Memory,
+        SnapshotArtifact::Disk(0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut input = fixture.source(&format!("b10-source-{index}"), b"actual bytes");
+        stage
+            .copy_artifact(&mut input, fixture.owner, role, 100)
+            .unwrap();
+    }
+    let measured: Vec<_> = stage
+        .copied
+        .iter()
+        .map(|entry| entry.measurement.clone())
+        .collect();
+
+    // Simulate a concurrent verification failure recorded after `begin` captured `start_epoch = 0`.
+    let failed = store.open_bundle(
+        key,
+        BundleReadLimits {
+            state_bytes: 1,
+            memory_bytes: 1,
+            disk_bytes: 1,
+        },
+    );
+    assert!(failed.is_err());
+    assert_eq!(
+        bundle::BundleMeasurements::current_epoch(&store.verified_bundle).unwrap(),
+        1
+    );
+
+    stage.publish(b"b10 manifest", &measured).unwrap();
+    // Stale `publish` must NOT install into the cache over the concurrent failure barrier.
+    let cache = store.verified_bundle.lock().unwrap();
+    assert_ne!(
+        cache.as_ref().map(|c| c.directory_key),
+        Some(key),
+        "SnapshotStage::publish must not bypass a concurrent failure barrier"
+    );
+}

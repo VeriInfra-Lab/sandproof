@@ -137,7 +137,7 @@ theorem accepts_live_handoff_header_iff_ok : AcceptsLiveHandoffHeaderIff := by
 @[qedup.proof of := CacheEpochPermitsInstallBlocksStale]
 theorem cache_epoch_permits_install_blocks_stale_ok : CacheEpochPermitsInstallBlocksStale := by
   intro start_ep latest_failed
-  constructor
+  refine ⟨?_, ?_, ?_⟩
   · cases start_ep <;> cases latest_failed
     · simp [cache_epoch_permits_install]
     · simp [cache_epoch_permits_install]
@@ -150,6 +150,8 @@ theorem cache_epoch_permits_install_blocks_stale_ok : CacheEpochPermitsInstallBl
     unfold cache_epoch_permits_install
     simp only [ok.injEq, decide_eq_false_iff_not]
     scalar_tac
+  · intro f
+    simp [cache_epoch_permits_install]
 
 @[qedup.proof of := MerkleChunkSpanInBounds]
 theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by

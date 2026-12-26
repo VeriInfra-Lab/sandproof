@@ -16,9 +16,10 @@ integration tests (`Mode2-Btrfs-Namespace-Tests`).
 
 namespace Proofs.Contracts.HostExecution
 
-/-- Linux mount (`CLONE_NEWNS` / `pivot_root`), PID (`CLONE_NEWPID`), and user (`CLONE_NEWUSER`)
-namespace isolation primitive: a process confined in branch `b1` cannot directly address the
-filesystem or PID namespace of any distinct branch `b2 ≠ b1`. -/
+/-- Linux mount (`CLONE_NEWNS` / `pivot_root`) and PID (`CLONE_NEWPID`) namespace isolation
+primitive (`nsenter` enters `--mount --pid --ipc --uts --cgroup` and does not pass `--user` /
+`CLONE_NEWUSER`): a process confined in branch `b1` cannot directly address the filesystem or PID
+namespace of any distinct branch `b2 ≠ b1`. -/
 @[qedup.boundary id := "mode2_namespace_isolation", symbol := "host_execution::mode2_namespace_isolation", origin := .ffi, verified := .manual "Mode2-Btrfs-Namespace-Tests"]
 class Mode2NamespaceIsolationContract (canAccessFs : Nat → Nat → Bool) (canSignalPid : Nat → Nat → Bool) : Prop where
   fs_namespace_disjoint : ∀ b1 b2, b1 ≠ b2 → canAccessFs b1 b2 = false

@@ -173,7 +173,7 @@ pub(crate) fn check_manifest_header(
     }
     if protocol_version != super::PROTOCOL_VERSION
         || !key_deployment_matches_node
-        || !matches!(expected, ExpectedSession::Version(_))
+        || !matches!(expected, ExpectedSession::Version(v) if v >= 1)
     {
         return Err(ManifestError::InvalidBinding);
     }
