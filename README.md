@@ -2,7 +2,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[![Lean 4.31](https://img.shields.io/badge/Lean%204.31-322%2F322%20L3%20Proved-2ea44f)](#machine-checked-formal-verification)
+[![Lean 4.31](https://img.shields.io/badge/Lean%204.31-385%2F385%20L3%20Proved-2ea44f)](#machine-checked-formal-verification)
 [![Zero Sorry](https://img.shields.io/badge/Proof%20Integrity-0%20sorry%20%C2%B7%200%20Rust%20TCB%20Placeholders-0969da)](#explicit-deletion-verified-tcb-envelope)
 [![Mode 1 KVM](https://img.shields.io/badge/Mode%201%20Launch-94.7%20ms%20(33x%20vs%20Cold)-6f42c1)](#experimental-evaluation)
 [![Mode 2 Rollouts](https://img.shields.io/badge/Mode%202%20Density-425.9%20rollouts%2Fmin%20%C2%B7%200.31%20MiB-d97706)](#experimental-evaluation)
@@ -13,9 +13,9 @@
 
 ## Key Highlights
 
-- **322 / 322 `L3:KernelProved` Theorems Across 9 Production Rust Crates**: Real production Rust code (**641 functions / 27,890 extracted Lean LoC**) is extracted via **Charon + Aeneas** orchestrated by **`qedup` v1.0** and checked by the Lean 4.31 kernel (**87 hand-written Lean files / 29,670 LoC**, **0 `sorry`**, **0 `admit`**, **0 `native_decide`**, **0 unregistered axioms**, **0 Rust placeholder boundaries**, **0 dead bindings**).
-- **Genuine Refinement, Bounded Liveness & Closed Reachability**: Top-level proofs establish `LC-G1..G4` (state continuity, unique execution authority, safe material retention, absorbing destroy), bounded transition-state liveness, genuine stuttering refinement directly driving extracted Rust transitions (with explicit `crash` + `recover` + `Promote`), and a machine-checked full-lifecycle reachability witness (`V9EndToEndReachabilityWitness`).
-- **31 Real Production Bugs Caught & Eliminated**: Adversarial verification across both proof specs and outer Rust call sites uncovered **29 bugs (7 Critical, 13 High, 9 Medium)** (PR #1307/#1308, **73 regression tests**), and live long-running agent execution caught **2 more operational bugs** (PR #1323: full-lane paused `Resume` 429 deadlock and idle-paused SQLite spin)—all **31/31 fixed** with regression tests and tightened bidirectional `↔` Lean 4 contracts.
+- **385 / 385 `L3:KernelProved` Theorems Across 11 Production Rust Crates**: Real production Rust code (**657 functions / 31,897 extracted Lean LoC**) is extracted via **Charon + Aeneas** orchestrated by **`qedup` v1.0** and checked by the Lean 4.31 kernel (**96 hand-written Lean files / 33,684 LoC**, **0 `sorry`**, **0 `admit`**, **0 `native_decide`**, **0 unregistered axioms**, **0 Rust placeholder boundaries**, **0 dead bindings**).
+- **Genuine Refinement, Bounded Liveness & Closed Reachability**: Top-level proofs establish `LC-G1..G4` (state continuity, unique execution authority, safe material retention, absorbing destroy), bounded transition-state liveness, genuine stuttering refinement directly driving extracted Rust transitions (with explicit `crash` + `recover` + `Promote`), cross-service `Center ↔ Host` liveness, cold-start slot inventory completeness, all-12 command crash-dispatch routing, host scheduler quiescence, and a machine-checked full-lifecycle reachability witness (`V9EndToEndReachabilityWitness`).
+- **33 Real Production Bugs Caught & Eliminated**: Adversarial verification across both proof specs and outer Rust call sites uncovered **29 bugs (7 Critical, 13 High, 9 Medium)** (PR #1307/#1308, **73 regression tests**), live long-running agent execution caught **2 operational bugs** (PR #1323: full-lane paused `Resume` 429 deadlock and idle-paused SQLite spin), and full-window Mid-Pause `SIGKILL` stress testing caught **2 crash-recovery bugs** (PR #1333/#1335)—all **33/33 fixed** with regression tests, a 12-command deterministic crash matrix (PR #1336), and tightened bidirectional `↔` Lean 4 contracts.
 - **Zero-Dependency Python SDK, Unified CLI & Native stdio MCP (`sdk/python/`)**: Built completely outside the verified Rust TCB (zero TCB expansion), `verinest` ships `doctor`/`init`/`up`/`down`/`tls renew`, a zero-dep Python 3.11+ client for Mode 1 + Mode 2 + `Promote`, and a 10-tool stdio MCP server for coding agents (`agy`, Claude Code, Codex, Cursor).
 - **33.0× Faster MicroVM Launch & 0-Byte Crash Loss (Mode 1)**: `TemplateSnapshotCreate` on XFS drops 2 GiB Firecracker launch from **3,121.5 ms → 94.7 ms** (File Lazy) and cuts host RAM from **159.7 MiB → 9.85 MiB** under UFFD demand paging (**16.2× reduction**), stages 4 GiB XFS `FICLONE` bundles in **10.22 ms**, verifies 10 GiB sparse `Merkle4M` snapshots in **32.21 ms**, and passes **6/6 live KVM crash-fault groups (`DK01–DK06`)** with **0-byte loss** and exact resource cleanup.
 - **425.9 Rollouts/min on Stock Linux Kernels + Verified `Promote` (Mode 2)**: Btrfs copy-on-write + Linux namespaces + `sandproof-branchd` runs **64 concurrent rollouts** on a real Python repository (`bottlepy/bottle`, 206 tests/winner) at **0.31 MiB/rollout** guest PSS (**17.1 MiB/rollout** incl. full KVM host RAM)—**2.38× higher throughput** and **12.5× lower host RAM** than tuned MicroVM-per-branch baselines, and **7.5× faster** than Docker-based sandboxes—while crash-safe `Promote` to durable Mode 1 adds only **6.3% amortized overhead** at `G=64` with **100% 0-byte loss under `SIGKILL`**.
@@ -147,21 +147,23 @@ Measured on `msra` running a real multi-turn code-repair + rollback workload (`b
 
 VeriNest extracts **real production Rust code** into Lean 4.31 via **Charon + Aeneas** managed by **`qedup` v1.0** ([proofs/](proofs/README.md)). Every property is checked by the Lean 4 kernel with **0 `sorry`, 0 `admit`, 0 `native_decide`, 0 unregistered axioms, and 0 `have _h` dead bindings**.
 
-### Per-Crate Verification Coverage (`322 / 322 own_L3`, `320 / 322 eff_L3`)
+### Per-Crate Verification Coverage (`385 / 385 own_L3`, `383 / 385 eff_L3`)
 
 | Layer / Rust Crate | Prod / Total Rust LoC | Extracted Fns / Lean LoC | Hand-Written Lean Files / LoC | Proved Theorems (`L3`) | Key Guarantees Proved |
 |---|---:|---:|---:|---:|---|
-| `sandproof-protocol` (V3) | 3,549 / 5,294 | 33 / 2,243 | 3 / 1,884 | 14 | Monotonic incarnations, `Version(0)`/`Absent` rejection, strict Create/Unload/Destroy/Resume observations, manifest bounds |
-| `sandproof-center-core` (V1) | 4,295 / 6,064 | 37 / 2,007 | 12 / 3,008 | 45 | Lifecycle versioning, replay idempotency, `StateLost` irreversibility, full validity/quota & split execution-slot resume guards, renewal compaction |
-| `sandproof-center-store` (V2) | 1,701 / 2,137 | 12 / 305 | 4 / 283 | 10 | `BoundedWriter` framing/overflow, uncertain-CAS write fencing, durable reaffirmation, three-step fence lift |
-| `sandproof-center-service` (V1) | 22,465 / 28,856 | 14 / 704 | 2 / 771 | 14 | Renewal checkpoint routing, fail-closed Create readiness, Unload admission/retry, reconcile & wait-loop dispatch |
-| `sandbox-controller-core` (V4) | 16,089 / 30,727 | 392 / 14,528 | 20 / 10,008 | 78 | Full `&World` state machine (`begin_pause`/`resume`/`kill`/publication/effect/scheduler/terminal/workflow), access gates, cleanup, cross-layer `Promote` |
-| `sandproof-controller-service` (V5/V8) | 45,450 / 89,450 | 90 / 5,850 | 18 / 4,064 | 68 | Write-once restore claims, retirement pin closure, `DataDrain` pre-freeze barrier, 4 `DeltaBoxGuard` no-op proofs, SQLite inbox codec, split capacity & idle-unload guards, coordinator flow |
-| `sandbox-runtime` (V6) | 11,450 / 31,005 | 47 / 1,896 | 10 / 1,617 | 42 | Bundle & `Merkle4M` integrity, `RestoreIntent`/`diff_parent` lineage, `TemplateRestorePhase` strict ordering, anti-PID-reuse stop guard, physical retirement plan |
-| `sandproof-guest-service` (Mode 2) | 12,780 / 61,335 | 9 / 190 | 2 / 216 | 10 | Unconditional `401` after branch release (incl. `/health`), constant-time SHA-512 auth, per-branch PID signal isolation |
-| `sandproof-guest-runtime` (Mode 2) | 11,256 / 20,396 | 7 / 167 | 2 / 199 | 5 | `root_fd` `..`/`.` traversal rejection, `pid <= i32::MAX`, 40-hop absolute & relative symlink re-anchoring |
-| `Models + Contracts + Properties` (V9) | — | — | 14 / 7,620 | 36 | `LC-G1..G4`, bounded liveness, extracted-Rust stuttering refinement, `V9SystemCompositionMaster`, 12-boundary TCB envelope & full-lifecycle reachability witness |
-| **Total (9 Crates + Top-Level)** | **129,035 / 275,264** | **641 / 27,890** | **87 / 29,670** | **322 / 322** | **320 pure `eff_L3` + 2 explicit 12-boundary end-to-end theorems · 0 `sorry`** |
+| `sandproof-protocol` (V3) | 3,549 / 7,994 | 33 / 2,243 | 3 / 1,884 | 14 | Monotonic incarnations, `Version(0)`/`Absent` rejection, strict Create/Unload/Destroy/Resume observations, manifest bounds |
+| `sandproof-center-core` (V1) | 4,299 / 9,904 | 38 / 2,021 | 12 / 3,063 | 46 | Lifecycle versioning, replay idempotency, `StateLost` irreversibility, full validity/quota, split execution-slot resume, renewal compaction, follow-up destroy slot reservation |
+| `sandproof-center-store` (V2) | 1,703 / 6,223 | 12 / 305 | 4 / 283 | 10 | `BoundedWriter` framing/overflow, uncertain-CAS write fencing, durable reaffirmation, three-step fence lift |
+| `sandproof-center-service` (V1) | 22,465 / 48,074 | 14 / 704 | 2 / 771 | 14 | Renewal checkpoint routing, fail-closed Create readiness, Unload admission/retry, reconcile & wait-loop dispatch |
+| `sandbox-controller-core` (V4) | 16,087 / 31,205 | 392 / 14,528 | 20 / 10,008 | 78 | Full `&World` state machine (`begin_pause`/`resume`/`kill`/publication/effect/scheduler/terminal/workflow), access gates, cleanup, cross-layer `Promote` |
+| `sandproof-controller-service` (V5/V8) | 46,303 / 101,493 | 99 / 9,500 | 22 / 6,329 | 100 | Write-once restore claims, retirement pin closure, `DataDrain` pre-freeze barrier, 4 `DeltaBoxGuard` no-op proofs, SQLite inbox codec, split capacity & idle-unload guards, coordinator flow, `StartupInventory` (9), all-12 `CrashDispatch` (21) |
+| `sandbox-runtime` (V6) | 11,402 / 31,348 | 47 / 1,896 | 10 / 1,617 | 42 | Bundle & `Merkle4M` integrity, `RestoreIntent`/`diff_parent` lineage, `TemplateRestorePhase` strict ordering, anti-PID-reuse stop guard, physical retirement plan |
+| `sandproof-node` (V6) | 15,870 / 30,011 | 2 / 137 | 2 / 347 | 5 | Cold-start host slot inventory classification & `CrashStartupAdmissionCompleteness` across all legal WAL-lag pairs |
+| `sandproof-host-service` (V6) | 6,603 / 17,453 | 4 / 206 | 2 / 339 | 10 | Scheduler candidate filtering, `SchedulerQuiescence`, `SchedulerProgress`, drain priority & maintenance non-self-wake |
+| `sandproof-guest-service` (Mode 2) | 12,780 / 62,616 | 9 / 190 | 2 / 216 | 10 | Unconditional `401` after branch release (incl. `/health`), constant-time SHA-512 auth, per-branch PID signal isolation |
+| `sandproof-guest-runtime` (Mode 2) | 11,256 / 37,032 | 7 / 167 | 2 / 199 | 5 | `root_fd` `..`/`.` traversal rejection, `pid <= i32::MAX`, 40-hop absolute & relative symlink re-anchoring |
+| `Models + Contracts + Properties` (V9) | — | — | 15 / 8,628 | 51 | `LC-G1..G4`, bounded liveness, extracted-Rust stuttering refinement, `CrossServiceLiveness` (12), `V9SystemCompositionMaster` (16 sub-compositions), 12-boundary TCB envelope & full-lifecycle reachability witness |
+| **Total (11 Crates + Top-Level)** | **152,317 / 383,353** | **657 / 31,897** | **96 / 33,684** | **385 / 385** | **383 pure `eff_L3` + 2 explicit 12-boundary end-to-end theorems · 0 `sorry`** |
 
 ### Real Production Bugs Caught via Adversarial Verification & Live Agent Runs
 
@@ -186,7 +188,7 @@ VeriNest tracks every remaining assumption transparently instead of hiding it be
    - **Mode 2 Kernel Isolation (`2`)**: Linux namespace (`setns`/`pidfd`) isolation and Btrfs COW subvolume isolation.
    - **Storage Engines (`4`)**: Redis `scripts::CAS`, `store::check_health` AOF durability, `WriterLease` `flock` (`3`), and SQLite `WorldTransaction::commit` WAL ACID (`1`).
 2. **Unverified Async / I/O Glue in Verified Crates**: Tokio task scheduling, lock ordering, SQL/Redis/Firecracker driver wrappers, and the ~39k-LoC DeltaBox extension (proved deterministic `NoOp` in Mode 1 via `DeltaBoxGuard`), guarded by 73+ audit regression tests and live KVM `DK01–DK06` fault injection.
-3. **9 Unverified Outer Shell Crates (39,624 non-test Rust LoC / 23.5% of 168,278 workspace LoC)**: HTTP/gRPC/CLI binaries, node supervision, and streaming transport (`sandproof-node`, `sandproof-server`, `sandproof-host-service`, `sandproof-internal`, `sandproof-center`, `sandproof-api`, `sandproof-data-transport`, `sandproof-stream-codec`, `sandproof-guest-core`).
+3. **7 Unverified Outer Shell Crates (17,644 non-test Rust LoC / 10.4% of 169,961 workspace prod LoC)**: HTTP/gRPC/CLI binaries, node supervision, and streaming transport (`sandproof-server`, `sandproof-internal`, `sandproof-center`, `sandproof-api`, `sandproof-data-transport`, `sandproof-stream-codec`, `sandproof-guest-core`).
 4. **Verification & Compiler Toolchain**: `rustc`/LLVM, Charon + Aeneas (plus 4 zero-axiom `proofs/External/` type/map bridges), and the Lean 4.31 kernel.
 
 Exact commit bindings, pinned `qedup` manifests, and real-machine evidence are maintained in [Proof Coverage](docs/proof-coverage.md#current-status).
@@ -197,7 +199,7 @@ Exact commit bindings, pinned `qedup` manifests, and real-machine evidence are m
 
 | Directory | Role |
 |---|---|
-| [proofs/](proofs/README.md) | Active `qedup` v1.0 four-space verification workspace (`Models/`, `Contracts/`, `Units/`, `Properties/`) covering 9 Rust crates (322/322 `own_L3`) |
+| [proofs/](proofs/README.md) | Active `qedup` v1.0 four-space verification workspace (`Models/`, `Contracts/`, `Units/`, `Properties/`) covering 11 Rust crates (385/385 `own_L3`) |
 | [sdk/python/](sdk/python/) | Zero-dependency Python 3.11+ SDK, unified `verinest` CLI, local ops helper (`doctor`/`init`/`up`/`down`/`tls renew`), and native 10-tool stdio MCP server (outside verified Rust TCB) |
 | [crates/center/](crates/center/) | Control plane: `core` (V1 lifecycle & validity), `store` (V2 Redis CAS/AOF/fencing), `service` (V1 dispatch/reconcile), `server` (binary) |
 | [crates/host/](crates/host/) | Host stack: `controller/{core,service}` (V4/V5/V8 state machine, SQLite inbox, `Promote`, write drain, `DeltaBoxGuard`), `runtime` (V6 Firecracker/XFS/Merkle4M/retirement), `node`, `service`, `server` |
@@ -223,14 +225,14 @@ PYTHONPATH=sdk/python bash scripts/python-entry.sh -m unittest discover -s sdk/p
 bash scripts/check-function.sh
 ```
 
-### 2. Reproducing All 322 Lean 4 Kernel Proofs (`qedup` v1.0)
+### 2. Reproducing All 385 Lean 4 Kernel Proofs (`qedup` v1.0)
 With pinned Lean 4.31, Charon, Aeneas, and `qedup` v1.0 configured (see [Proof Workflow](docs/proof-workflow.md) and [proofs/README.md](proofs/README.md)):
 ```sh
 qedup sync --json
 qedup verify --full --pin --base origin/integration --jobs 8 --json
 qedup bounds --json
 ```
-*(Measured on the `ning` proof host: cold 8-way full verification of all 43 proof units + Tier-0 Rust boundary tests completes in **411 s**; `qedup bounds` completes in **< 1 s**.)*
+*(Measured on the `ning` proof host: 8-way full verification of all 48 proof units + Tier-0 Rust boundary tests completes in **421 s**; `qedup bounds` completes in **< 1 s**.)*
 
 ### 3. Running Live KVM & XFS Microbenchmarks (Linux KVM + XFS host)
 ```sh
