@@ -93,28 +93,31 @@ theorem decide_pre_freeze_drain_blocks_inflight_writer_ok :
 @[qedup.proof of := PermitsSlotReleaseDrainRequiresHostOnUnknown]
 theorem permits_slot_release_drain_requires_host_on_unknown_ok :
     PermitsSlotReleaseDrainRequiresHostOnUnknown := by
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro res_ok watches_ok unk pinned
+    cases res_ok <;> cases watches_ok <;> cases unk <;> cases pinned <;>
+      simp [permits_slot_release_drain]
   · intro res_ok watches_ok sc pinned
     cases res_ok <;> cases watches_ok <;> cases pinned <;>
       by_cases hsc : sc = 1#usize <;>
       simp [permits_slot_release_drain, lease_routes_dropped, lease_drained, bind_tc_ok, hsc]
   · intro res_ok watches_ok lease_sc unk host_ok
     cases res_ok <;> cases watches_ok <;> simp [permits_slot_release_drain]
-  · intro res_ok watches_ok lease_sc unk host_ok pinned h
-    cases res_ok <;> cases watches_ok <;> cases pinned
-    all_goals try simp [permits_slot_release_drain] at h
+  · intro res_ok watches_ok lease_sc unk host_ok pinned
     cases lease_sc with
-    | none => simp
+    | none =>
+      cases res_ok <;> cases watches_ok <;> cases unk <;> cases host_ok <;> cases pinned <;>
+        simp [permits_slot_release_drain]
     | some sc =>
-      by_cases hsc : sc = 1#usize
-      · simp [hsc]
-      · simp [lease_routes_dropped, bind_tc_ok, hsc] at h
+      by_cases hsc : sc = 1#usize <;>
+        cases res_ok <;> cases watches_ok <;> cases unk <;> cases host_ok <;> cases pinned <;>
+        simp [permits_slot_release_drain, lease_routes_dropped, lease_drained, bind_tc_ok, hsc]
 
 @[qedup.proof of := PermitsRelaySpawnRejectsRevokedOrNonRunning]
 theorem permits_relay_spawn_rejects_revoked_or_non_running_ok :
     PermitsRelaySpawnRejectsRevokedOrNonRunning := by
-  intro revoked ingress_closed phase rec_vm tgt_vm rec_gen tgt_gen
-  cases revoked <;> cases ingress_closed
+  intro revoked ingress_closed phase record_terminal rec_vm tgt_vm rec_gen tgt_gen
+  cases revoked <;> cases ingress_closed <;> cases record_terminal
   · by_cases hph : phase = sandbox_controller_core.model.Phase.Running
     · cases rec_vm with
       | none =>
@@ -133,6 +136,14 @@ theorem permits_relay_spawn_rejects_revoked_or_non_running_ok :
         core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
         sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
         bind_tc_ok, hph]
+  · by_cases hph : phase = sandbox_controller_core.model.Phase.Running <;>
+      simp [permits_relay_spawn,
+        core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+        sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
+        bind_tc_ok, hph]
+  · simp [permits_relay_spawn]
+  · simp [permits_relay_spawn]
+  · simp [permits_relay_spawn]
   · simp [permits_relay_spawn]
   · simp [permits_relay_spawn]
   · simp [permits_relay_spawn]

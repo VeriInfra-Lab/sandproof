@@ -87,6 +87,7 @@ def AcceptsLiveHandoffHeaderIff : Prop :=
 
 /-- An open started before a verification failure or evicted failure epoch floor
 (`failed_at > start`) can never install a stale measurement into the LRU bundle cache;
+an un-epoched install (`none`) can never overwrite a recorded failure barrier (`some _`);
 only `failed_at ≤ start` or an absent barrier (`none`) is permitted. -/
 @[qedup.spec id := "cache_epoch_permits_install_blocks_stale", root := "sandbox_runtime::snapshot_policy::cache_epoch_permits_install"]
 def CacheEpochPermitsInstallBlocksStale : Prop :=
@@ -94,9 +95,12 @@ def CacheEpochPermitsInstallBlocksStale : Prop :=
     (cache_epoch_permits_install start_ep latest_failed = ok true ↔
       match start_ep, latest_failed with
       | some s, some f => f.val ≤ s.val
-      | _, _ => true) ∧
+      | none, some _ => False
+      | _, none => True) ∧
     (∀ (s f : Std.U64), s.val < f.val →
-      cache_epoch_permits_install (some s) (some f) = ok false)
+      cache_epoch_permits_install (some s) (some f) = ok false) ∧
+    (∀ (f : Std.U64),
+      cache_epoch_permits_install none (some f) = ok false)
 
 /-- `merkle_chunk_span` returns strictly in-bounds, non-empty 4 MiB spans `(offset, len)` with
 `offset + len ≤ file_len`, `0 < len ≤ 4194304`, and no `u64` multiplication overflow. -/

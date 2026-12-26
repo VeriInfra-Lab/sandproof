@@ -10,7 +10,7 @@ use crate::{HostLifecycle, status_admission};
 use axum::body::Body;
 use axum::http::{Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt, Limited};
-use sandbox_controller_core::promote::{PromoteRecord, PromoteState};
+use sandbox_controller_core::promote::{PromoteRecord, PromoteRecoveryAction, PromoteState};
 use sandproof_controller_service::PromoteBindingMetadata;
 use sandproof_controller_service::application::{ApplicationError, ControllerHost, DataKind};
 use sandproof_internal::ReceiveError;
@@ -26,9 +26,235 @@ use sandproof_protocol::lifecycle::{
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 const APPLY_DIFF_RESPONSE_LIMIT: usize = 64 * 1024;
+const BRANCHD_CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_BRANCHD_CONTROL_REPLY_BYTES: usize = 256 * 1024;
+const MAX_VSOCK_ACK_BYTES: usize = 32;
+
+/// Target Mode 2 winner identified for deletion after durable Mode 1 commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mode2WinnerTarget {
+    pub session: SessionId,
+    pub promote_key: String,
+    pub winner_branch_id: u64,
+    pub winner_snapshot_id: u64,
+    pub mode1_commit_version: u64,
+    /// `false` on the initial `Mode1Applying -> Mode1Committed` settlement attempt
+    /// (requiring `branchd` to confirm `removed: true`), `true` on crash-recovery
+    /// retry from `Mode1Committed` (accepting `removed: false` if a prior crash
+    /// happened after `branchd` removed the branch).
+    pub allow_already_removed: bool,
+}
+
+/// Failure modes when deleting a pinned Mode 2 winner via `sandproof-branchd`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode2WinnerCleanupError {
+    Unavailable,
+    Failed,
+}
+
+/// Host port for deleting a pinned Mode 2 winner after Mode 1 durability is persisted.
+pub trait Mode2WinnerCleaner: Send + Sync + 'static {
+    /// Delete the Mode 2 winner identified by `target`.
+    ///
+    /// # Errors
+    /// Returns [`Mode2WinnerCleanupError::Unavailable`] if the control plane cannot be
+    /// reached or timed out, or [`Mode2WinnerCleanupError::Failed`] if `branchd`
+    /// rejected the unregistration or returned a malformed reply.
+    fn delete_mode2_winner(
+        &self,
+        target: &Mode2WinnerTarget,
+    ) -> Result<(), Mode2WinnerCleanupError>;
+}
+
+/// Default fail-closed cleaner used when no `branchd` control socket is configured.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct UnconfiguredMode2WinnerCleaner;
+
+impl Mode2WinnerCleaner for UnconfiguredMode2WinnerCleaner {
+    fn delete_mode2_winner(
+        &self,
+        _target: &Mode2WinnerTarget,
+    ) -> Result<(), Mode2WinnerCleanupError> {
+        Err(Mode2WinnerCleanupError::Unavailable)
+    }
+}
+
+/// `sandproof-branchd` Unix/vsock control socket client for unregistering Mode 2 winners.
+///
+/// Sends `{"op":"unregister_branch","branch_id":"<winner_branch_id>"}` using the
+/// canonical base-10 string of `target.winner_branch_id`; callers configuring a
+/// per-VM `BranchdControlWinnerCleaner` must register branches in
+/// `sandproof-branchd` under that same canonical decimal ID.
+#[derive(Clone, Debug)]
+pub struct BranchdControlWinnerCleaner {
+    socket_path: PathBuf,
+    vsock_port: Option<u16>,
+}
+
+#[derive(Serialize)]
+struct UnregisterBranchRequest {
+    op: &'static str,
+    branch_id: String,
+}
+
+#[derive(Deserialize)]
+struct BranchdControlReply {
+    ok: bool,
+    #[serde(default)]
+    removed: Option<bool>,
+}
+
+impl BranchdControlWinnerCleaner {
+    /// Connect directly to the `sandproof-branchd` Unix control socket at `socket_path`.
+    #[must_use]
+    pub fn new(socket_path: impl Into<PathBuf>) -> Self {
+        Self {
+            socket_path: socket_path.into(),
+            vsock_port: None,
+        }
+    }
+
+    /// Enable the Firecracker vsock `CONNECT <port>\n` -> `OK <port>\n` handshake.
+    #[must_use]
+    pub const fn with_vsock_port(mut self, port: u16) -> Self {
+        self.vsock_port = Some(port);
+        self
+    }
+
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+}
+
+#[cfg(unix)]
+fn perform_vsock_handshake(
+    stream: &mut std::os::unix::net::UnixStream,
+    port: u16,
+) -> Result<(), Mode2WinnerCleanupError> {
+    use std::io::{Read, Write};
+    if port == 0 {
+        return Err(Mode2WinnerCleanupError::Failed);
+    }
+    let line = format!("CONNECT {port}\n");
+    stream
+        .write_all(line.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|_| Mode2WinnerCleanupError::Unavailable)?;
+
+    let mut ack = Vec::with_capacity(MAX_VSOCK_ACK_BYTES);
+    let mut byte = [0u8; 1];
+    loop {
+        stream
+            .read_exact(&mut byte)
+            .map_err(|_| Mode2WinnerCleanupError::Unavailable)?;
+        ack.push(byte[0]);
+        if byte[0] == b'\n' || ack.len() >= MAX_VSOCK_ACK_BYTES {
+            break;
+        }
+    }
+    let expected = format!("OK {port}\n");
+    if ack != expected.as_bytes() {
+        return Err(Mode2WinnerCleanupError::Failed);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn send_unregister_branch(
+    socket_path: &Path,
+    vsock_port: Option<u16>,
+    winner_branch_id: u64,
+    allow_already_removed: bool,
+) -> Result<(), Mode2WinnerCleanupError> {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    if !socket_path.is_absolute() {
+        return Err(Mode2WinnerCleanupError::Unavailable);
+    }
+    if winner_branch_id == 0 {
+        return Err(Mode2WinnerCleanupError::Failed);
+    }
+    let mut stream =
+        UnixStream::connect(socket_path).map_err(|_| Mode2WinnerCleanupError::Unavailable)?;
+    stream
+        .set_read_timeout(Some(BRANCHD_CONTROL_TIMEOUT))
+        .map_err(|_| Mode2WinnerCleanupError::Unavailable)?;
+    stream
+        .set_write_timeout(Some(BRANCHD_CONTROL_TIMEOUT))
+        .map_err(|_| Mode2WinnerCleanupError::Unavailable)?;
+
+    if let Some(port) = vsock_port {
+        perform_vsock_handshake(&mut stream, port)?;
+    }
+
+    // `sandproof-branchd` `ControlRequest::UnregisterBranch` expects the canonical
+    // base-10 string of `winner_branch_id`.
+    let request = UnregisterBranchRequest {
+        op: "unregister_branch",
+        branch_id: winner_branch_id.to_string(),
+    };
+    let payload = serde_json::to_vec(&request).map_err(|_| Mode2WinnerCleanupError::Failed)?;
+    let frame_len = u32::try_from(payload.len()).map_err(|_| Mode2WinnerCleanupError::Failed)?;
+    stream
+        .write_all(&frame_len.to_be_bytes())
+        .and_then(|()| stream.write_all(&payload))
+        .and_then(|()| stream.flush())
+        .map_err(|_| Mode2WinnerCleanupError::Unavailable)?;
+
+    let mut len_buf = [0u8; 4];
+    stream
+        .read_exact(&mut len_buf)
+        .map_err(|_| Mode2WinnerCleanupError::Unavailable)?;
+    let reply_len = usize::try_from(u32::from_be_bytes(len_buf))
+        .map_err(|_| Mode2WinnerCleanupError::Failed)?;
+    if reply_len == 0 || reply_len > MAX_BRANCHD_CONTROL_REPLY_BYTES {
+        return Err(Mode2WinnerCleanupError::Failed);
+    }
+    let mut reply_buf = vec![0u8; reply_len];
+    stream
+        .read_exact(&mut reply_buf)
+        .map_err(|_| Mode2WinnerCleanupError::Unavailable)?;
+
+    let reply: BranchdControlReply =
+        serde_json::from_slice(&reply_buf).map_err(|_| Mode2WinnerCleanupError::Failed)?;
+    if !reply.ok {
+        return Err(Mode2WinnerCleanupError::Failed);
+    }
+    match reply.removed {
+        Some(true) => Ok(()),
+        Some(false) if allow_already_removed => Ok(()),
+        Some(false) | None => Err(Mode2WinnerCleanupError::Failed),
+    }
+}
+
+impl Mode2WinnerCleaner for BranchdControlWinnerCleaner {
+    fn delete_mode2_winner(
+        &self,
+        target: &Mode2WinnerTarget,
+    ) -> Result<(), Mode2WinnerCleanupError> {
+        #[cfg(unix)]
+        {
+            send_unregister_branch(
+                &self.socket_path,
+                self.vsock_port,
+                target.winner_branch_id,
+                target.allow_already_removed,
+            )
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = target;
+            Err(Mode2WinnerCleanupError::Unavailable)
+        }
+    }
+}
 
 #[derive(Serialize)]
 struct ApplyDiffRequest<'a> {
@@ -294,12 +520,17 @@ struct PinAndApplyInputs {
     diff_manifest: Option<PromoteDiffManifest>,
 }
 
+enum PinRecoverPlan {
+    PinAndBeginApply,
+    ResumeApplying { diff_applied: bool },
+}
+
 async fn pin_and_begin_mode1_apply<H: ControllerHost + Send + 'static>(
     app: &Arc<sandproof_controller_service::application::ControllerApplication<H>>,
     context: &AuthenticatedCenterContext,
     input: &PinAndApplyInputs,
     fault_hook: &impl Fn(&str),
-) -> Result<[u8; 32], ReceiveError> {
+) -> Result<([u8; 32], bool), ReceiveError> {
     validate_promote_payload(
         input.diff_digest,
         input.diff_bytes,
@@ -323,34 +554,79 @@ async fn pin_and_begin_mode1_apply<H: ControllerHost + Send + 'static>(
     let winner_branch_id = input.winner_branch_id;
     let winner_snapshot_id = input.winner_snapshot_id;
     let diff_bytes = input.diff_bytes;
-    tokio::task::spawn_blocking(move || {
-        app_pin
-            .promote_pin_winner_with_digest(
-                &pk_pin,
-                winner_branch_id,
-                winner_snapshot_id,
-                digest_bytes,
-                diff_bytes,
-            )
-            .map(|_| ())
-            .map_err(map_app_error)
+    let plan = tokio::task::spawn_blocking(move || {
+        let (record, action) = app_pin
+            .promote_recover_after_crash(&pk_pin)
+            .map_err(map_app_error)?;
+        match action {
+            PromoteRecoveryAction::NothingToRecover => {
+                app_pin
+                    .promote_pin_winner_with_digest(
+                        &pk_pin,
+                        winner_branch_id,
+                        winner_snapshot_id,
+                        digest_bytes,
+                        diff_bytes,
+                    )
+                    .map_err(map_app_error)?;
+                Ok(PinRecoverPlan::PinAndBeginApply)
+            }
+            PromoteRecoveryAction::ResumeMode1Apply => match record.state {
+                PromoteState::WinnerPinned => {
+                    app_pin
+                        .promote_pin_winner_with_digest(
+                            &pk_pin,
+                            winner_branch_id,
+                            winner_snapshot_id,
+                            digest_bytes,
+                            diff_bytes,
+                        )
+                        .map_err(map_app_error)?;
+                    Ok(PinRecoverPlan::PinAndBeginApply)
+                }
+                PromoteState::Mode1Applying => {
+                    if record.winner_branch_id != winner_branch_id
+                        || record.winner_snapshot_id != winner_snapshot_id
+                        || !record.winner_pinned_mode2
+                        || record.mode1_durable
+                    {
+                        return Err(ReceiveError::Conflict);
+                    }
+                    let (_applying, meta) = app_pin
+                        .promote_begin_mode1_apply_checked(&pk_pin, digest_bytes, diff_bytes)
+                        .map_err(map_app_error)?;
+                    Ok(PinRecoverPlan::ResumeApplying {
+                        diff_applied: meta.diff_applied,
+                    })
+                }
+                PromoteState::Idle | PromoteState::Mode1Committed | PromoteState::Settled => {
+                    Err(ReceiveError::Conflict)
+                }
+            },
+            PromoteRecoveryAction::ResumeDeleteMode2Winner
+            | PromoteRecoveryAction::AlreadySettled => Err(ReceiveError::Conflict),
+        }
     })
     .await
     .map_err(|_| ReceiveError::Unavailable)??;
 
-    fault_hook("after_promote_pin_winner");
-
-    let app_begin = Arc::clone(app);
-    let pk_begin = input.promote_key.clone();
-    tokio::task::spawn_blocking(move || {
-        app_begin
-            .promote_begin_mode1_apply_checked(&pk_begin, digest_bytes, diff_bytes)
-            .map(|_| ())
-            .map_err(map_app_error)
-    })
-    .await
-    .map_err(|_| ReceiveError::Unavailable)??;
-    Ok(digest_bytes)
+    let diff_applied = match plan {
+        PinRecoverPlan::PinAndBeginApply => {
+            fault_hook("after_promote_pin_winner");
+            let app_begin = Arc::clone(app);
+            let pk_begin = input.promote_key.clone();
+            let (_applying, meta) = tokio::task::spawn_blocking(move || {
+                app_begin
+                    .promote_begin_mode1_apply_checked(&pk_begin, digest_bytes, diff_bytes)
+                    .map_err(map_app_error)
+            })
+            .await
+            .map_err(|_| ReceiveError::Unavailable)??;
+            meta.diff_applied
+        }
+        PinRecoverPlan::ResumeApplying { diff_applied } => diff_applied,
+    };
+    Ok((digest_bytes, diff_applied))
 }
 
 async fn mark_diff_applied_and_reply<H: ControllerHost + Send + 'static>(
@@ -384,9 +660,11 @@ async fn drive_pin_and_apply<H: ControllerHost + Send + 'static>(
     input: PinAndApplyInputs,
     fault_hook: impl Fn(&str) + Send + 'static,
 ) -> Result<HostPromoteReply, ReceiveError> {
-    let digest_bytes = pin_and_begin_mode1_apply(&app, &context, &input, &fault_hook).await?;
+    let (digest_bytes, diff_applied) =
+        pin_and_begin_mode1_apply(&app, &context, &input, &fault_hook).await?;
 
-    if let Some(manifest) = input.diff_manifest.as_ref()
+    if !diff_applied
+        && let Some(manifest) = input.diff_manifest.as_ref()
         && !manifest.ops.is_empty()
     {
         apply_manifest_to_guest(
@@ -414,8 +692,97 @@ struct CommitAndSettleInputs {
     diff_bytes: u64,
 }
 
+enum CommitRecoverPlan {
+    ContinueToSettle { allow_already_removed: bool },
+    AlreadySettled(PromoteRecord, Option<PromoteBindingMetadata>),
+}
+
+fn verify_committed_or_settled_record<H: ControllerHost>(
+    app: &sandproof_controller_service::application::ControllerApplication<H>,
+    promote_key: &str,
+    expected_record: PromoteRecord,
+    mode1_commit_version: u64,
+    digest_bytes: [u8; 32],
+    diff_bytes: u64,
+    expect_pinned_mode2: bool,
+) -> Result<PromoteBindingMetadata, ReceiveError> {
+    let (loaded, meta) = app
+        .promote_record_with_metadata(promote_key)
+        .map_err(map_app_error)?;
+    let Some(meta) = meta else {
+        return Err(ReceiveError::Conflict);
+    };
+    if loaded != expected_record
+        || expected_record.winner_branch_id == 0
+        || expected_record.winner_snapshot_id == 0
+        || expected_record.mode1_commit_version != mode1_commit_version
+        || !expected_record.mode1_durable
+        || expected_record.winner_pinned_mode2 != expect_pinned_mode2
+        || !meta.diff_applied
+        || meta.diff_digest != digest_bytes
+        || meta.diff_bytes != diff_bytes
+    {
+        return Err(ReceiveError::Conflict);
+    }
+    Ok(meta)
+}
+
+fn plan_commit_and_settle<H: ControllerHost>(
+    app: &sandproof_controller_service::application::ControllerApplication<H>,
+    promote_key: &str,
+    mode1_commit_version: u64,
+    digest_bytes: [u8; 32],
+    diff_bytes: u64,
+) -> Result<CommitRecoverPlan, ReceiveError> {
+    let (record, action) = app
+        .promote_recover_after_crash(promote_key)
+        .map_err(map_app_error)?;
+    match action {
+        PromoteRecoveryAction::NothingToRecover => Err(ReceiveError::Conflict),
+        PromoteRecoveryAction::ResumeMode1Apply => {
+            app.promote_commit_verified_mode1(
+                promote_key,
+                mode1_commit_version,
+                digest_bytes,
+                diff_bytes,
+            )
+            .map_err(map_app_error)?;
+            Ok(CommitRecoverPlan::ContinueToSettle {
+                allow_already_removed: false,
+            })
+        }
+        PromoteRecoveryAction::ResumeDeleteMode2Winner => {
+            let _meta = verify_committed_or_settled_record(
+                app,
+                promote_key,
+                record,
+                mode1_commit_version,
+                digest_bytes,
+                diff_bytes,
+                true,
+            )?;
+            Ok(CommitRecoverPlan::ContinueToSettle {
+                allow_already_removed: true,
+            })
+        }
+        PromoteRecoveryAction::AlreadySettled => {
+            let meta = verify_committed_or_settled_record(
+                app,
+                promote_key,
+                record,
+                mode1_commit_version,
+                digest_bytes,
+                diff_bytes,
+                false,
+            )?;
+            Ok(CommitRecoverPlan::AlreadySettled(record, Some(meta)))
+        }
+    }
+}
+
 async fn drive_commit_and_settle<H: ControllerHost + Send + 'static>(
     app: Arc<sandproof_controller_service::application::ControllerApplication<H>>,
+    mode2_winner_cleaner: Arc<dyn Mode2WinnerCleaner>,
     input: CommitAndSettleInputs,
     fault_hook: impl Fn(&str) + Send + 'static,
 ) -> Result<HostPromoteReply, ReceiveError> {
@@ -424,43 +791,47 @@ async fn drive_commit_and_settle<H: ControllerHost + Send + 'static>(
     let pk_commit = input.promote_key.clone();
     let mode1_commit_version = input.mode1_commit_version;
     let diff_bytes = input.diff_bytes;
-    tokio::task::spawn_blocking(move || {
-        let (current, meta) = app_commit
-            .promote_record_with_metadata(&pk_commit)
-            .map_err(map_app_error)?;
-        if current.state == PromoteState::Settled {
-            let Some(meta) = meta else {
-                return Err(ReceiveError::Conflict);
-            };
-            if current.mode1_commit_version != mode1_commit_version
-                || !meta.diff_applied
-                || meta.diff_digest != digest_bytes
-                || meta.diff_bytes != diff_bytes
-            {
-                return Err(ReceiveError::Conflict);
-            }
-            return Ok(());
-        }
-        app_commit
-            .promote_commit_verified_mode1(
-                &pk_commit,
-                mode1_commit_version,
-                digest_bytes,
-                diff_bytes,
-            )
-            .map(|_| ())
-            .map_err(map_app_error)
+    let plan = tokio::task::spawn_blocking(move || {
+        plan_commit_and_settle(
+            &app_commit,
+            &pk_commit,
+            mode1_commit_version,
+            digest_bytes,
+            diff_bytes,
+        )
     })
     .await
     .map_err(|_| ReceiveError::Unavailable)??;
+
+    let allow_already_removed = match plan {
+        CommitRecoverPlan::AlreadySettled(settled, meta) => {
+            return Ok(HostPromoteReply {
+                view: promote_view(&input.session, input.promote_key, input.key, settled, meta),
+            });
+        }
+        CommitRecoverPlan::ContinueToSettle {
+            allow_already_removed,
+        } => allow_already_removed,
+    };
 
     fault_hook("after_promote_mode1_commit");
 
     let app_settle = Arc::clone(&app);
     let pk_settle = input.promote_key.clone();
+    let session_target = input.session.clone();
+    let pk_target = input.promote_key.clone();
     let (settled, meta) = tokio::task::spawn_blocking(move || {
         app_settle
-            .promote_settle_with_metadata(&pk_settle, |_pinned| Ok::<(), ()>(()))
+            .promote_settle_with_metadata(&pk_settle, |pinned| {
+                mode2_winner_cleaner.delete_mode2_winner(&Mode2WinnerTarget {
+                    session: session_target,
+                    promote_key: pk_target,
+                    winner_branch_id: pinned.winner_branch_id,
+                    winner_snapshot_id: pinned.winner_snapshot_id,
+                    mode1_commit_version: pinned.mode1_commit_version,
+                    allow_already_removed,
+                })
+            })
             .map_err(map_app_error)
     })
     .await
@@ -528,6 +899,7 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             } => {
                 drive_commit_and_settle(
                     app,
+                    Arc::clone(&self.mode2_winner_cleaner),
                     CommitAndSettleInputs {
                         session: call.session,
                         key: call.key,
@@ -1014,12 +1386,69 @@ mod tests {
         );
     }
 
+    fn spawn_mock_branchd(
+        socket_path: &Path,
+        expect_vsock_port: Option<u16>,
+        reply_payloads: Vec<Vec<u8>>,
+    ) -> (
+        Arc<Mutex<Vec<serde_json::Value>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let listener = UnixListener::bind(socket_path).unwrap();
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let recorded_bg = Arc::clone(&recorded);
+        let handle = std::thread::spawn(move || {
+            for reply_payload in reply_payloads {
+                let (mut stream, _) = listener.accept().unwrap();
+                if let Some(port) = expect_vsock_port {
+                    let expected = format!("CONNECT {port}\n");
+                    let mut line = Vec::new();
+                    let mut b = [0u8; 1];
+                    loop {
+                        stream.read_exact(&mut b).unwrap();
+                        line.push(b[0]);
+                        if b[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    assert_eq!(line, expected.as_bytes());
+                    stream.write_all(format!("OK {port}\n").as_bytes()).unwrap();
+                    stream.flush().unwrap();
+                }
+                let mut len_buf = [0u8; 4];
+                stream.read_exact(&mut len_buf).unwrap();
+                let req_len = u32::from_be_bytes(len_buf) as usize;
+                let mut req_buf = vec![0u8; req_len];
+                stream.read_exact(&mut req_buf).unwrap();
+                let req_json: serde_json::Value = serde_json::from_slice(&req_buf).unwrap();
+                recorded_bg.lock().unwrap().push(req_json);
+
+                let reply_len = u32::try_from(reply_payload.len()).unwrap();
+                stream.write_all(&reply_len.to_be_bytes()).unwrap();
+                stream.write_all(&reply_payload).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        (recorded, handle)
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn drive_promote_transitions_fault_hooks_and_replay_are_atomic() {
         let dir = tempfile::tempdir().unwrap();
         let (app, create, context, access) = running_app(dir.path());
-        let facade = facade(app);
+        let sock_path = dir.path().join("branchd-happy.sock");
+        let ok_reply = serde_json::to_vec(&serde_json::json!({
+            "ok": true,
+            "removed": true,
+        }))
+        .unwrap();
+        let (recorded, server) = spawn_mock_branchd(&sock_path, None, vec![ok_reply]);
+        let facade = facade(app)
+            .with_mode2_winner_cleaner(Arc::new(BranchdControlWinnerCleaner::new(&sock_path)));
         let stages = Arc::new(Mutex::new(Vec::<String>::new()));
         let digest = ContentDigest::from_sha256(empty_manifest_digest());
 
@@ -1083,8 +1512,17 @@ mod tests {
                 "after_promote_mode1_commit"
             ]
         );
+        server.join().unwrap();
+        assert_eq!(
+            *recorded.lock().unwrap(),
+            vec![serde_json::json!({
+                "op": "unregister_branch",
+                "branch_id": "7",
+            })]
+        );
 
-        // Idempotent replay of CommitAndSettle and altered CommitAndSettle rejection.
+        // Idempotent replay of CommitAndSettle does not re-invoke branchd and
+        // altered CommitAndSettle is rejected.
         let replay = facade
             .promote_lifecycle(commit_call, context.clone())
             .await
@@ -1125,5 +1563,438 @@ mod tests {
         assert_eq!(queried.view.diff_digest, Some(digest));
         assert_eq!(queried.view.diff_bytes, 0);
         assert!(queried.view.diff_applied);
+    }
+
+    #[tokio::test]
+    async fn unconfigured_cleaner_fails_closed_keeping_mode1_committed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, create, context, access) = running_app(dir.path());
+        let facade = facade(Arc::clone(&app));
+        let digest = ContentDigest::from_sha256(empty_manifest_digest());
+        let promote_key =
+            format_promote_key(&create.request.binding.session, &create.request.binding.key);
+
+        let pin_call = HostPromoteCall {
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            key: create.request.binding.key.clone(),
+            phase: HostPromotePhase::PinAndApply {
+                access,
+                winner_branch_id: 11,
+                winner_snapshot_id: 22,
+                expected_accepted_version: create.accepted_version,
+                diff_digest: digest,
+                diff_bytes: 0,
+                diff_manifest: None,
+            },
+        };
+        facade
+            .promote_lifecycle(pin_call, context.clone())
+            .await
+            .unwrap();
+
+        let commit_call = HostPromoteCall {
+            node: create.request.binding.node,
+            session: create.request.binding.session,
+            key: create.request.binding.key,
+            phase: HostPromotePhase::CommitAndSettle {
+                mode1_commit_version: 5,
+                diff_digest: digest,
+                diff_bytes: 0,
+            },
+        };
+        assert_eq!(
+            facade.promote_lifecycle(commit_call, context).await,
+            Err(ReceiveError::Unavailable)
+        );
+        let (rec, _) = app.promote_record_with_metadata(&promote_key).unwrap();
+        assert_eq!(rec.state, PromoteState::Mode1Committed);
+        assert!(rec.mode1_durable);
+        assert!(rec.winner_pinned_mode2);
+        assert_eq!(rec.mode1_commit_version, 5);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn branchd_control_cleaner_handles_vsock_failures_and_resume_recovery() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (app, create, context, access) = running_app(dir.path());
+        let digest = ContentDigest::from_sha256(empty_manifest_digest());
+        let promote_key =
+            format_promote_key(&create.request.binding.session, &create.request.binding.key);
+
+        // 1. Vsock CONNECT mode unit check + invalid JSON/frame checks on BranchdControlWinnerCleaner.
+        let vsock_path = dir.path().join("branchd-vsock.sock");
+        let ok_reply =
+            serde_json::to_vec(&serde_json::json!({ "ok": true, "removed": true })).unwrap();
+        let (vsock_reqs, vsock_server) = spawn_mock_branchd(&vsock_path, Some(780), vec![ok_reply]);
+        let vsock_cleaner = BranchdControlWinnerCleaner::new(&vsock_path).with_vsock_port(780);
+        let target = Mode2WinnerTarget {
+            session: create.request.binding.session.clone(),
+            promote_key: promote_key.clone(),
+            winner_branch_id: 42,
+            winner_snapshot_id: 84,
+            mode1_commit_version: 3,
+            allow_already_removed: false,
+        };
+        vsock_cleaner.delete_mode2_winner(&target).unwrap();
+        vsock_server.join().unwrap();
+        assert_eq!(
+            *vsock_reqs.lock().unwrap(),
+            vec![serde_json::json!({
+                "op": "unregister_branch",
+                "branch_id": "42",
+            })]
+        );
+
+        let missing_cleaner = BranchdControlWinnerCleaner::new(dir.path().join("missing.sock"));
+        assert_eq!(
+            missing_cleaner.delete_mode2_winner(&target),
+            Err(Mode2WinnerCleanupError::Unavailable)
+        );
+
+        let bad_frame_sock = dir.path().join("branchd-badframe.sock");
+        let bad_listener = UnixListener::bind(&bad_frame_sock).unwrap();
+        let bad_server = std::thread::spawn(move || {
+            let (mut stream, _) = bad_listener.accept().unwrap();
+            let mut len_buf = [0u8; 4];
+            stream.read_exact(&mut len_buf).unwrap();
+            let req_len = u32::from_be_bytes(len_buf) as usize;
+            let mut req_buf = vec![0u8; req_len];
+            stream.read_exact(&mut req_buf).unwrap();
+            stream.write_all(&0_u32.to_be_bytes()).unwrap();
+            stream.flush().unwrap();
+        });
+        assert_eq!(
+            BranchdControlWinnerCleaner::new(&bad_frame_sock).delete_mode2_winner(&target),
+            Err(Mode2WinnerCleanupError::Failed)
+        );
+        bad_server.join().unwrap();
+
+        // 2. End-to-end CommitAndSettle with ok=false keeps Mode1Committed, then retries via ResumeDeleteMode2Winner.
+        let bad_sock = dir.path().join("branchd-fail.sock");
+        let err_reply = serde_json::to_vec(&serde_json::json!({
+            "ok": false,
+            "error": "branch busy",
+        }))
+        .unwrap();
+        let (_fail_reqs, fail_server) = spawn_mock_branchd(&bad_sock, None, vec![err_reply]);
+
+        let failing_facade = facade(Arc::clone(&app))
+            .with_mode2_winner_cleaner(Arc::new(BranchdControlWinnerCleaner::new(&bad_sock)));
+        let pin_call = HostPromoteCall {
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            key: create.request.binding.key.clone(),
+            phase: HostPromotePhase::PinAndApply {
+                access,
+                winner_branch_id: 42,
+                winner_snapshot_id: 84,
+                expected_accepted_version: create.accepted_version,
+                diff_digest: digest,
+                diff_bytes: 0,
+                diff_manifest: None,
+            },
+        };
+        failing_facade
+            .promote_lifecycle(pin_call, context.clone())
+            .await
+            .unwrap();
+
+        let commit_call = HostPromoteCall {
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            key: create.request.binding.key.clone(),
+            phase: HostPromotePhase::CommitAndSettle {
+                mode1_commit_version: 3,
+                diff_digest: digest,
+                diff_bytes: 0,
+            },
+        };
+        assert_eq!(
+            failing_facade
+                .promote_lifecycle(commit_call.clone(), context.clone())
+                .await,
+            Err(ReceiveError::Unavailable)
+        );
+        fail_server.join().unwrap();
+
+        let (rec, action) = app.promote_recover_after_crash(&promote_key).unwrap();
+        assert_eq!(rec.state, PromoteState::Mode1Committed);
+        assert!(rec.winner_pinned_mode2);
+        assert!(rec.mode1_durable);
+        assert_eq!(action, PromoteRecoveryAction::ResumeDeleteMode2Winner);
+
+        // Retry with missing socket also fails closed as Unavailable and preserves Mode1Committed.
+        let offline_facade = facade(Arc::clone(&app)).with_mode2_winner_cleaner(Arc::new(
+            BranchdControlWinnerCleaner::new(dir.path().join("offline.sock")),
+        ));
+        assert_eq!(
+            offline_facade
+                .promote_lifecycle(commit_call.clone(), context.clone())
+                .await,
+            Err(ReceiveError::Unavailable)
+        );
+        assert_eq!(
+            app.promote_record_with_metadata(&promote_key)
+                .unwrap()
+                .0
+                .state,
+            PromoteState::Mode1Committed
+        );
+
+        // Retry with healthy branchd recovers via ResumeDeleteMode2Winner without re-committing Mode 1.
+        let ok_sock = dir.path().join("branchd-recover.sock");
+        let ok_reply =
+            serde_json::to_vec(&serde_json::json!({ "ok": true, "removed": true })).unwrap();
+        let (recover_reqs, recover_server) = spawn_mock_branchd(&ok_sock, None, vec![ok_reply]);
+        let healthy_facade = facade(Arc::clone(&app))
+            .with_mode2_winner_cleaner(Arc::new(BranchdControlWinnerCleaner::new(&ok_sock)));
+        let settled = healthy_facade
+            .promote_lifecycle(commit_call, context)
+            .await
+            .unwrap();
+        recover_server.join().unwrap();
+        assert_eq!(settled.view.state, PublicPromoteState::Settled);
+        assert!(!settled.view.winner_pinned_mode2);
+        assert!(settled.view.mode1_durable);
+        assert_eq!(settled.view.mode1_commit_version, 3);
+        assert_eq!(
+            *recover_reqs.lock().unwrap(),
+            vec![serde_json::json!({
+                "op": "unregister_branch",
+                "branch_id": "42",
+            })]
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn drive_pin_and_apply_recovers_mode1_applying_and_blocks_mismatches_and_pin_bypass() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, create, context, access) = running_app(dir.path());
+        let facade = facade(Arc::clone(&app));
+        let digest_bytes = empty_manifest_digest();
+        let digest = ContentDigest::from_sha256(digest_bytes);
+        let promote_key =
+            format_promote_key(&create.request.binding.session, &create.request.binding.key);
+
+        // Idle CommitAndSettle (NothingToRecover) must be rejected.
+        let idle_commit = HostPromoteCall {
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            key: create.request.binding.key.clone(),
+            phase: HostPromotePhase::CommitAndSettle {
+                mode1_commit_version: 1,
+                diff_digest: digest,
+                diff_bytes: 0,
+            },
+        };
+        assert_eq!(
+            facade.promote_lifecycle(idle_commit, context.clone()).await,
+            Err(ReceiveError::Conflict)
+        );
+
+        // Advance to Mode1Applying with diff_applied = false.
+        app.promote_pin_winner_with_digest(&promote_key, 7, 9, digest_bytes, 0)
+            .unwrap();
+        app.promote_begin_mode1_apply_checked(&promote_key, digest_bytes, 0)
+            .unwrap();
+
+        // Direct promote_pin_winner_with_digest in Mode1Applying must be rejected (no bypass).
+        assert_eq!(
+            app.promote_pin_winner_with_digest(&promote_key, 7, 9, digest_bytes, 0),
+            Err(ApplicationError::Conflict)
+        );
+
+        // Mismatched branch/snapshot on drive_pin_and_apply recovery must be rejected.
+        let bad_branch = HostPromoteCall {
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            key: create.request.binding.key.clone(),
+            phase: HostPromotePhase::PinAndApply {
+                access: access.clone(),
+                winner_branch_id: 999,
+                winner_snapshot_id: 9,
+                expected_accepted_version: create.accepted_version,
+                diff_digest: digest,
+                diff_bytes: 0,
+                diff_manifest: None,
+            },
+        };
+        assert_eq!(
+            facade.promote_lifecycle(bad_branch, context.clone()).await,
+            Err(ReceiveError::Conflict)
+        );
+
+        // Matching drive_pin_and_apply crash-retry in Mode1Applying recovers via ResumeMode1Apply.
+        let good_pin = HostPromoteCall {
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            key: create.request.binding.key.clone(),
+            phase: HostPromotePhase::PinAndApply {
+                access,
+                winner_branch_id: 7,
+                winner_snapshot_id: 9,
+                expected_accepted_version: create.accepted_version,
+                diff_digest: digest,
+                diff_bytes: 0,
+                diff_manifest: None,
+            },
+        };
+        let recovered = facade
+            .promote_lifecycle(good_pin.clone(), context.clone())
+            .await
+            .unwrap();
+        assert_eq!(recovered.view.state, PublicPromoteState::Mode1Applying);
+        assert!(recovered.view.diff_applied);
+
+        // Replay when diff_applied == true is also idempotent.
+        let replayed = facade
+            .promote_lifecycle(good_pin.clone(), context.clone())
+            .await
+            .unwrap();
+        assert_eq!(replayed.view, recovered.view);
+
+        // Once Mode1Committed, PinAndApply is rejected (ResumeDeleteMode2Winner -> Conflict).
+        app.promote_commit_verified_mode1(&promote_key, 4, digest_bytes, 0)
+            .unwrap();
+        assert_eq!(
+            facade.promote_lifecycle(good_pin, context).await,
+            Err(ReceiveError::Conflict)
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cleaner_rejects_relative_path_missing_removed_and_initial_removed_false() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, create, context, access) = running_app(dir.path());
+        let digest = ContentDigest::from_sha256(empty_manifest_digest());
+        let promote_key =
+            format_promote_key(&create.request.binding.session, &create.request.binding.key);
+
+        // 1. Relative socket path must fail closed with Unavailable without connecting.
+        let target = Mode2WinnerTarget {
+            session: create.request.binding.session.clone(),
+            promote_key: promote_key.clone(),
+            winner_branch_id: 77,
+            winner_snapshot_id: 88,
+            mode1_commit_version: 6,
+            allow_already_removed: false,
+        };
+        assert_eq!(
+            BranchdControlWinnerCleaner::new("relative/branchd.sock").delete_mode2_winner(&target),
+            Err(Mode2WinnerCleanupError::Unavailable)
+        );
+
+        // 2. PinAndApply first.
+        let pin_call = HostPromoteCall {
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            key: create.request.binding.key.clone(),
+            phase: HostPromotePhase::PinAndApply {
+                access,
+                winner_branch_id: 77,
+                winner_snapshot_id: 88,
+                expected_accepted_version: create.accepted_version,
+                diff_digest: digest,
+                diff_bytes: 0,
+                diff_manifest: None,
+            },
+        };
+        facade(Arc::clone(&app))
+            .promote_lifecycle(pin_call, context.clone())
+            .await
+            .unwrap();
+
+        let commit_call = HostPromoteCall {
+            node: create.request.binding.node.clone(),
+            session: create.request.binding.session.clone(),
+            key: create.request.binding.key.clone(),
+            phase: HostPromotePhase::CommitAndSettle {
+                mode1_commit_version: 6,
+                diff_digest: digest,
+                diff_bytes: 0,
+            },
+        };
+
+        // 3. Initial CommitAndSettle (allow_already_removed = false) with {"ok": true, "removed": false}
+        // must fail (Err(Unavailable)) and leave PromoteRecord in Mode1Committed (winner_pinned_mode2 = true).
+        let not_removed_sock = dir.path().join("branchd-not-removed.sock");
+        let not_removed_reply =
+            serde_json::to_vec(&serde_json::json!({ "ok": true, "removed": false })).unwrap();
+        let (_reqs1, srv1) =
+            spawn_mock_branchd(&not_removed_sock, None, vec![not_removed_reply.clone()]);
+        let facade1 = facade(Arc::clone(&app)).with_mode2_winner_cleaner(Arc::new(
+            BranchdControlWinnerCleaner::new(&not_removed_sock),
+        ));
+        assert_eq!(
+            facade1
+                .promote_lifecycle(commit_call.clone(), context.clone())
+                .await,
+            Err(ReceiveError::Unavailable)
+        );
+        srv1.join().unwrap();
+
+        let (rec, action) = app.promote_recover_after_crash(&promote_key).unwrap();
+        assert_eq!(rec.state, PromoteState::Mode1Committed);
+        assert!(rec.winner_pinned_mode2);
+        assert!(rec.mode1_durable);
+        assert_eq!(action, PromoteRecoveryAction::ResumeDeleteMode2Winner);
+
+        // 4. Reply {"ok": true} (missing `removed` field) must also fail closed on retry.
+        let missing_removed_sock = dir.path().join("branchd-missing-removed.sock");
+        let missing_removed_reply = serde_json::to_vec(&serde_json::json!({ "ok": true })).unwrap();
+        let (_reqs2, srv2) = spawn_mock_branchd(
+            &missing_removed_sock,
+            None,
+            vec![missing_removed_reply.clone(), missing_removed_reply],
+        );
+        assert_eq!(
+            BranchdControlWinnerCleaner::new(&missing_removed_sock).delete_mode2_winner(
+                &Mode2WinnerTarget {
+                    allow_already_removed: true,
+                    ..target
+                }
+            ),
+            Err(Mode2WinnerCleanupError::Failed)
+        );
+        let facade2 = facade(Arc::clone(&app)).with_mode2_winner_cleaner(Arc::new(
+            BranchdControlWinnerCleaner::new(&missing_removed_sock),
+        ));
+        assert_eq!(
+            facade2
+                .promote_lifecycle(commit_call.clone(), context.clone())
+                .await,
+            Err(ReceiveError::Unavailable)
+        );
+        srv2.join().unwrap();
+        assert_eq!(
+            app.promote_record_with_metadata(&promote_key)
+                .unwrap()
+                .0
+                .state,
+            PromoteState::Mode1Committed
+        );
+
+        // 5. Retry from Mode1Committed (ResumeDeleteMode2Winner, allow_already_removed = true)
+        // accepts {"ok": true, "removed": false} and settles cleanly to Settled.
+        let retry_sock = dir.path().join("branchd-retry-removed-false.sock");
+        let (_reqs3, srv3) = spawn_mock_branchd(&retry_sock, None, vec![not_removed_reply]);
+        let facade3 = facade(Arc::clone(&app))
+            .with_mode2_winner_cleaner(Arc::new(BranchdControlWinnerCleaner::new(&retry_sock)));
+        let settled = facade3
+            .promote_lifecycle(commit_call, context)
+            .await
+            .unwrap();
+        srv3.join().unwrap();
+        assert_eq!(settled.view.state, PublicPromoteState::Settled);
+        assert!(!settled.view.winner_pinned_mode2);
+        assert!(settled.view.mode1_durable);
+        assert_eq!(settled.view.mode1_commit_version, 6);
     }
 }

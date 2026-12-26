@@ -32,12 +32,12 @@ theorem handle_file_write_rejects_non_running_ok :
 @[qedup.proof of := HandleFileWriteRejectsWrongGeneration]
 theorem handle_file_write_rejects_wrong_generation_ok :
     HandleFileWriteRejectsWrongGeneration := by
-  intro w actor sid gen rec hGet hRunning hNeGen
+  intro w actor sid gen rec hGet hRunning hNonTerm hNeGen
   unfold handle_file_write
   rw [hGet, bind_tc_ok]
   dsimp only
   rw [hRunning]
-  simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+  simp [hNonTerm, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
     Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok,
     bne_iff_ne, hNeGen]
 
@@ -66,6 +66,24 @@ private theorem phase_ne_running_or_terminal_gate {α : Type} (rec : SandboxReco
   · cases hp : rec.phase <;>
       simp [hp, hTerm, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
         Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
+
+@[qedup.proof of := HandleFileReadRejectsNonRunningOrTerminal]
+theorem handle_file_read_rejects_non_running_or_terminal_ok :
+    HandleFileReadRejectsNonRunningOrTerminal := by
+  intro w actor sid gen rec hGet hBad
+  unfold handle_file_read
+  rw [hGet, bind_tc_ok]
+  dsimp only
+  exact phase_ne_running_or_terminal_gate rec hBad _
+
+@[qedup.proof of := HandleFileWriteRejectsNonRunningOrTerminal]
+theorem handle_file_write_rejects_non_running_or_terminal_ok :
+    HandleFileWriteRejectsNonRunningOrTerminal := by
+  intro w actor sid gen rec hGet hBad
+  unfold handle_file_write
+  rw [hGet, bind_tc_ok]
+  dsimp only
+  exact phase_ne_running_or_terminal_gate rec hBad _
 
 @[qedup.proof of := HandleExecRejectsNonRunningOrTerminal]
 theorem handle_exec_rejects_non_running_or_terminal_ok :

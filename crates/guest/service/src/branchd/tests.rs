@@ -463,21 +463,58 @@ async fn branchd_registers_and_serves_64_branches_concurrently() {
     server.shutdown().await;
 }
 
+async fn assert_proc_root_rejections(client: &mut ControlClient) {
+    // B5: /proc/<self>/root and /proc/1/root must be rejected fail-closed.
+    let self_proc_root = std::path::PathBuf::from(format!("/proc/{}/root", std::process::id()));
+    for (branch_id, root_path, keeper_pid) in [
+        ("branch-self-proc-root", self_proc_root, None),
+        (
+            "branch-init-proc-root",
+            std::path::PathBuf::from("/proc/1/root"),
+            Some(1),
+        ),
+    ] {
+        assert!(
+            client
+                .register_branch(RegisterBranchRequest {
+                    branch_id: branch_id.into(),
+                    port: 0,
+                    bind_host: None,
+                    root_path,
+                    keeper_pid,
+                    cgroup_path: None,
+                    auth_token: "sdk-251-token".into(),
+                    default_user: Some("root".into()),
+                    default_workdir: None,
+                    env_vars: None,
+                })
+                .await
+                .is_err()
+        );
+    }
+}
+
 #[tokio::test]
 async fn branchd_sdk_251_files_and_proc_root() {
     let tmp = tempfile::tempdir_in("/tmp").unwrap();
     let sock = tmp.path().join("branchd-sdk251-files.sock");
     let server = BranchdServer::start(test_daemon_config(sock.clone())).unwrap();
     let mut client = ControlClient::connect(&sock).await.unwrap();
+    assert_proc_root_rejections(&mut client).await;
 
-    let proc_root = std::path::PathBuf::from(format!("/proc/{}/root", std::process::id()));
+    let mut keeper = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let keeper_pid = keeper.id();
+    let proc_root = std::path::PathBuf::from(format!("/proc/{keeper_pid}/root"));
     let branch = client
         .register_branch(RegisterBranchRequest {
             branch_id: "branch-proc-root".into(),
             port: 0,
             bind_host: None,
             root_path: proc_root.clone(),
-            keeper_pid: None,
+            keeper_pid: Some(keeper_pid),
             cgroup_path: None,
             auth_token: "sdk-251-token".into(),
             default_user: Some("root".into()),
@@ -544,6 +581,8 @@ async fn branchd_sdk_251_files_and_proc_root() {
     assert_eq!(status, 200);
     let stat_val: serde_json::Value = serde_json::from_slice(&stat_body).unwrap();
     assert_eq!(stat_val["entry"]["path"], target_str);
+    let _ = keeper.kill();
+    let _ = keeper.wait();
     server.shutdown().await;
 }
 
@@ -1163,6 +1202,158 @@ async fn m9_inactive_branch_init_and_signal_propagate_close_true() {
     assert_eq!(sig_resp.status(), axum::http::StatusCode::UNAUTHORIZED);
     assert_eq!(
         sig_resp
+            .headers()
+            .get("connection")
+            .and_then(|v| v.to_str().ok()),
+        Some("close")
+    );
+
+    server.shutdown().await;
+}
+
+#[test]
+fn b5_registry_rejects_mismatched_or_missing_keeper_pid_for_proc_root() {
+    use super::registry::validate_proc_root_binding;
+    use std::path::Path;
+
+    assert!(validate_proc_root_binding(Path::new("/proc/4242/root"), None).is_err());
+    assert!(validate_proc_root_binding(Path::new("/proc/4242/root"), Some(9999)).is_err());
+    assert!(validate_proc_root_binding(Path::new("/proc/4242/root/"), Some(9999)).is_err());
+    assert!(validate_proc_root_binding(Path::new("/proc/4242/root"), Some(4242)).is_ok());
+    assert!(validate_proc_root_binding(Path::new("/proc/4242/root/"), Some(4242)).is_ok());
+    assert!(validate_proc_root_binding(Path::new("/var/lib/branch"), None).is_ok());
+}
+
+#[tokio::test]
+async fn b5_inactive_branch_rejected_by_all_file_and_process_handlers() {
+    use axum::http::StatusCode;
+    use sandproof_guest_runtime::protocol::{ProcessConfig, StartRequest};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("branchd-b5-inactive.sock");
+    let root = tmp.path().join("branch_b5");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("secret.txt"), b"top-secret").unwrap();
+
+    let server = BranchdServer::start(test_daemon_config(sock.clone())).unwrap();
+    let mut client = ControlClient::connect(&sock).await.unwrap();
+    let _ = register_test_branch(&mut client, "branch-b5", root, "tok-b5").await;
+    let handle = server.registry().get_handle_for_test("branch-b5").unwrap();
+    handle.revoke_and_kill_all();
+
+    let dl_req = axum::http::Request::builder()
+        .method("GET")
+        .uri("/files?path=/secret.txt")
+        .header("x-access-token", "tok-b5")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let dl_resp = super::http_plane::handle_file_download_for_test(&handle, dl_req).await;
+    assert_eq!(dl_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let ul_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/files?path=/pwn.txt")
+        .header("x-access-token", "tok-b5")
+        .body(axum::body::Body::from("pwn"))
+        .unwrap();
+    let ul_resp = super::http_plane::handle_file_upload_for_test(&handle, ul_req).await;
+    assert_eq!(ul_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let fs_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/filesystem.Filesystem/Stat")
+        .header("x-access-token", "tok-b5")
+        .body(axum::body::Body::from(r#"{"path":"/secret.txt"}"#))
+        .unwrap();
+    let fs_resp = super::http_plane::handle_filesystem_rpc_for_test(
+        &handle,
+        "/filesystem.Filesystem/Stat",
+        fs_req,
+    )
+    .await;
+    assert_eq!(fs_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let list_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/process.Process/List")
+        .header("x-access-token", "tok-b5")
+        .body(axum::body::Body::from("{}"))
+        .unwrap();
+    let list_resp = super::http_plane::handle_process_list_for_test(&handle, list_req).await;
+    assert_eq!(list_resp.status(), StatusCode::UNAUTHORIZED);
+
+    let start_req = StartRequest {
+        process: Some(ProcessConfig {
+            cmd: "/bin/true".into(),
+            args: vec![],
+            envs: std::collections::BTreeMap::new(),
+            cwd: None,
+        }),
+        pty: None,
+        tag: None,
+        stdin: Some(false),
+    };
+    let exec_resp = super::http_plane::run_unary_exec_with_limits_for_test(
+        &handle,
+        &start_req,
+        None,
+        4096,
+        Duration::from_secs(5),
+    )
+    .await;
+    assert_eq!(exec_resp.status(), StatusCode::UNAUTHORIZED);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn h2_inactive_process_start_and_json_exec_return_401_close() {
+    use axum::http::StatusCode;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("branchd-h2-proc-inactive.sock");
+    let root = tmp.path().join("branch_h2_proc");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let server = BranchdServer::start(test_daemon_config(sock.clone())).unwrap();
+    let mut client = ControlClient::connect(&sock).await.unwrap();
+    let _ = register_test_branch(&mut client, "branch-h2-proc", root, "tok-h2-proc").await;
+    let handle = server
+        .registry()
+        .get_handle_for_test("branch-h2-proc")
+        .unwrap();
+    handle.revoke_and_kill_all();
+
+    let start_http_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/process.Process/Start")
+        .header("x-access-token", "tok-h2-proc")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(r#"{"process":{"cmd":"/bin/true"}}"#))
+        .unwrap();
+    let start_resp =
+        super::http_plane::handle_process_start_for_test(&handle, start_http_req, None).await;
+    assert_eq!(start_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        start_resp
+            .headers()
+            .get("connection")
+            .and_then(|v| v.to_str().ok()),
+        Some("close")
+    );
+
+    let json_exec_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/exec")
+        .header("x-access-token", "tok-h2-proc")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(r#"{"cmd":"/bin/true"}"#))
+        .unwrap();
+    let json_exec_resp =
+        super::http_plane::handle_json_exec_for_test(&handle, json_exec_req, None).await;
+    assert_eq!(json_exec_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        json_exec_resp
             .headers()
             .get("connection")
             .and_then(|v| v.to_str().ok()),

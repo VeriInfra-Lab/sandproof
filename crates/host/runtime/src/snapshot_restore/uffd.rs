@@ -6,7 +6,7 @@ use super::super::RuntimeError;
 use rustix::{
     cmsg_space,
     fs::{Advice, fadvise},
-    net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg},
+    net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, recvmsg, sockopt},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -195,12 +195,124 @@ pub struct UffdHandshake {
     pub uffd: OwnedFd,
 }
 
+fn check_peer_uid(actual_uid: u32, expected_uid: u32) -> Result<u32, RuntimeError> {
+    if actual_uid != expected_uid {
+        return Err(RuntimeError::Protocol("UFFD socket peer UID mismatch"));
+    }
+    Ok(actual_uid)
+}
+
+/// Validate the peer UID of a connected UFFD Unix domain socket via `SO_PEERCRED`.
+///
+/// # Errors
+/// Returns [`RuntimeError`] if `SO_PEERCRED` fails or the peer UID does not
+/// match `expected_uid`.
+#[allow(
+    dead_code,
+    reason = "experimental UFFD pager; hardened ahead of production activation"
+)]
+pub(crate) fn verify_uffd_peer_uid(
+    socket: &UnixStream,
+    expected_uid: u32,
+) -> Result<u32, RuntimeError> {
+    let cred = sockopt::socket_peercred(socket).map_err(std::io::Error::from)?;
+    check_peer_uid(cred.uid.as_raw(), expected_uid)
+}
+
+fn region_page_size(region: &GuestRegionUffdMapping) -> Result<u64, RuntimeError> {
+    if matches!(region.page_size_kib, Some(0)) {
+        return Err(RuntimeError::Protocol("invalid UFFD region page_size_kib"));
+    }
+    let page_size = match (region.page_size, region.page_size_kib) {
+        (Some(ps), _) => ps,
+        (None, Some(kib)) if kib >= MIN_PAGE_SIZE => kib,
+        (None, Some(kib)) => kib
+            .checked_mul(1024)
+            .ok_or(RuntimeError::Protocol("UFFD region page_size_kib overflow"))?,
+        (None, None) => MIN_PAGE_SIZE,
+    };
+    if page_size < MIN_PAGE_SIZE || !page_size.is_power_of_two() {
+        return Err(RuntimeError::Protocol("invalid UFFD region page size"));
+    }
+    Ok(page_size)
+}
+
+/// Validate a UFFD page-fault copy range against its region mapping and backing
+/// memory image length, returning the checked file offset.
+///
+/// Rejects zero-length, unaligned, overflowing (`checked_add`), or out-of-bounds
+/// fault addresses and lengths (`file_offset >= memory_bytes` or
+/// `file_offset + len > memory_bytes`).
+///
+/// # Errors
+/// Returns [`RuntimeError::Protocol`] on any invalid or out-of-bounds fault.
+#[allow(
+    dead_code,
+    reason = "experimental UFFD pager; hardened ahead of production activation"
+)]
+pub(crate) fn validate_uffd_fault_range(
+    region: &GuestRegionUffdMapping,
+    fault_addr: u64,
+    len: u64,
+    memory_bytes: u64,
+) -> Result<u64, RuntimeError> {
+    let page_size = region_page_size(region)?;
+    if region.size == 0
+        || !region.size.is_multiple_of(page_size)
+        || !region.offset.is_multiple_of(page_size)
+        || !region.base_host_virt_addr.is_multiple_of(page_size)
+    {
+        return Err(RuntimeError::Protocol(
+            "UFFD region size, offset, or address is not page-aligned",
+        ));
+    }
+    if len == 0 || !len.is_multiple_of(page_size) || !fault_addr.is_multiple_of(page_size) {
+        return Err(RuntimeError::Protocol(
+            "UFFD fault address or length is zero or not page-aligned",
+        ));
+    }
+    let region_end = region
+        .base_host_virt_addr
+        .checked_add(region.size)
+        .ok_or(RuntimeError::Protocol("UFFD region address overflow"))?;
+    let fault_end = fault_addr
+        .checked_add(len)
+        .ok_or(RuntimeError::Protocol("UFFD fault range overflow"))?;
+    if fault_addr < region.base_host_virt_addr || fault_end > region_end {
+        return Err(RuntimeError::Protocol(
+            "UFFD fault address outside mapped region",
+        ));
+    }
+    let rel_offset =
+        fault_addr
+            .checked_sub(region.base_host_virt_addr)
+            .ok_or(RuntimeError::Protocol(
+                "UFFD fault relative offset underflow",
+            ))?;
+    let file_offset = region
+        .offset
+        .checked_add(rel_offset)
+        .ok_or(RuntimeError::Protocol("UFFD fault file offset overflow"))?;
+    let file_end = file_offset
+        .checked_add(len)
+        .ok_or(RuntimeError::Protocol("UFFD fault file end overflow"))?;
+    if file_offset >= memory_bytes || file_end > memory_bytes {
+        return Err(RuntimeError::Protocol(
+            "UFFD fault offset exceeds backing memory image",
+        ));
+    }
+    Ok(file_offset)
+}
+
 /// Parse and validate Firecracker's UFFD region mapping JSON payload.
 ///
 /// # Errors
 /// Returns [`RuntimeError`] on malformed JSON, empty/oversized payloads,
 /// unaligned region offsets/sizes, or overlapping virtual address ranges.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "experimental UFFD pager; hardened ahead of production activation"
+)]
 pub(crate) fn parse_uffd_mappings(
     payload: &[u8],
 ) -> Result<Vec<GuestRegionUffdMapping>, RuntimeError> {
@@ -214,24 +326,11 @@ pub(crate) fn parse_uffd_mappings(
     let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(mappings.len());
     let mut file_ranges: Vec<(u64, u64)> = Vec::with_capacity(mappings.len());
     for region in &mappings {
-        if matches!(region.page_size_kib, Some(0)) {
-            return Err(RuntimeError::Protocol("invalid UFFD region page_size_kib"));
-        }
-        let page_size = match (region.page_size, region.page_size_kib) {
-            (Some(ps), _) => ps,
-            (None, Some(kib)) if kib >= MIN_PAGE_SIZE => kib,
-            (None, Some(kib)) => kib
-                .checked_mul(1024)
-                .ok_or(RuntimeError::Protocol("UFFD region page_size_kib overflow"))?,
-            (None, None) => MIN_PAGE_SIZE,
-        };
-        if page_size < MIN_PAGE_SIZE || !page_size.is_power_of_two() {
-            return Err(RuntimeError::Protocol("invalid UFFD region page size"));
-        }
+        let page_size = region_page_size(region)?;
         if region.size == 0
-            || region.size % page_size != 0
-            || region.offset % page_size != 0
-            || region.base_host_virt_addr % page_size != 0
+            || !region.size.is_multiple_of(page_size)
+            || !region.offset.is_multiple_of(page_size)
+            || !region.base_host_virt_addr.is_multiple_of(page_size)
         {
             return Err(RuntimeError::Protocol(
                 "UFFD region size, offset, or address is not page-aligned",
@@ -264,13 +363,21 @@ pub(crate) fn parse_uffd_mappings(
 }
 
 /// Receive Firecracker's UFFD handshake (`Vec<GuestRegionUffdMapping>` + single
-/// `SCM_RIGHTS` `userfaultfd` descriptor) in 100% safe Rust.
+/// `SCM_RIGHTS` `userfaultfd` descriptor) in 100% safe Rust after verifying the
+/// connecting peer UID via `SO_PEERCRED`.
 ///
 /// # Errors
-/// Returns [`RuntimeError`] if the socket read fails, no descriptor is
-/// attached, or the region JSON fails validation.
-#[allow(dead_code)]
-pub(crate) fn receive_uffd_handshake(socket: &UnixStream) -> Result<UffdHandshake, RuntimeError> {
+/// Returns [`RuntimeError`] if peer UID verification fails, the socket read
+/// fails, no descriptor is attached, or the region JSON fails validation.
+#[allow(
+    dead_code,
+    reason = "experimental UFFD pager; hardened ahead of production activation"
+)]
+pub(crate) fn receive_uffd_handshake(
+    socket: &UnixStream,
+    expected_peer_uid: u32,
+) -> Result<UffdHandshake, RuntimeError> {
+    verify_uffd_peer_uid(socket, expected_peer_uid)?;
     let mut payload = vec![0_u8; MAX_UFFD_HANDSHAKE_BYTES];
     let mut iov = [IoSliceMut::new(&mut payload)];
     let mut cmsg_buffer = [MaybeUninit::<u8>::uninit(); cmsg_space!(ScmRights(1))];
@@ -427,7 +534,8 @@ mod tests {
         assert!(ancillary.push(SendAncillaryMessage::ScmRights(&fds)));
         sendmsg(&tx, &iov, &mut ancillary, SendFlags::empty()).unwrap();
 
-        let handshake = receive_uffd_handshake(&rx).unwrap();
+        let my_uid = rustix::process::geteuid().as_raw();
+        let handshake = receive_uffd_handshake(&rx, my_uid).unwrap();
         assert_eq!(handshake.mappings.len(), 2);
         assert_eq!(handshake.mappings[0].size, 512 * 1024 * 1024);
         assert_eq!(handshake.mappings[1].offset, 512 * 1024 * 1024);
@@ -512,5 +620,56 @@ mod tests {
         advise_lazy_file_backing(&file).unwrap();
         // Sparse file keeps zero allocated blocks after fadvise(RANDOM).
         assert_eq!(file.metadata().unwrap().blocks(), 0);
+    }
+
+    #[test]
+    fn b6_verify_uffd_peer_uid_rejects_mismatch_and_accepts_expected() {
+        let (_tx, rx) = UnixStream::pair().unwrap();
+        let my_uid = rustix::process::geteuid().as_raw();
+        assert_eq!(verify_uffd_peer_uid(&rx, my_uid).unwrap(), my_uid);
+        let wrong_uid = my_uid.wrapping_add(1);
+        assert!(verify_uffd_peer_uid(&rx, wrong_uid).is_err());
+        assert_eq!(check_peer_uid(1000, 1000).unwrap(), 1000);
+        assert!(check_peer_uid(1001, 1000).is_err());
+    }
+
+    #[test]
+    fn b6_validate_uffd_fault_range_rejects_overflow_oob_and_unaligned() {
+        let region = GuestRegionUffdMapping {
+            base_host_virt_addr: 0x10_0000,
+            size: 16 * 1024,
+            offset: 4096,
+            page_size: Some(4096),
+            page_size_kib: None,
+        };
+        let memory_bytes = 20 * 1024;
+        // Valid fault inside region & backing file
+        assert_eq!(
+            validate_uffd_fault_range(&region, 0x10_1000, 4096, memory_bytes).unwrap(),
+            8192
+        );
+        // Zero length
+        assert!(validate_uffd_fault_range(&region, 0x10_0000, 0, memory_bytes).is_err());
+        // Unaligned fault address / length
+        assert!(validate_uffd_fault_range(&region, 0x10_0001, 4096, memory_bytes).is_err());
+        assert!(validate_uffd_fault_range(&region, 0x10_0000, 2048, memory_bytes).is_err());
+        // Outside mapped region
+        assert!(validate_uffd_fault_range(&region, 0x0f_f000, 4096, memory_bytes).is_err());
+        assert!(validate_uffd_fault_range(&region, 0x10_3000, 8192, memory_bytes).is_err());
+        // Exceeds backing memory file length
+        assert!(validate_uffd_fault_range(&region, 0x10_3000, 4096, 16 * 1024).is_err());
+        assert!(validate_uffd_fault_range(&region, 0x10_0000, 4096, 4096).is_err());
+        // Address / offset arithmetic overflow
+        let overflow_region = GuestRegionUffdMapping {
+            base_host_virt_addr: u64::MAX - 8191,
+            size: 4096,
+            offset: u64::MAX - 4095,
+            page_size: Some(4096),
+            page_size_kib: None,
+        };
+        assert!(
+            validate_uffd_fault_range(&overflow_region, u64::MAX - 8191, 4096, u64::MAX).is_err()
+        );
+        assert!(validate_uffd_fault_range(&region, u64::MAX - 4095, 8192, u64::MAX).is_err());
     }
 }

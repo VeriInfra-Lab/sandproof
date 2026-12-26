@@ -39,7 +39,9 @@ pub(crate) enum CrashDispatchRoute {
 /// - `FreezeVm`, `SealSnapshot`, `CommitSnapshot`, and pre-commit `StopVm`
 ///   (`capture_commit != Some(Registered)` and `!sandbox_terminal`) never return `SafeResumeAction`.
 /// - Terminal `Revoking` never resumes or reclaims `InstallFence { terminal: false }`,
-///   `PrepareVm`, or `ActivateVm`.
+///   `PrepareVm`, `ConfigureNetwork(Ipv4)`, or `ActivateVm`; instead a `Kill` racing
+///   startup crash routes to `ObserveOnly` (awaiting a physical observation receipt)
+///   rather than `RejectInvalid`.
 #[allow(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
@@ -83,6 +85,8 @@ pub(crate) fn classify_crash_dispatch_route(
                 } else {
                     CrashDispatchRoute::RejectInvalid
                 }
+            } else if terminal_revoking {
+                CrashDispatchRoute::ObserveOnly
             } else {
                 CrashDispatchRoute::RejectInvalid
             }
@@ -140,6 +144,8 @@ pub(crate) fn classify_crash_dispatch_route(
                 } else {
                     CrashDispatchRoute::RejectInvalid
                 }
+            } else if terminal_revoking {
+                CrashDispatchRoute::ObserveOnly
             } else {
                 CrashDispatchRoute::RejectInvalid
             }
@@ -398,4 +404,110 @@ pub(super) fn resolve_crash_dispatch(
         capture_ctx,
         unlaunched_abort_permit,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b3_terminal_revoking_routes_open_fence_and_ipv4_to_observe_only() {
+        let open_fence = core::Command::InstallFence {
+            sandbox: core::SandboxId(1),
+            epoch: 1,
+            terminal: false,
+        };
+        let ipv4_net = core::Command::ConfigureNetwork {
+            sandbox: core::SandboxId(1),
+            epoch: 1,
+            generation: 1,
+            vm: core::VmId(1),
+            slot: core::NetSlotId(1),
+            policy: core::NetworkPolicy::Ipv4 {
+                internet_access: true,
+                allow_out: vec![],
+                deny_out: vec![],
+            },
+        };
+        for status in [
+            Some(core::EffectStatus::Dispatched),
+            Some(core::EffectStatus::OutcomeUnknown),
+        ] {
+            for obs in [false, true] {
+                for jb in [None, Some(false), Some(true)] {
+                    assert_eq!(
+                        classify_crash_dispatch_route(
+                            &open_fence,
+                            status,
+                            core::Phase::Revoking,
+                            true,
+                            None,
+                            obs,
+                            jb,
+                            false,
+                            false,
+                            false,
+                            false,
+                            false,
+                        ),
+                        CrashDispatchRoute::ObserveOnly,
+                        "B3: open fence in terminal Revoking must ObserveOnly (obs={obs}, jb={jb:?})"
+                    );
+                    assert_eq!(
+                        classify_crash_dispatch_route(
+                            &ipv4_net,
+                            status,
+                            core::Phase::Revoking,
+                            true,
+                            None,
+                            obs,
+                            jb,
+                            false,
+                            false,
+                            false,
+                            false,
+                            false,
+                        ),
+                        CrashDispatchRoute::ObserveOnly,
+                        "B3: Ipv4 network in terminal Revoking must ObserveOnly (obs={obs}, jb={jb:?})"
+                    );
+                }
+            }
+        }
+        // Non-terminal Revoking or terminal Starting must still reject invalid states.
+        assert_eq!(
+            classify_crash_dispatch_route(
+                &open_fence,
+                Some(core::EffectStatus::Dispatched),
+                core::Phase::Revoking,
+                false,
+                None,
+                false,
+                Some(true),
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            CrashDispatchRoute::RejectInvalid
+        );
+        assert_eq!(
+            classify_crash_dispatch_route(
+                &ipv4_net,
+                Some(core::EffectStatus::Dispatched),
+                core::Phase::Starting,
+                true,
+                None,
+                false,
+                Some(true),
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            CrashDispatchRoute::RejectInvalid
+        );
+    }
 }

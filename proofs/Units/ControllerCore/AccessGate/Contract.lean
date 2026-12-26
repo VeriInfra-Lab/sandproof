@@ -21,15 +21,36 @@ def HandleFileWriteRejectsNonRunning : Prop :=
     handle_file_write w actor sid gen = ok (core.result.Result.Err AuxiliaryReject.WrongPhase)
 
 /-- V4 write admission gate: `handle_file_write` strictly rejects any write whose generation
-differs from the sandbox's current generation, preventing stale pre-pause writers from
-mutating a restored generation. -/
+differs from the sandbox's current generation (when non-terminal and `Running`), preventing
+stale pre-pause writers from mutating a restored generation. -/
 @[qedup.spec id := "handle_file_write_rejects_wrong_generation", root := "sandbox_controller_core::auxiliary::handle_file_write"]
 def HandleFileWriteRejectsWrongGeneration : Prop :=
   ∀ (w : World) (actor : Actor) (sid : ids.SandboxId) (gen : Std.U64) (rec : SandboxRecord),
     store.Store.get ids.SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes sid = ok (some rec) →
     rec.phase = Phase.Running →
+    rec.terminal = false →
     gen ≠ rec.generation →
     handle_file_write w actor sid gen = ok (core.result.Result.Err AuxiliaryReject.WrongGeneration)
+
+/-- V4 read admission gate: `handle_file_read` strictly rejects any sandbox whose phase is not
+`Phase.Running` or whose `terminal` flag is `true` with `WrongPhase`, even if stale effective
+authority remains present. -/
+@[qedup.spec id := "handle_file_read_rejects_non_running_or_terminal", root := "sandbox_controller_core::auxiliary::handle_file_read"]
+def HandleFileReadRejectsNonRunningOrTerminal : Prop :=
+  ∀ (w : World) (actor : Actor) (sid : ids.SandboxId) (gen : Std.U64) (rec : SandboxRecord),
+    store.Store.get ids.SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes sid = ok (some rec) →
+    (rec.phase ≠ Phase.Running ∨ rec.terminal = true) →
+    handle_file_read w actor sid gen = ok (core.result.Result.Err AuxiliaryReject.WrongPhase)
+
+/-- V4 write admission gate: `handle_file_write` strictly rejects any sandbox whose phase is not
+`Phase.Running` or whose `terminal` flag is `true` with `WrongPhase`, even if stale effective
+authority remains present. -/
+@[qedup.spec id := "handle_file_write_rejects_non_running_or_terminal", root := "sandbox_controller_core::auxiliary::handle_file_write"]
+def HandleFileWriteRejectsNonRunningOrTerminal : Prop :=
+  ∀ (w : World) (actor : Actor) (sid : ids.SandboxId) (gen : Std.U64) (rec : SandboxRecord),
+    store.Store.get ids.SandboxId.Insts.CoreCmpPartialEqSandboxId w.sandboxes sid = ok (some rec) →
+    (rec.phase ≠ Phase.Running ∨ rec.terminal = true) →
+    handle_file_write w actor sid gen = ok (core.result.Result.Err AuxiliaryReject.WrongPhase)
 
 /-- V4 execution admission gate: `handle_exec` strictly rejects any sandbox whose phase is not
 `Phase.Running` or whose `terminal` flag is `true` with `WrongPhase`, even if stale effective

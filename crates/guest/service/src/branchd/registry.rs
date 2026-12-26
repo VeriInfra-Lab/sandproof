@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use axum::http::HeaderMap;
 use sandproof_guest_runtime::branch_ns::{
-    ContainedRoot, KeeperIdentity, signal_verified_process_group,
+    ContainedRoot, KeeperIdentity, proc_root_pid, signal_verified_process_group,
 };
 use sandproof_guest_runtime::file_mime::{Catalog, CatalogLimits};
 use sandproof_guest_runtime::protocol::Signal;
@@ -41,6 +41,9 @@ pub struct RegisterBranchRequest {
     pub root_path: PathBuf,
     #[serde(default)]
     pub keeper_pid: Option<u32>,
+    /// Opaque caller-managed cgroup metadata retained for external reconciliation
+    /// (child cgroup membership is inherited from the keeper process via `nsenter`,
+    /// not moved by `branchd`).
     #[serde(default)]
     pub cgroup_path: Option<PathBuf>,
     pub auth_token: String,
@@ -71,6 +74,9 @@ pub struct BranchSummary {
     pub listen_addr: SocketAddr,
     pub root_path: PathBuf,
     pub keeper_pid: Option<u32>,
+    /// Opaque caller-managed cgroup metadata retained for external reconciliation
+    /// (child cgroup membership is inherited from the keeper process via `nsenter`,
+    /// not moved by `branchd`).
     pub cgroup_path: Option<PathBuf>,
     pub active: bool,
 }
@@ -106,6 +112,9 @@ pub struct BranchHandle {
     pub root: ContainedRoot,
     pub keeper_pid: Option<u32>,
     pub keeper: Option<KeeperIdentity>,
+    /// Opaque caller-managed cgroup metadata retained for external reconciliation
+    /// (child cgroup membership is inherited from the keeper process via `nsenter`,
+    /// not moved by `branchd`).
     pub cgroup_path: Option<PathBuf>,
     auth_token_sha512: [u8; 64],
     active: AtomicBool,
@@ -498,9 +507,27 @@ impl BranchRegistry {
     }
 }
 
+pub(super) fn validate_proc_root_binding(
+    root_path: &std::path::Path,
+    keeper_pid: Option<u32>,
+) -> Result<(), RegistryError> {
+    if let Some(proc_pid) = proc_root_pid(root_path)
+        && keeper_pid != Some(proc_pid)
+    {
+        return Err(RegistryError::InvalidRoot(
+            "proc root_path pid must match keeper_pid".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn open_branch_resources(
     req: &mut RegisterBranchRequest,
 ) -> Result<(Option<KeeperIdentity>, ContainedRoot), RegistryError> {
+    if let Err(err) = validate_proc_root_binding(&req.root_path, req.keeper_pid) {
+        req.auth_token.zeroize();
+        return Err(err);
+    }
     let keeper = match req.keeper_pid {
         Some(pid) => match KeeperIdentity::pin(pid) {
             Ok(id) => Some(id),

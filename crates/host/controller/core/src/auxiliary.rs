@@ -168,7 +168,7 @@ pub fn handle_file_read(
     let Some(record) = world.sandboxes.get(&sandbox) else {
         return Err(AuxiliaryReject::SandboxNotFound);
     };
-    if record.phase != Phase::Running {
+    if record.phase != Phase::Running || record.terminal {
         return Err(AuxiliaryReject::WrongPhase);
     }
     if generation != record.generation {
@@ -199,7 +199,7 @@ pub fn handle_file_write(
     let Some(record) = world.sandboxes.get(&sandbox) else {
         return Err(AuxiliaryReject::SandboxNotFound);
     };
-    if record.phase != Phase::Running {
+    if record.phase != Phase::Running || record.terminal {
         return Err(AuxiliaryReject::WrongPhase);
     }
     if generation != record.generation {
@@ -634,6 +634,46 @@ mod tests {
         );
         assert_eq!(
             handle_egress(&terminal_running, SID, VM, SLOT, dest),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+    }
+
+    #[test]
+    fn b4_file_read_and_write_reject_terminal_and_non_running_even_with_running_effective() {
+        let base = running();
+
+        // Running with terminal = true must reject both file read and file write.
+        let mut terminal_running = base.clone();
+        let mut rec = terminal_running.sandboxes.get(&SID).unwrap().clone();
+        rec.terminal = true;
+        terminal_running.sandboxes.put(SID, rec);
+        assert_eq!(
+            handle_file_read(&terminal_running, Actor::Tenant(OWNER), SID, 1),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+        assert_eq!(
+            handle_access(
+                &terminal_running,
+                AccessInput::FileWrite(Actor::Tenant(OWNER), SID, 1)
+            ),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+
+        // Pausing with terminal = false must also reject both file read and file write.
+        let mut pausing = base;
+        let mut rec = pausing.sandboxes.get(&SID).unwrap().clone();
+        rec.phase = crate::Phase::Pausing;
+        rec.terminal = false;
+        pausing.sandboxes.put(SID, rec);
+        assert_eq!(
+            handle_file_read(&pausing, Actor::Tenant(OWNER), SID, 1),
+            Err(AuxiliaryReject::WrongPhase)
+        );
+        assert_eq!(
+            handle_access(
+                &pausing,
+                AccessInput::FileWrite(Actor::Tenant(OWNER), SID, 1)
+            ),
             Err(AuxiliaryReject::WrongPhase)
         );
     }

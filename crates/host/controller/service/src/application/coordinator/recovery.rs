@@ -766,7 +766,7 @@ fn try_release_reclaimed_slot<H: ControllerHost>(
         && lease_sc.is_none_or(crate::application::data_drain::lease_routes_dropped)
         && branch_routes_dropped;
     let known_exit = lease_sc
-        .is_none_or(|sc| crate::application::data_drain::lease_drained(sc, lease_unk))
+        .is_some_and(|sc| crate::application::data_drain::lease_drained(sc, lease_unk))
         && branch_drained;
     let host_drained =
         !known_exit && routes_dropped && host_routes_drained(inner.host.as_ref(), &context);

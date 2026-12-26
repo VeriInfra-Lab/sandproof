@@ -36,9 +36,10 @@ pub use linux::{
     RuntimePhysicalObserver, RuntimeProcessIdentity, RuntimeRouteSnapshot, RuntimeRouteState,
     SnapshotLayout, SnapshotRestoreOptions, SourceConfigurationLimits, TEMPLATE_MANIFEST_FILE,
     TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH, TemplateBundleInspection,
-    TemplateSnapshotManifest, VmState, WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
+    TemplateSnapshotManifest, VerifiedTemplateBundle, VmState, WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
     WORKCHECKPOINT_LEGACY_KERNEL_SHA256, WorkcheckpointKernel, check_trusted_path,
-    check_trusted_path_for_owner, inspect_template_snapshot_bundle, timing_log_enabled,
+    check_trusted_path_for_owner, inspect_template_snapshot_bundle,
+    open_and_inspect_template_snapshot_bundle, timing_log_enabled,
 };
 #[cfg(target_os = "linux")]
 pub use snapshot_store::material_retirement::allow_artifact_retirement;

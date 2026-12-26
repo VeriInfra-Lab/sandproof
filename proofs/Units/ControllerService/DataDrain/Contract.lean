@@ -104,29 +104,40 @@ def DecidePreFreezeDrainBlocksInflightWriter : Prop :=
       ok UnloadDrainDecision.BlockBusy
 
 /-- Slot release requires reclaimed resources, revoked/empty local watches, dropped local pins,
-unpinned release, AND if exit was marked `unknown`, explicit host-side route-drain confirmation. -/
+unpinned release, AND either a known clean in-memory lease exit (`some 1#usize, false`) OR
+explicit host-side route-drain confirmation (`host_ok = true`). In particular, when `lease_sc = none`
+(e.g., after controller restart when the in-memory `DataLease` is absent) or `unk = true`,
+`host_ok = true` is strictly required. -/
 @[qedup.spec id := "permits_slot_release_drain_requires_host_on_unknown", root := "sandproof_controller_service::application::coordinator::execution::permits_slot_release_drain"]
 def PermitsSlotReleaseDrainRequiresHostOnUnknown : Prop :=
+  (∀ (res_ok watches_ok unk pinned : Bool),
+    permits_slot_release_drain res_ok watches_ok none unk false pinned = ok false) ∧
   (∀ (res_ok watches_ok : Bool) (sc : Std.Usize) (pinned : Bool),
     permits_slot_release_drain res_ok watches_ok (some sc) true false pinned = ok false) ∧
   (∀ (res_ok watches_ok : Bool) (lease_sc : Option Std.Usize) (unk host_ok : Bool),
     permits_slot_release_drain res_ok watches_ok lease_sc unk host_ok true = ok false) ∧
   (∀ (res_ok watches_ok : Bool) (lease_sc : Option Std.Usize) (unk host_ok pinned : Bool),
-    permits_slot_release_drain res_ok watches_ok lease_sc unk host_ok pinned = ok true →
-      res_ok = true ∧ watches_ok = true ∧ pinned = false ∧
-      (match lease_sc with | none => True | some sc => sc = 1#usize))
+    permits_slot_release_drain res_ok watches_ok lease_sc unk host_ok pinned = ok true ↔
+      (res_ok = true ∧ watches_ok = true ∧ pinned = false ∧
+       match lease_sc with
+       | none => host_ok = true
+       | some sc => sc = 1#usize ∧ (unk = false ∨ host_ok = true)))
 
-/-- Once a permit is revoked, checkpoint ingress is closed, or the sandbox leaves `Running`
-(e.g. enters `Pausing` / `Paused`), `spawn_data_relay` strictly rejects any new data relay. -/
+/-- Once a permit is revoked, checkpoint ingress is closed, the sandbox is terminal, or the
+sandbox leaves `Running` (e.g., enters `Pausing` / `Paused`), `spawn_data_relay` strictly rejects
+any new data relay. -/
 @[qedup.spec id := "permits_relay_spawn_rejects_revoked_or_non_running", root := "sandproof_controller_service::application::coordinator::data_access::permits_relay_spawn"]
 def PermitsRelaySpawnRejectsRevokedOrNonRunning : Prop :=
   ∀ (revoked ingress_closed : Bool) (phase : sandbox_controller_core.model.Phase)
+    (record_terminal : Bool)
     (rec_vm : Option sandbox_controller_core.ids.VmId) (tgt_vm : sandbox_controller_core.ids.VmId)
     (rec_gen tgt_gen : Std.U64),
-    permits_relay_spawn revoked ingress_closed phase rec_vm tgt_vm rec_gen tgt_gen = ok true ↔
+    permits_relay_spawn revoked ingress_closed phase record_terminal rec_vm tgt_vm rec_gen tgt_gen =
+      ok true ↔
       (revoked = false ∧
        ingress_closed = false ∧
        phase = sandbox_controller_core.model.Phase.Running ∧
+       record_terminal = false ∧
        rec_vm = some tgt_vm ∧
        rec_gen = tgt_gen)
 

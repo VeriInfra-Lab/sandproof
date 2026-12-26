@@ -408,51 +408,30 @@ impl ControllerJournal {
         diff_bytes: u64,
     ) -> Result<(PromoteRecord, PromoteBindingMetadata), PromoteJournalError> {
         validate_promote_key(promote_key)?;
-        if branch_id == 0 || snapshot_id == 0 {
-            return Err(PromoteError::InvalidWinner.into());
-        }
         let _ = as_sql_u64(diff_bytes)?;
         let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
         ensure_promote_tables_tx(&tx)?;
         let current = load_record_conn(&tx, promote_key)?;
         let meta = load_metadata_conn(&tx, promote_key)?;
-        match current.state {
-            PromoteState::Idle => {
-                if meta.is_some() {
-                    return Err(JournalError::CorruptStore.into());
-                }
-                let next = begin_promote_pin_winner(current, branch_id, snapshot_id)?;
-                let next_meta = PromoteBindingMetadata {
-                    diff_digest,
-                    diff_bytes,
-                    diff_applied: false,
-                };
-                save_record_tx(&tx, promote_key, next)?;
-                save_metadata_tx(&tx, promote_key, next_meta)?;
-                tx.commit()?;
-                Ok((next, next_meta))
+        let next = begin_promote_pin_winner(current, branch_id, snapshot_id)?;
+        let next_meta = if current.state == PromoteState::Idle {
+            if meta.is_some() {
+                return Err(JournalError::CorruptStore.into());
             }
-            PromoteState::WinnerPinned | PromoteState::Mode1Applying => {
-                let Some(existing_meta) = meta else {
-                    return Err(PromoteError::ConflictingWinner.into());
-                };
-                if current.winner_branch_id == branch_id
-                    && current.winner_snapshot_id == snapshot_id
-                    && current.winner_pinned_mode2
-                    && !current.mode1_durable
-                    && existing_meta.diff_digest == diff_digest
-                    && existing_meta.diff_bytes == diff_bytes
-                {
-                    tx.commit()?;
-                    Ok((current, existing_meta))
-                } else {
-                    Err(PromoteError::ConflictingWinner.into())
-                }
-            }
-            PromoteState::Mode1Committed | PromoteState::Settled => {
-                Err(PromoteError::InvalidState.into())
-            }
-        }
+            let new_meta = PromoteBindingMetadata {
+                diff_digest,
+                diff_bytes,
+                diff_applied: false,
+            };
+            save_record_tx(&tx, promote_key, next)?;
+            save_metadata_tx(&tx, promote_key, new_meta)?;
+            new_meta
+        } else {
+            // `begin_promote_pin_winner` only succeeds from `Idle` or `WinnerPinned`.
+            require_matching_metadata(meta, diff_digest, diff_bytes)?
+        };
+        tx.commit()?;
+        Ok((next, next_meta))
     }
 
     /// Transition `WinnerPinned` -> `Mode1Applying` after verifying persisted

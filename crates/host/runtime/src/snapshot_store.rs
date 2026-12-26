@@ -153,6 +153,7 @@ pub struct SnapshotStage {
     digest_scheme: DigestScheme,
     copied: Vec<CopiedFile>,
     verified_bundle: Arc<Mutex<Option<bundle::BundleMeasurements>>>,
+    start_epoch: u64,
 }
 
 /// Physical file and sync facts only. This does not permit stopping the source
@@ -432,6 +433,7 @@ impl SnapshotStore {
     /// # Errors
     /// Existing stages/bundles are never adopted or overwritten.
     pub fn begin(&self, directory_key: [u8; 32]) -> Result<SnapshotStage, RuntimeError> {
+        let start_epoch = bundle::BundleMeasurements::current_epoch(&self.verified_bundle)?;
         let stage_name = key_name("staging-", &directory_key);
         let final_name = key_name("capture-", &directory_key);
         match statat(
@@ -466,6 +468,7 @@ impl SnapshotStore {
             digest_scheme: self.digest_scheme,
             copied: Vec::new(),
             verified_bundle: Arc::clone(&self.verified_bundle),
+            start_epoch,
         })
     }
 }
@@ -929,7 +932,7 @@ impl SnapshotStage {
             self.directory_key,
             self.digest_scheme,
             files,
-            None,
+            Some(self.start_epoch),
         )?;
         Ok(PublishedSnapshotFiles {
             directory_key: self.directory_key,

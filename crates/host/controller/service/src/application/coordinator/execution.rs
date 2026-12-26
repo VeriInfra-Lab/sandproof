@@ -119,10 +119,16 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .sandbox_records()
             .iter()
             .filter_map(|(sandbox, record)| {
+                let is_reclaimed = reclaimed.contains(sandbox);
+                let is_pending_release = pending_release.contains(sandbox);
+                let is_cleanup = record.terminal
+                    || (matches!(record.phase, core::Phase::Paused)
+                        && is_reclaimed
+                        && is_pending_release);
                 (!inner.active_sandboxes.contains(sandbox)
-                    && (!reclaimed.contains(sandbox) || pending_release.contains(sandbox))
+                    && (!is_reclaimed || is_pending_release)
                     && record.phase != core::Phase::Running)
-                    .then_some((*sandbox, record.terminal))
+                    .then_some((*sandbox, is_cleanup))
             })
             .collect())
     }
@@ -635,7 +641,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
                 return Ok(false);
             }
             let known_exit = lease_sc
-                .is_none_or(|sc| crate::application::data_drain::lease_drained(sc, lease_unk));
+                .is_some_and(|sc| crate::application::data_drain::lease_drained(sc, lease_unk));
             (context, known_exit)
         };
         let (context, known_exit) = candidate;
@@ -832,7 +838,7 @@ pub(crate) fn permits_slot_release_drain(
     }
     let known_exit = match lease_strong_count {
         Some(sc) => crate::application::data_drain::lease_drained(sc, lease_unknown),
-        None => true,
+        None => false,
     };
     known_exit || host_routes_drained
 }

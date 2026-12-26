@@ -101,13 +101,15 @@ pub(crate) fn accepts_live_handoff_header(
 
 /// LRU verification cache epoch barrier: if a failure was recorded strictly after
 /// `start_epoch`, this stale open must not install its measurement into the cache.
+/// Un-epoched installs (`None`) may never overwrite a recorded failure barrier (`Some(_)`).
 pub(crate) fn cache_epoch_permits_install(
     start_epoch: Option<u64>,
     latest_failed_epoch: Option<u64>,
 ) -> bool {
     match (start_epoch, latest_failed_epoch) {
         (Some(start), Some(failed_at)) => failed_at <= start,
-        _ => true,
+        (None, Some(_)) => false,
+        (_, None) => true,
     }
 }
 
@@ -130,4 +132,19 @@ pub(crate) fn accepts_backing_memory_facts(
         && uid == required_user
         && gid == required_group
         && (mode & 0o7777) == 0o400
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cache_epoch_permits_install;
+
+    #[test]
+    fn cache_epoch_barrier_blocks_unepoched_and_stale_installs() {
+        assert!(!cache_epoch_permits_install(None, Some(1)));
+        assert!(!cache_epoch_permits_install(Some(1), Some(2)));
+        assert!(cache_epoch_permits_install(Some(2), Some(2)));
+        assert!(cache_epoch_permits_install(Some(3), Some(2)));
+        assert!(cache_epoch_permits_install(None, None));
+        assert!(cache_epoch_permits_install(Some(0), None));
+    }
 }
