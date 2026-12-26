@@ -468,31 +468,24 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
-            · simp [hv1]
-              exact ⟨v, rfl, by scalar_tac⟩
-            · simp [hv1]
-              intro hv1'; exact hv1 (by scalar_tac)
+            · simp [hv1]; scalar_tac
+            · simp [hv1]; scalar_tac
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
             · by_cases hle : fields.target_incarnation ≤ fields.source_incarnation <;>
-                (simp [hv1, hle]; exact ⟨v, rfl, by scalar_tac⟩)
-            · simp [hv1]
-              intro hv1'; exact hv1 (by scalar_tac)
+                (simp [hv1, hle]; scalar_tac)
+            · simp [hv1]; scalar_tac
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
-            · simp [hv1]
-              exact ⟨v, rfl, by scalar_tac⟩
-            · simp [hv1]
-              intro hv1'; exact hv1 (by scalar_tac)
+            · simp [hv1]; scalar_tac
+            · simp [hv1]; scalar_tac
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
-            · simp [hv1]
-              exact ⟨v, rfl, by scalar_tac⟩
-            · simp [hv1]
-              intro hv1'; exact hv1 (by scalar_tac)
+            · simp [hv1]; scalar_tac
+            · simp [hv1]; scalar_tac
     · have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
         simp [bne_iff_ne, hv]
       simp [hNe, hv]
@@ -544,9 +537,9 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
               · simp [hv1, hle]
                 exact ⟨by scalar_tac, by scalar_tac⟩
               · simp [hv1, hle]
-                intro _ hbad; exact hle (by scalar_tac)
+                scalar_tac
             · simp [hv1]
-              intro hv1' _; exact hv1 (by scalar_tac)
+              scalar_tac
           · simp
           · rename_i v; by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]
           · simp

@@ -1014,6 +1014,7 @@ theorem cross_service_resume_observation_convergence_ok :
     rw [hOp] at hTgt
     have hRoute := (decide_reconcile_target_routing_ok st.record_ok st.record_matches
       st.record_current .Resume st.is_resumed_exec).2 hOk hMatch hCur
+    dsimp only [svcReconcileTarget] at hTgt
     refine ⟨fun hRes => ?_, fun hNotRes => ?_⟩
     · have hEq := hRoute.2.2.2.1 hRes (Or.inr (Or.inr rfl))
       rw [hTgt, ok.injEq] at hEq
@@ -1198,6 +1199,7 @@ theorem cross_service_terminal_observation_convergence_ok :
        st.matches_request = true ∧ st.is_cleaned = true) := by
     have hSpec := decide_reconcile_terminal_observation_iff_ok
       (st.host_ok && targetIsTerminal target) (termMatchesRequest st target) st.is_cleaned
+    dsimp only [svcReconcileTermObs] at hObs
     rw [hObs, ok.injEq] at hSpec
     rw [hSpec]
     constructor
@@ -1216,6 +1218,7 @@ theorem cross_service_terminal_observation_convergence_ok :
        st.host_confirm_matches = true ∧ st.confirm_saved = .Ok) := by
     have hSpec := (decide_reconcile_terminal_confirm_iff_ok (termConfirmObserveSaved st obsDec)
       st.host_confirm_ok st.host_confirm_matches st.confirm_saved).1
+    dsimp only [svcReconcileTermConf] at hConf
     rw [hConf, ok.injEq] at hSpec
     rw [hSpec]
     constructor

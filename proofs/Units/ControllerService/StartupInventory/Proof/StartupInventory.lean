@@ -880,7 +880,7 @@ theorem audit_observed_slot_state_exhaustive_ok :
         have hhpF : ¬input.helper_pending = true ↔ input.helper_pending = false := by
           cases input.helper_pending <;> simp
         simp only [isLiveB_eq_true, ok.injEq, h2, hne2, hne3, hne4,
-          not_false_eq_true, true_and, false_iff, iff_false] at htail ⊢
+          not_false_eq_true, true_and, false_iff] at htail ⊢
         rcases htail with ⟨hvm1, hvm2, hnet1, hnet2, hhpA, hdes, hacc⟩
         have hc3 : ¬(¬input.helper_pending = true ∧
             ((input.claim_present = true ∧ input.process_state = ObservedProcessState.Absent ∧
@@ -926,7 +926,7 @@ theorem audit_observed_slot_state_exhaustive_ok :
             rcases hdes.mp h with ⟨hf, h1, h2', h3', h4', h5⟩
             have hnt : ¬input.helper_pending = true := by simp [hf]
             have hc3' := hc3; have hc4' := hc4
-            simp only [hnt, not_false_eq_true, true_and] at hc3' hc4'
+            simp only [hnt, Bool.false_eq_true, not_false_eq_true, true_and] at hc3' hc4'
             exact ⟨hnt, hc3', hc4', h1, h2', h3', h4', h5⟩
           · rintro ⟨hnt, _, _, h1, h2', h3', h4', h5⟩
             exact hdes.mpr ⟨hhpF.mp hnt, h1, h2', h3', h4', h5⟩
@@ -935,7 +935,7 @@ theorem audit_observed_slot_state_exhaustive_ok :
             rcases hacc.mp h with ⟨hf, h1, h2', h3', h4', h5⟩
             have hnt : ¬input.helper_pending = true := by simp [hf]
             have hc3' := hc3; have hc4' := hc4
-            simp only [hnt, not_false_eq_true, true_and] at hc3' hc4'
+            simp only [hnt, Bool.false_eq_true, not_false_eq_true, true_and] at hc3' hc4'
             exact ⟨hnt, hc3', hc4', h1, h2', h3', h4', h5⟩
           · rintro ⟨hnt, _, _, h1, h2', h3', h4', h5⟩
             exact hacc.mpr ⟨hhpF.mp hnt, h1, h2', h3', h4', h5⟩

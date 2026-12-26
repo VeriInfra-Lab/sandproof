@@ -191,7 +191,7 @@ private theorem handle_resume_err_after_record
               · simp only [Bool.false_eq_true, ↓reduceIte] at h7
                 have he := core.result.Result.Err.inj (Result.ok_injective h7)
                 subst he
-                exact Or.inr (Or.inr (Or.inr ⟨fun hc => nomatch hc, fun hc => nomatch hc, fun hc => nomatch hc⟩))
+                exact Or.inr (Or.inr (Or.inr (by simp)))
               · simp only [↓reduceIte] at h7
                 rcases bind_eq_ok h7 with ⟨bRel, _, h8⟩
                 cases bRel
@@ -199,7 +199,10 @@ private theorem handle_resume_err_after_record
                   split_ifs at h8
                   · have he := core.result.Result.Err.inj (Result.ok_injective h8)
                     subst he
-                    exact Or.inr (Or.inr (Or.inr ⟨fun hc => nomatch hc, fun hc => nomatch hc, fun hc => nomatch hc⟩))
+                    exact Or.inr (Or.inr (Or.inr (by simp)))
+                  · have he := core.result.Result.Err.inj (Result.ok_injective h8)
+                    subst he
+                    exact Or.inr (Or.inr (Or.inr (by simp)))
                   · rcases bind_eq_ok h8 with ⟨_, _, h9⟩
                     rcases bind_eq_ok h9 with ⟨_, _, h10⟩
                     rcases bind_eq_ok h10 with ⟨_, _, h11⟩
@@ -207,15 +210,15 @@ private theorem handle_resume_err_after_record
                 · simp only [↓reduceIte] at h8
                   have he := core.result.Result.Err.inj (Result.ok_injective h8)
                   subst he
-                  exact Or.inr (Or.inr (Or.inr ⟨fun hc => nomatch hc, fun hc => nomatch hc, fun hc => nomatch hc⟩))
+                  exact Or.inr (Or.inr (Or.inr (by simp)))
             · simp only [↓reduceIte] at h6
               have he := core.result.Result.Err.inj (Result.ok_injective h6)
               subst he
-              exact Or.inr (Or.inr (Or.inr ⟨fun hc => nomatch hc, fun hc => nomatch hc, fun hc => nomatch hc⟩))
+              exact Or.inr (Or.inr (Or.inr (by simp)))
           · simp only [↓reduceIte] at h5
             have he := core.result.Result.Err.inj (Result.ok_injective h5)
             subst he
-            exact Or.inr (Or.inr (Or.inr ⟨fun hc => by cases hc, fun hc => by cases hc, fun hc => by cases hc⟩))
+            exact Or.inr (Or.inr (Or.inr (by simp)))
     · simp only [hTerm, ↓reduceIte] at h2
       have he := core.result.Result.Err.inj (Result.ok_injective h2)
       exact Or.inr (Or.inl ⟨hPaused, hTerm, he.symm⟩)
