@@ -27,7 +27,7 @@ from .ops import (
     run_doctor,
     up_deployment,
 )
-from .protocol import VeriNestError
+from .protocol import PromoteDiffManifest, VeriNestError
 
 
 def _parse_kv_pairs(items: list[str] | None, *, flag: str) -> dict[str, str]:
@@ -308,6 +308,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--order", choices=("asc", "desc"), default=None)
     p_ls.add_argument("--json", action="store_true", dest="cmd_json")
 
+    p_promote = sub.add_parser("promote", help="Promote a Mode 2 branch/snapshot into a Mode 1 sandbox")
+    p_promote.add_argument("sandbox_id")
+    p_promote.add_argument("--winner-branch-id", type=int, required=True)
+    p_promote.add_argument("--winner-snapshot-id", type=int, required=True)
+    p_promote.add_argument("--expected-version", type=int, default=None)
+    p_promote.add_argument("--diff-file", type=Path, default=None, help="JSON file containing a PromoteDiffManifest")
+    p_promote.add_argument("--window", type=int, default=None)
+    p_promote.add_argument("--sequence", type=int, default=None)
+    p_promote.add_argument("--json", action="store_true", dest="cmd_json")
+
     # --- MCP server subcommand ---
     p_mcp = sub.add_parser("mcp", help="Run native JSON-RPC 2.0 stdio MCP server")
     _add_data_dir_arg(p_mcp)
@@ -538,6 +548,33 @@ def main(argv: list[str] | None = None) -> int:
                             f"{item.sandbox_id}\t{item.state}\t{item.template_id}\t"
                             f"{item.cpu_count}c/{item.memory_mb}MiB\tstarted={item.started_at}"
                         )
+            return 0
+
+        if cmd == "promote":
+            diff_manifest: PromoteDiffManifest | None = None
+            if args.diff_file is not None:
+                raw_manifest = json.loads(args.diff_file.read_text(encoding="utf-8"))
+                diff_manifest = PromoteDiffManifest.from_dict(raw_manifest)
+            deployment: str | None = None
+            owner: str | None = None
+            expected_version = args.expected_version
+            if expected_version is None:
+                status_view = client.status(args.sandbox_id)
+                expected_version = status_view.current_version
+                deployment = status_view.operation.deployment
+                owner = status_view.operation.owner
+            view = client.promote(
+                args.sandbox_id,
+                winner_branch_id=args.winner_branch_id,
+                winner_snapshot_id=args.winner_snapshot_id,
+                expected_accepted_version=expected_version,
+                diff_manifest=diff_manifest,
+                window=args.window,
+                sequence=args.sequence,
+                deployment=deployment,
+                owner=owner,
+            )
+            _emit(view.to_dict(), as_json=as_json)
             return 0
 
         parser.error(f"unhandled command: {cmd}")

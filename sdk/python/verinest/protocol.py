@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass, field
+import hashlib
 import json
 import random
 import struct
@@ -19,6 +20,11 @@ T = TypeVar("T")
 LIFECYCLE_PREFIX = "/sandproof/lifecycle"
 READYZ_PATH = "/sandproof/readyz"
 CHECKPOINT_PROTOCOL_VERSION = 1
+
+PROMOTE_DIFF_FORMAT_VERSION = 1
+MAX_PROMOTE_DIFF_BYTES = 4 * 1024 * 1024
+MAX_PROMOTE_DIFF_ENTRIES = 4096
+PROMOTE_DIFF_HASH_DOMAIN = b"VERINEST_PROMOTE_DIFF_V1\0"
 
 # Connect streaming envelope flags
 CONNECT_FLAG_DATA = 0x00
@@ -371,6 +377,329 @@ class SessionStatus:
             "phase": self.phase,
             "unload_outcome": self.unload_outcome,
             "create_refusal": self.create_refusal,
+        }
+
+
+def _parse_u8_array(raw: Any, *, field_name: str, expected_len: int | None = None) -> bytes:
+    if not isinstance(raw, list):
+        raise ValueError(f"{field_name} must be a list of byte integers")
+    if expected_len is not None and len(raw) != expected_len:
+        raise ValueError(f"{field_name} must contain {expected_len} bytes, got {len(raw)}")
+    out = bytearray()
+    for item in raw:
+        if isinstance(item, bool) or not isinstance(item, int) or not (0 <= item <= 255):
+            raise ValueError(f"{field_name} element must be an integer in 0..=255")
+        out.append(item)
+    return bytes(out)
+
+
+def _require_u32(raw: Any, *, field_name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int) or not (0 <= raw <= 0xFFFFFFFF):
+        raise ValueError(f"{field_name} must be a 32-bit unsigned integer")
+    return raw
+
+
+def _require_nonneg_int(val: Any, name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return val
+
+
+def _require_bool(val: Any, name: str) -> bool:
+    if not isinstance(val, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return val
+
+
+@dataclass(frozen=True)
+class PromoteDiffOp:
+    """Single filesystem diff entry in a Mode 2 -> Mode 1 :class:`PromoteDiffManifest`."""
+
+    op: str
+    path: str
+    mode: int | None = None
+    sha256: bytes | None = None
+    bytes: bytes = b""
+
+    @classmethod
+    def upsert_file(cls, path: str, content: bytes, *, mode: int = 0o644) -> PromoteDiffOp:
+        if not isinstance(path, str):
+            raise ValueError("path must be a string")
+        raw = bytes(content)
+        return cls(
+            op="upsert_file",
+            path=path,
+            mode=_require_u32(mode, field_name="mode"),
+            sha256=hashlib.sha256(raw).digest(),
+            bytes=raw,
+        )
+
+    @classmethod
+    def create_dir(cls, path: str, *, mode: int = 0o755) -> PromoteDiffOp:
+        if not isinstance(path, str):
+            raise ValueError("path must be a string")
+        return cls(
+            op="create_dir",
+            path=path,
+            mode=_require_u32(mode, field_name="mode"),
+            sha256=None,
+            bytes=b"",
+        )
+
+    @classmethod
+    def delete_path(cls, path: str) -> PromoteDiffOp:
+        if not isinstance(path, str):
+            raise ValueError("path must be a string")
+        return cls(
+            op="delete_path",
+            path=path,
+            mode=None,
+            sha256=None,
+            bytes=b"",
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        if self.op == "upsert_file":
+            if self.mode is None or self.sha256 is None or len(self.sha256) != 32:
+                raise ValueError("upsert_file requires mode and 32-byte sha256")
+            return {
+                "op": "upsert_file",
+                "path": self.path,
+                "mode": _require_u32(self.mode, field_name="mode"),
+                "sha256": list(self.sha256),
+                "bytes": list(self.bytes),
+            }
+        if self.op == "create_dir":
+            if self.mode is None:
+                raise ValueError("create_dir requires mode")
+            return {
+                "op": "create_dir",
+                "path": self.path,
+                "mode": _require_u32(self.mode, field_name="mode"),
+            }
+        if self.op == "delete_path":
+            return {
+                "op": "delete_path",
+                "path": self.path,
+            }
+        raise ValueError(f"unknown PromoteDiffOp kind: {self.op!r}")
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PromoteDiffOp:
+        if not isinstance(data, dict):
+            raise VeriNestProtocolError("PromoteDiffOp must be a JSON object", body=data)
+        try:
+            op = data["op"]
+            path = data["path"]
+            if not isinstance(path, str):
+                raise ValueError("path must be a string")
+            if op == "upsert_file":
+                extra = set(data.keys()) - {"op", "path", "mode", "sha256", "bytes"}
+                if extra:
+                    raise ValueError(f"unexpected fields in upsert_file: {sorted(extra)}")
+                return cls(
+                    op="upsert_file",
+                    path=path,
+                    mode=_require_u32(data["mode"], field_name="mode"),
+                    sha256=_parse_u8_array(data["sha256"], field_name="sha256", expected_len=32),
+                    bytes=_parse_u8_array(data["bytes"], field_name="bytes"),
+                )
+            if op == "create_dir":
+                extra = set(data.keys()) - {"op", "path", "mode"}
+                if extra:
+                    raise ValueError(f"unexpected fields in create_dir: {sorted(extra)}")
+                return cls(
+                    op="create_dir",
+                    path=path,
+                    mode=_require_u32(data["mode"], field_name="mode"),
+                )
+            if op == "delete_path":
+                extra = set(data.keys()) - {"op", "path"}
+                if extra:
+                    raise ValueError(f"unexpected fields in delete_path: {sorted(extra)}")
+                return cls(op="delete_path", path=path)
+            raise ValueError(f"unknown PromoteDiffOp op {op!r}")
+        except (KeyError, TypeError, ValueError) as exc:
+            raise VeriNestProtocolError(f"malformed PromoteDiffOp: {exc}", body=data) from exc
+
+
+@dataclass(frozen=True)
+class PromoteDiffManifest:
+    """Canonical workspace diff manifest matching ``sandproof_protocol::lifecycle::PromoteDiffManifest``."""
+
+    format_version: int = PROMOTE_DIFF_FORMAT_VERSION
+    ops: list[PromoteDiffOp] = field(default_factory=list)
+
+    def canonical_bytes(self) -> bytes:
+        out = bytearray(PROMOTE_DIFF_HASH_DOMAIN)
+        out.extend(struct.pack(">Q", len(self.ops)))
+        for op in self.ops:
+            path_utf8 = op.path.encode("utf-8")
+            if op.op == "upsert_file":
+                if op.mode is None or op.sha256 is None or len(op.sha256) != 32:
+                    raise ValueError("upsert_file requires mode and 32-byte sha256")
+                out.append(0x01)
+                out.extend(struct.pack(">Q", len(path_utf8)))
+                out.extend(path_utf8)
+                out.extend(struct.pack(">I", _require_u32(op.mode, field_name="mode")))
+                out.extend(op.sha256)
+                out.extend(struct.pack(">Q", len(op.bytes)))
+                out.extend(op.bytes)
+            elif op.op == "create_dir":
+                if op.mode is None:
+                    raise ValueError("create_dir requires mode")
+                out.append(0x02)
+                out.extend(struct.pack(">Q", len(path_utf8)))
+                out.extend(path_utf8)
+                out.extend(struct.pack(">I", _require_u32(op.mode, field_name="mode")))
+            elif op.op == "delete_path":
+                out.append(0x03)
+                out.extend(struct.pack(">Q", len(path_utf8)))
+                out.extend(path_utf8)
+            else:
+                raise ValueError(f"unknown PromoteDiffOp kind: {op.op!r}")
+        return bytes(out)
+
+    def diff_digest(self) -> list[int]:
+        return list(hashlib.sha256(self.canonical_bytes()).digest())
+
+    def diff_digest_hex(self) -> str:
+        return hashlib.sha256(self.canonical_bytes()).hexdigest()
+
+    def diff_bytes(self) -> int:
+        return sum(len(op.bytes) for op in self.ops if op.op == "upsert_file")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "format_version": _require_nonneg_int(self.format_version, "format_version"),
+            "ops": [op.to_dict() for op in self.ops],
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PromoteDiffManifest:
+        if not isinstance(data, dict):
+            raise VeriNestProtocolError("PromoteDiffManifest must be a JSON object", body=data)
+        try:
+            extra = set(data.keys()) - {"format_version", "ops"}
+            if extra:
+                raise ValueError(f"unexpected fields in PromoteDiffManifest: {sorted(extra)}")
+            fmt = _require_nonneg_int(data["format_version"], "format_version")
+            if fmt < 1 or fmt > 65535:
+                raise ValueError("format_version must be in 1..=65535")
+            raw_ops = data["ops"]
+            if not isinstance(raw_ops, list):
+                raise ValueError("ops must be a list")
+            ops = [
+                item if isinstance(item, PromoteDiffOp) else PromoteDiffOp.from_dict(item)
+                for item in raw_ops
+            ]
+            return cls(format_version=fmt, ops=ops)
+        except VeriNestProtocolError:
+            raise
+        except (KeyError, TypeError, ValueError) as exc:
+            raise VeriNestProtocolError(f"malformed PromoteDiffManifest: {exc}", body=data) from exc
+
+
+_PROMOTE_VIEW_ALLOWED_KEYS = frozenset(
+    {
+        "session",
+        "promote_key",
+        "key",
+        "state",
+        "winner_branch_id",
+        "winner_snapshot_id",
+        "mode1_commit_version",
+        "winner_pinned_mode2",
+        "mode1_durable",
+        "diff_digest",
+        "diff_bytes",
+        "diff_applied",
+    }
+)
+
+
+@dataclass(frozen=True)
+class PromoteView:
+    """Response matching Rust ``PublicPromoteView``."""
+
+    session: str
+    promote_key: str
+    key: OperationKey
+    state: str
+    winner_branch_id: int
+    winner_snapshot_id: int
+    mode1_commit_version: int
+    winner_pinned_mode2: bool
+    mode1_durable: bool
+    diff_digest: list[int] | None = None
+    diff_bytes: int = 0
+    diff_applied: bool = False
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> PromoteView:
+        if not isinstance(data, dict):
+            raise VeriNestProtocolError("PublicPromoteView must be a JSON object", body=data)
+        try:
+            extra = set(data.keys()) - _PROMOTE_VIEW_ALLOWED_KEYS
+            if extra:
+                raise ValueError(f"unexpected fields in PublicPromoteView: {sorted(extra)}")
+            raw_key = data["key"]
+            if not isinstance(raw_key, dict):
+                raise ValueError("key must be a JSON object")
+            key_extra = set(raw_key.keys()) - {"deployment", "owner", "window", "sequence"}
+            if key_extra:
+                raise ValueError(f"unexpected fields in key: {sorted(key_extra)}")
+            key = OperationKey(
+                deployment=str(raw_key["deployment"]),
+                owner=str(raw_key["owner"]),
+                window=_require_nonneg_int(raw_key["window"], "key.window"),
+                sequence=_require_nonneg_int(raw_key["sequence"], "key.sequence"),
+            )
+            raw_digest = data.get("diff_digest")
+            diff_digest = (
+                None
+                if raw_digest is None
+                else list(_parse_u8_array(raw_digest, field_name="diff_digest", expected_len=32))
+            )
+            return cls(
+                session=str(data["session"]),
+                promote_key=str(data["promote_key"]),
+                key=key,
+                state=str(data["state"]),
+                winner_branch_id=_require_nonneg_int(
+                    data["winner_branch_id"], "winner_branch_id"
+                ),
+                winner_snapshot_id=_require_nonneg_int(
+                    data["winner_snapshot_id"], "winner_snapshot_id"
+                ),
+                mode1_commit_version=_require_nonneg_int(
+                    data["mode1_commit_version"], "mode1_commit_version"
+                ),
+                winner_pinned_mode2=_require_bool(
+                    data["winner_pinned_mode2"], "winner_pinned_mode2"
+                ),
+                mode1_durable=_require_bool(data["mode1_durable"], "mode1_durable"),
+                diff_digest=diff_digest,
+                diff_bytes=_require_nonneg_int(data.get("diff_bytes", 0), "diff_bytes"),
+                diff_applied=_require_bool(data.get("diff_applied", False), "diff_applied"),
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise VeriNestProtocolError(f"malformed PublicPromoteView: {exc}", body=data) from exc
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "session": self.session,
+            "promote_key": self.promote_key,
+            "key": self.key.to_dict(),
+            "state": self.state,
+            "winner_branch_id": self.winner_branch_id,
+            "winner_snapshot_id": self.winner_snapshot_id,
+            "mode1_commit_version": self.mode1_commit_version,
+            "winner_pinned_mode2": self.winner_pinned_mode2,
+            "mode1_durable": self.mode1_durable,
+            "diff_digest": list(self.diff_digest) if self.diff_digest is not None else None,
+            "diff_bytes": self.diff_bytes,
+            "diff_applied": self.diff_applied,
         }
 
 

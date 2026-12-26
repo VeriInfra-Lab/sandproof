@@ -23,6 +23,8 @@ from .protocol import (
     ExecResult,
     HttpTransport,
     OperationKey,
+    PromoteDiffManifest,
+    PromoteView,
     PublicAcceptance,
     ReadyStatus,
     RetryConfig,
@@ -375,6 +377,41 @@ class Sandbox:
         if not batch.branches:
             raise VeriNestProtocolError("branch batch returned no branches")
         return batch.branches[0]
+
+    def promote(
+        self,
+        *,
+        winner_branch_id: int,
+        winner_snapshot_id: int,
+        diff_manifest: PromoteDiffManifest | None = None,
+        expected_accepted_version: int | None = None,
+        window: int | None = None,
+        sequence: int | None = None,
+        timeout: float | None = None,
+    ) -> PromoteView:
+        """Mode 2 -> Mode 1: durably promote a winning branch/snapshot into this sandbox."""
+        version = (
+            int(expected_accepted_version)
+            if expected_accepted_version is not None
+            else self.status().current_version
+        )
+        view = self.client.promote(
+            self.sandbox_id,
+            winner_branch_id=winner_branch_id,
+            winner_snapshot_id=winner_snapshot_id,
+            expected_accepted_version=version,
+            diff_manifest=diff_manifest,
+            window=window,
+            sequence=sequence,
+            timeout=timeout,
+        )
+        if view.state == "settled":
+            self.phase = "unloaded"
+            self.envd_access_token = None
+            self.current_version = view.mode1_commit_version
+        elif view.state == "mode1_committed" and view.mode1_commit_version > 0:
+            self.current_version = view.mode1_commit_version
+        return view
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1625,3 +1662,98 @@ class VeriNestClient:
             expected_completion="deleted",
             poll_timeout=poll_timeout,
         )
+
+    def promote(
+        self,
+        session_id: str,
+        *,
+        winner_branch_id: int,
+        winner_snapshot_id: int,
+        expected_accepted_version: int,
+        diff_manifest: PromoteDiffManifest | None = None,
+        diff_digest: list[int] | None = None,
+        diff_bytes: int | None = None,
+        window: int | None = None,
+        sequence: int | None = None,
+        deployment: str | None = None,
+        owner: str | None = None,
+        timeout: float | None = None,
+    ) -> PromoteView:
+        """Mode 2 -> Mode 1: promote a winning branch/snapshot via ``POST /sandproof/lifecycle/sessions/{session}/promote``."""
+        seg = _path_segment(session_id, "session_id")
+        if (window is None) != (sequence is None):
+            raise ValueError("window and sequence must both be provided or both omitted")
+
+        if deployment is None or owner is None:
+            status_view = self.status(session_id)
+            if deployment is None:
+                deployment = status_view.operation.deployment
+            if owner is None:
+                owner = status_view.operation.owner
+
+        if window is None or sequence is None:
+            resolved_window, resolved_sequence = self._allocate_key()
+        else:
+            resolved_window = int(window)
+            resolved_sequence = int(sequence)
+
+        if diff_manifest is not None:
+            resolved_digest = (
+                list(diff_digest) if diff_digest is not None else diff_manifest.diff_digest()
+            )
+            resolved_bytes = (
+                int(diff_bytes) if diff_bytes is not None else diff_manifest.diff_bytes()
+            )
+        elif diff_digest is not None:
+            resolved_digest = list(diff_digest)
+            resolved_bytes = 0 if diff_bytes is None else int(diff_bytes)
+        else:
+            empty_manifest = PromoteDiffManifest()
+            resolved_digest = empty_manifest.diff_digest()
+            resolved_bytes = 0 if diff_bytes is None else int(diff_bytes)
+
+        if len(resolved_digest) != 32 or any(
+            isinstance(b, bool) or not isinstance(b, int) or not (0 <= b <= 255)
+            for b in resolved_digest
+        ):
+            raise ValueError("diff_digest must be a 32-element list of byte integers")
+
+        payload: dict[str, Any] = {
+            "key": {
+                "deployment": deployment,
+                "owner": owner,
+                "window": resolved_window,
+                "sequence": resolved_sequence,
+            },
+            "winner_branch_id": int(winner_branch_id),
+            "winner_snapshot_id": int(winner_snapshot_id),
+            "expected_accepted_version": int(expected_accepted_version),
+            "diff_digest": resolved_digest,
+            "diff_bytes": resolved_bytes,
+        }
+        if diff_manifest is not None:
+            payload["diff_manifest"] = diff_manifest.to_dict()
+
+        _, _, data = self.transport.request_json(
+            "POST",
+            f"{LIFECYCLE_PREFIX}/sessions/{seg}/promote",
+            headers=self._mgmt_headers(),
+            json_body=payload,
+            idempotent=True,
+            expected_statuses=(202,),
+            timeout=timeout,
+        )
+        return PromoteView.from_dict(data)
+
+    def query_promote(self, session_id: str, promote_key: str) -> PromoteView:
+        """Query promote state via ``GET /sandproof/lifecycle/sessions/{session}/promote/{promote_key}``."""
+        seg = _path_segment(session_id, "session_id")
+        key_seg = _path_segment(promote_key, "promote_key")
+        _, _, data = self.transport.request_json(
+            "GET",
+            f"{LIFECYCLE_PREFIX}/sessions/{seg}/promote/{key_seg}",
+            headers=self._mgmt_headers(),
+            idempotent=True,
+            expected_statuses=(200,),
+        )
+        return PromoteView.from_dict(data)

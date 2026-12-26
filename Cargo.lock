@@ -950,6 +950,7 @@ version = "0.1.0"
 dependencies = [
  "rustix",
  "sandbox-controller-core",
+ "sandproof-protocol",
  "serde",
  "serde_json",
  "sha2",
@@ -1069,6 +1070,7 @@ dependencies = [
  "getrandom 0.3.4",
  "rusqlite",
  "sandbox-controller-core",
+ "sandbox-runtime",
  "sandproof-protocol",
  "serde",
  "serde_json",
@@ -1133,6 +1135,7 @@ dependencies = [
  "hyper-util",
  "sandproof-guest-core",
  "sandproof-guest-runtime",
+ "sandproof-protocol",
  "serde",
  "serde_json",
  "sha2",

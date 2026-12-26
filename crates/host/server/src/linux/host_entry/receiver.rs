@@ -479,6 +479,22 @@ impl LifecycleReceiver for RegisteredHost {
             .observe_checkpoint_create(request, context)
             .await
     }
+    async fn promote_lifecycle(
+        &self,
+        call: sandproof_internal::promote::HostPromoteCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<sandproof_internal::promote::HostPromoteReply, ReceiveError> {
+        self.facade
+            .drive_promote(call, context, sandproof_node::promote_fault_point)
+            .await
+    }
+    async fn query_promote(
+        &self,
+        query: sandproof_internal::promote::HostPromoteQuery,
+        context: AuthenticatedCenterContext,
+    ) -> Result<sandproof_internal::promote::HostPromoteReply, ReceiveError> {
+        self.facade.query_promote(query, context).await
+    }
 }
 impl DataReceiver for RegisteredHost {
     async fn receive_restored_data(

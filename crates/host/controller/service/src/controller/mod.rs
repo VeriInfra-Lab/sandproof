@@ -43,7 +43,7 @@ pub use lifecycle_inbox::{
 };
 mod private_build;
 mod promote_journal;
-pub use promote_journal::PromoteJournalError;
+pub use promote_journal::{PromoteBindingMetadata, PromoteJournalError};
 mod registry;
 mod storage;
 mod transaction;

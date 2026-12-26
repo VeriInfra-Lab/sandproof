@@ -20,6 +20,7 @@ mod lifecycle_continued;
 mod lifecycle_dispatch;
 mod lifecycle_frozen;
 mod lifecycle_policy;
+mod lifecycle_promote;
 mod lifecycle_resume;
 mod private_gate;
 mod projection;

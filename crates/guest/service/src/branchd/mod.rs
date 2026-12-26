@@ -20,6 +20,7 @@ use crate::listener;
 
 pub mod control;
 pub mod http_plane;
+pub mod promote_diff;
 pub mod registry;
 
 #[cfg(test)]

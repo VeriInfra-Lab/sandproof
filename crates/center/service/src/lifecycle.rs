@@ -556,6 +556,24 @@ impl<H: HostPort, T: TemplateProvider> LifecyclePort for CenterPort<SharedBusine
         self.application()
             .resume_lifecycle(owner, &session, &request)
     }
+    fn promote_lifecycle(
+        &self,
+        owner: &str,
+        session: SessionId,
+        request: sandproof_protocol::lifecycle::PublicPromoteRequest,
+    ) -> Result<sandproof_protocol::lifecycle::PublicPromoteView, PortError> {
+        self.application()
+            .promote_lifecycle(owner, &session, &request)
+    }
+    fn query_promote(
+        &self,
+        owner: &str,
+        session: SessionId,
+        promote_key: String,
+    ) -> Result<sandproof_protocol::lifecycle::PublicPromoteView, PortError> {
+        self.application()
+            .query_promote(owner, &session, &promote_key)
+    }
 }
 
 fn acceptance(intent: AcceptedLifecycleIntent) -> PublicAcceptance {

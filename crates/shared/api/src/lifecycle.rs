@@ -11,8 +11,9 @@ use axum::{
     routing::{get, post},
 };
 use sandproof_protocol::lifecycle::{
-    PublicAcceptance, PublicCreateRequest, PublicDestroyRequest, PublicRequestWindow,
-    PublicResumeRequest, PublicSessionView, PublicUnloadRequest, SessionId,
+    PROMOTE_BODY_BYTES, PublicAcceptance, PublicCreateRequest, PublicDestroyRequest,
+    PublicPromoteRequest, PublicPromoteView, PublicRequestWindow, PublicResumeRequest,
+    PublicSessionView, PublicUnloadRequest, SessionId, valid_promote_key_for_session,
 };
 use std::sync::Arc;
 #[cfg(test)]
@@ -60,6 +61,26 @@ pub trait LifecyclePort: Send + Sync + 'static {
         owner: &str,
         session: SessionId,
     ) -> Result<PublicSessionView, PortError>;
+    /// # Errors
+    /// Promotes a Mode 2 winner into a live Mode 1 session and settles durably.
+    fn promote_lifecycle(
+        &self,
+        _owner: &str,
+        _session: SessionId,
+        _request: PublicPromoteRequest,
+    ) -> Result<PublicPromoteView, PortError> {
+        Err(PortError::NotFound)
+    }
+    /// # Errors
+    /// Missing/foreign sessions or malformed promote keys return `NotFound`.
+    fn query_promote(
+        &self,
+        _owner: &str,
+        _session: SessionId,
+        _promote_key: String,
+    ) -> Result<PublicPromoteView, PortError> {
+        Err(PortError::NotFound)
+    }
 }
 
 /// Construct the current management entry with the original shared budgets.
@@ -76,7 +97,7 @@ pub fn router_with_admission<P: LifecyclePort>(
         authentication: Authentication::Public(credentials.into()),
         admission,
     };
-    Ok(Router::new()
+    let standard_routes = Router::new()
         .route(
             "/sandproof/lifecycle/request-window",
             get(request_window::<P>),
@@ -95,8 +116,18 @@ pub fn router_with_admission<P: LifecyclePort>(
             "/sandproof/lifecycle/sessions/{session}/destroy",
             post(destroy::<P>),
         )
-        .layer(DefaultBodyLimit::max(MAX_JSON_BYTES))
-        .with_state(state))
+        .route(
+            "/sandproof/lifecycle/sessions/{session}/promote/{promote_key}",
+            get(query_promote::<P>),
+        )
+        .layer(DefaultBodyLimit::max(MAX_JSON_BYTES));
+    let promote_route = Router::new()
+        .route(
+            "/sandproof/lifecycle/sessions/{session}/promote",
+            post(promote::<P>),
+        )
+        .layer(DefaultBodyLimit::max(PROMOTE_BODY_BYTES));
+    Ok(standard_routes.merge(promote_route).with_state(state))
 }
 
 async fn request_window<P: LifecyclePort>(
@@ -185,4 +216,37 @@ async fn destroy<P: LifecyclePort>(
     })
     .await?;
     Ok((StatusCode::ACCEPTED, Json(result)))
+}
+
+async fn promote<P: LifecyclePort>(
+    State(state): State<ApiState<P>>,
+    headers: HeaderMap,
+    Path(session): Path<String>,
+    request: Result<Json<PublicPromoteRequest>, JsonRejection>,
+) -> Result<(StatusCode, Json<PublicPromoteView>), ApiFailure> {
+    let owner = authenticate(&state, &headers)?;
+    let session = SessionId::try_from(session.as_str()).map_err(|_| PortError::NotFound)?;
+    let Json(request) = request.map_err(|_| ApiFailure::BadRequest)?;
+    let result = blocking(state.admission, RequestClass::Ordinary, move || {
+        state.port.promote_lifecycle(&owner, session, request)
+    })
+    .await?;
+    Ok((StatusCode::ACCEPTED, Json(result)))
+}
+
+async fn query_promote<P: LifecyclePort>(
+    State(state): State<ApiState<P>>,
+    headers: HeaderMap,
+    Path((session, promote_key)): Path<(String, String)>,
+) -> Result<Json<PublicPromoteView>, ApiFailure> {
+    let owner = authenticate(&state, &headers)?;
+    let session = SessionId::try_from(session.as_str()).map_err(|_| PortError::NotFound)?;
+    if !valid_promote_key_for_session(&session, &promote_key) {
+        return Err(PortError::NotFound.into());
+    }
+    blocking(state.admission, RequestClass::Ordinary, move || {
+        state.port.query_promote(&owner, session, promote_key)
+    })
+    .await
+    .map(Json)
 }

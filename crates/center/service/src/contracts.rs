@@ -344,6 +344,26 @@ pub trait HostPort: Send + Sync + 'static {
     ) -> Result<sandproof_protocol::lifecycle::RecordedLifecycleIntent, PortError> {
         Err(PortError::Busy)
     }
+
+    /// # Errors
+    /// Drive one Mode 2 -> Mode 1 winner promote phase on the hosting node.
+    fn promote_lifecycle(
+        &self,
+        _call: &sandproof_internal::promote::HostPromoteCall,
+        _deadline: Duration,
+    ) -> Result<sandproof_internal::promote::HostPromoteReply, PortError> {
+        Err(PortError::OutcomeUnknown)
+    }
+
+    /// # Errors
+    /// Query durable promote state from the hosting node's `SQLite` WAL.
+    fn query_promote(
+        &self,
+        _query: &sandproof_internal::promote::HostPromoteQuery,
+        _deadline: Duration,
+    ) -> Result<sandproof_internal::promote::HostPromoteReply, PortError> {
+        Err(PortError::Busy)
+    }
 }
 
 /// The production business authority owns the coupled lifecycle/metadata view.

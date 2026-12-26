@@ -49,3 +49,6 @@ mod snapshot_policy;
 mod material_project;
 #[cfg(target_os = "linux")]
 pub use material_project::{MaterialProjectSettings, ProjectTool};
+
+#[cfg(target_os = "linux")]
+pub mod promote_diff;

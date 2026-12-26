@@ -54,6 +54,31 @@ impl<H: ControllerHost + Send + 'static> HostFacade<H> {
     pub fn lifecycle(&self) -> HostLifecycle<H> {
         self.lifecycle.clone()
     }
+
+    /// Drive one Mode 2 -> Mode 1 promote phase using the shared gateway and work gate.
+    /// # Errors
+    /// Rejects invalid signatures, conflicting states, invalid manifests, or unavailable guest/WAL.
+    pub async fn drive_promote(
+        &self,
+        call: sandproof_internal::promote::HostPromoteCall,
+        context: AuthenticatedCenterContext,
+        fault_hook: impl Fn(&str) + Send + 'static,
+    ) -> Result<sandproof_internal::promote::HostPromoteReply, ReceiveError> {
+        self.lifecycle
+            .drive_promote(Arc::clone(&self.gateway), call, context, fault_hook)
+            .await
+    }
+
+    /// Query durable promote state from the host's `SQLite` WAL.
+    /// # Errors
+    /// Rejects foreign nodes, malformed promote keys, or busy/unreadable WAL.
+    pub async fn query_promote(
+        &self,
+        query: sandproof_internal::promote::HostPromoteQuery,
+        context: AuthenticatedCenterContext,
+    ) -> Result<sandproof_internal::promote::HostPromoteReply, ReceiveError> {
+        self.lifecycle.query_promote(query, context).await
+    }
 }
 impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostFacade<H> {
     async fn observe_resume(
@@ -122,6 +147,20 @@ impl<H: ControllerHost + Send + 'static> LifecycleReceiver for HostFacade<H> {
         context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
     ) -> Result<sandproof_protocol::lifecycle::RecordedLifecycleIntent, ReceiveError> {
         self.lifecycle.record_lifecycle(intent, context).await
+    }
+    async fn promote_lifecycle(
+        &self,
+        call: sandproof_internal::promote::HostPromoteCall,
+        context: AuthenticatedCenterContext,
+    ) -> Result<sandproof_internal::promote::HostPromoteReply, ReceiveError> {
+        self.drive_promote(call, context, |_| {}).await
+    }
+    async fn query_promote(
+        &self,
+        query: sandproof_internal::promote::HostPromoteQuery,
+        context: AuthenticatedCenterContext,
+    ) -> Result<sandproof_internal::promote::HostPromoteReply, ReceiveError> {
+        self.query_promote(query, context).await
     }
 }
 impl<H: ControllerHost + Send + 'static> DataReceiver for HostFacade<H> {

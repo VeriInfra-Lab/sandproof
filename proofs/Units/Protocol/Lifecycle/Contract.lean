@@ -432,4 +432,123 @@ def ManifestFileAndDriveBoundsSpec : Prop :=
        running_total.val + length.val ≤ Std.U64.max ∧
        next_total.val = running_total.val + length.val))
 
+/-- Exact bidirectional characterization of all 5 `PromoteRequestAdmission` arms returned by
+`validate_public_promote_request`, preserving exact rejection precedence. -/
+@[qedup.spec id := "validate_public_promote_request_exhaustive", root := "sandproof_protocol::lifecycle::promote::validate_public_promote_request"]
+def ValidatePublicPromoteRequestExhaustive : Prop :=
+  ∀ (winner_branch_id winner_snapshot_id expected_accepted_version
+     diff_bytes max_diff_bytes : Std.U64)
+    (expected_version_matches : Bool),
+    (lifecycle.promote.validate_public_promote_request
+       winner_branch_id winner_snapshot_id expected_accepted_version
+       diff_bytes max_diff_bytes expected_version_matches =
+         ok lifecycle.promote.PromoteRequestAdmission.RejectInvalidWinner ↔
+     (winner_branch_id.val = 0 ∨ winner_snapshot_id.val = 0)) ∧
+    (lifecycle.promote.validate_public_promote_request
+       winner_branch_id winner_snapshot_id expected_accepted_version
+       diff_bytes max_diff_bytes expected_version_matches =
+         ok lifecycle.promote.PromoteRequestAdmission.RejectInvalidVersion ↔
+     (winner_branch_id.val ≠ 0 ∧ winner_snapshot_id.val ≠ 0 ∧
+      expected_accepted_version.val = 0)) ∧
+    (lifecycle.promote.validate_public_promote_request
+       winner_branch_id winner_snapshot_id expected_accepted_version
+       diff_bytes max_diff_bytes expected_version_matches =
+         ok lifecycle.promote.PromoteRequestAdmission.RejectDiffTooLarge ↔
+     (winner_branch_id.val ≠ 0 ∧ winner_snapshot_id.val ≠ 0 ∧
+      expected_accepted_version.val ≠ 0 ∧
+      diff_bytes.val > max_diff_bytes.val)) ∧
+    (lifecycle.promote.validate_public_promote_request
+       winner_branch_id winner_snapshot_id expected_accepted_version
+       diff_bytes max_diff_bytes expected_version_matches =
+         ok lifecycle.promote.PromoteRequestAdmission.RejectVersionMismatch ↔
+     (winner_branch_id.val ≠ 0 ∧ winner_snapshot_id.val ≠ 0 ∧
+      expected_accepted_version.val ≠ 0 ∧
+      diff_bytes.val ≤ max_diff_bytes.val ∧
+      expected_version_matches = false)) ∧
+    (lifecycle.promote.validate_public_promote_request
+       winner_branch_id winner_snapshot_id expected_accepted_version
+       diff_bytes max_diff_bytes expected_version_matches =
+         ok lifecycle.promote.PromoteRequestAdmission.Admit ↔
+     (winner_branch_id.val ≠ 0 ∧ winner_snapshot_id.val ≠ 0 ∧
+      expected_accepted_version.val ≠ 0 ∧
+      diff_bytes.val ≤ max_diff_bytes.val ∧
+      expected_version_matches = true))
+
+/-- Exact bidirectional characterization of all 5 `PromoteDiffEntryDecision` arms returned by
+`decide_promote_diff_entry`, including `Std.U64.max` overflow checks and quota caps. -/
+@[qedup.spec id := "promote_diff_entry_exhaustive", root := "sandproof_protocol::lifecycle::promote_diff::decide_promote_diff_entry"]
+def PromoteDiffEntryExhaustive : Prop :=
+  ∀ (is_absolute has_parent_dir is_symlink is_hardlink is_special_device : Bool)
+    (entry_bytes cumulative_bytes max_total_bytes entry_count max_entries : Std.U64),
+    (lifecycle.promote_diff.decide_promote_diff_entry
+       is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+       entry_bytes cumulative_bytes max_total_bytes entry_count max_entries =
+         ok lifecycle.promote_diff.PromoteDiffEntryDecision.RejectPathEscape ↔
+     (is_absolute = true ∨ has_parent_dir = true)) ∧
+    (lifecycle.promote_diff.decide_promote_diff_entry
+       is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+       entry_bytes cumulative_bytes max_total_bytes entry_count max_entries =
+         ok lifecycle.promote_diff.PromoteDiffEntryDecision.RejectSymlinkOrHardlink ↔
+     (is_absolute = false ∧ has_parent_dir = false ∧
+      (is_symlink = true ∨ is_hardlink = true))) ∧
+    (lifecycle.promote_diff.decide_promote_diff_entry
+       is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+       entry_bytes cumulative_bytes max_total_bytes entry_count max_entries =
+         ok lifecycle.promote_diff.PromoteDiffEntryDecision.RejectSpecialFile ↔
+     (is_absolute = false ∧ has_parent_dir = false ∧
+      is_symlink = false ∧ is_hardlink = false ∧
+      is_special_device = true)) ∧
+    (lifecycle.promote_diff.decide_promote_diff_entry
+       is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+       entry_bytes cumulative_bytes max_total_bytes entry_count max_entries =
+         ok lifecycle.promote_diff.PromoteDiffEntryDecision.RejectQuotaExceeded ↔
+     (is_absolute = false ∧ has_parent_dir = false ∧
+      is_symlink = false ∧ is_hardlink = false ∧
+      is_special_device = false ∧
+      (cumulative_bytes.val + entry_bytes.val > Std.U64.max ∨
+       entry_count.val + 1 > Std.U64.max ∨
+       cumulative_bytes.val + entry_bytes.val > max_total_bytes.val ∨
+       entry_count.val + 1 > max_entries.val))) ∧
+    (lifecycle.promote_diff.decide_promote_diff_entry
+       is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+       entry_bytes cumulative_bytes max_total_bytes entry_count max_entries =
+         ok lifecycle.promote_diff.PromoteDiffEntryDecision.ApplyRegularOrDir ↔
+     (is_absolute = false ∧ has_parent_dir = false ∧
+      is_symlink = false ∧ is_hardlink = false ∧
+      is_special_device = false ∧
+      cumulative_bytes.val + entry_bytes.val ≤ Std.U64.max ∧
+      entry_count.val + 1 ≤ Std.U64.max ∧
+      cumulative_bytes.val + entry_bytes.val ≤ max_total_bytes.val ∧
+      entry_count.val + 1 ≤ max_entries.val))
+
+/-- Any path escape, symlink, hardlink, or special-device flag prevents `decide_promote_diff_entry`
+from returning `ApplyRegularOrDir`. -/
+@[qedup.spec id := "promote_diff_forbids_symlink_escape", root := "sandproof_protocol::lifecycle::promote_diff::decide_promote_diff_entry"]
+def PromoteDiffForbidsSymlinkEscape : Prop :=
+  ∀ (is_absolute has_parent_dir is_symlink is_hardlink is_special_device : Bool)
+    (entry_bytes cumulative_bytes max_total_bytes entry_count max_entries : Std.U64),
+    (is_absolute = true ∨ has_parent_dir = true ∨ is_symlink = true ∨
+     is_hardlink = true ∨ is_special_device = true) →
+    lifecycle.promote_diff.decide_promote_diff_entry
+      is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+      entry_bytes cumulative_bytes max_total_bytes entry_count max_entries ≠
+        ok lifecycle.promote_diff.PromoteDiffEntryDecision.ApplyRegularOrDir
+
+/-- Admitting a promote diff entry implies non-overflowing, cap-bounded, monotone byte and
+strictly increasing entry-count progression. -/
+@[qedup.spec id := "promote_diff_quota_monotone", root := "sandproof_protocol::lifecycle::promote_diff::decide_promote_diff_entry"]
+def PromoteDiffQuotaMonotone : Prop :=
+  ∀ (is_absolute has_parent_dir is_symlink is_hardlink is_special_device : Bool)
+    (entry_bytes cumulative_bytes max_total_bytes entry_count max_entries : Std.U64),
+    lifecycle.promote_diff.decide_promote_diff_entry
+      is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+      entry_bytes cumulative_bytes max_total_bytes entry_count max_entries =
+        ok lifecycle.promote_diff.PromoteDiffEntryDecision.ApplyRegularOrDir →
+    (cumulative_bytes.val + entry_bytes.val ≤ Std.U64.max ∧
+     cumulative_bytes.val + entry_bytes.val ≤ max_total_bytes.val ∧
+     entry_count.val + 1 ≤ Std.U64.max ∧
+     entry_count.val + 1 ≤ max_entries.val ∧
+     cumulative_bytes.val ≤ cumulative_bytes.val + entry_bytes.val ∧
+     entry_count.val < entry_count.val + 1)
+
 end Proofs.Units.Protocol.Lifecycle

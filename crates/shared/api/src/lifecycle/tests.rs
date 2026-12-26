@@ -2,7 +2,11 @@ use super::*;
 use axum::{body::Body, http::Request};
 use sandproof_protocol::{
     internal::lifecycle::Resources,
-    lifecycle::{CreateParameters, OperationKey},
+    lifecycle::{
+        ContentDigest, CreateParameters, OperationKey, PROMOTE_DIFF_FORMAT_VERSION,
+        PromoteDiffManifest, PromoteDiffOp, PublicPromoteRequest, PublicPromoteState,
+        PublicPromoteView, format_promote_key,
+    },
 };
 use std::sync::Mutex;
 use tower::ServiceExt;
@@ -14,6 +18,8 @@ struct Port(
     Mutex<Vec<(String, SessionId, PublicDestroyRequest)>>,
     Mutex<Vec<String>>,
     Mutex<Vec<(String, SessionId, PublicResumeRequest)>>,
+    Mutex<Vec<(String, SessionId, PublicPromoteRequest)>>,
+    Mutex<Vec<(String, SessionId, String)>>,
 );
 impl LifecyclePort for Port {
     fn request_window(&self, owner: &str) -> Result<PublicRequestWindow, PortError> {
@@ -96,6 +102,65 @@ impl LifecyclePort for Port {
                 .expected_version
                 .checked_add(1)
                 .ok_or(PortError::Conflict)?,
+        })
+    }
+    fn promote_lifecycle(
+        &self,
+        owner: &str,
+        session: SessionId,
+        request: PublicPromoteRequest,
+    ) -> Result<PublicPromoteView, PortError> {
+        self.4
+            .lock()
+            .unwrap()
+            .push((owner.to_owned(), session.clone(), request.clone()));
+        let promote_key = format_promote_key(&session, &request.key);
+        Ok(PublicPromoteView {
+            session,
+            promote_key,
+            key: OperationKey {
+                owner: owner.try_into().unwrap(),
+                ..request.key
+            },
+            state: PublicPromoteState::Settled,
+            winner_branch_id: request.winner_branch_id,
+            winner_snapshot_id: request.winner_snapshot_id,
+            mode1_commit_version: request.expected_accepted_version + 1,
+            winner_pinned_mode2: false,
+            mode1_durable: true,
+            diff_digest: Some(request.diff_digest),
+            diff_bytes: request.diff_bytes,
+            diff_applied: true,
+        })
+    }
+    fn query_promote(
+        &self,
+        owner: &str,
+        session: SessionId,
+        promote_key: String,
+    ) -> Result<PublicPromoteView, PortError> {
+        self.5
+            .lock()
+            .unwrap()
+            .push((owner.to_owned(), session.clone(), promote_key.clone()));
+        Ok(PublicPromoteView {
+            session,
+            promote_key,
+            key: OperationKey {
+                deployment: "fixture-deployment".try_into().unwrap(),
+                owner: owner.try_into().unwrap(),
+                window: 1.try_into().unwrap(),
+                sequence: 4.try_into().unwrap(),
+            },
+            state: PublicPromoteState::WinnerPinned,
+            winner_branch_id: 11,
+            winner_snapshot_id: 22,
+            mode1_commit_version: 0,
+            winner_pinned_mode2: true,
+            mode1_durable: false,
+            diff_digest: None,
+            diff_bytes: 0,
+            diff_applied: false,
         })
     }
 }
@@ -431,4 +496,233 @@ async fn original_shared_ordinary_budget_rejects_before_starting_public_work() {
     );
     assert!(port.0.lock().unwrap().is_empty());
     drop(held);
+}
+
+fn promote_request_payload(payload_bytes: usize) -> PublicPromoteRequest {
+    let manifest = (payload_bytes > 0).then(|| PromoteDiffManifest {
+        format_version: PROMOTE_DIFF_FORMAT_VERSION,
+        ops: vec![PromoteDiffOp::UpsertFile {
+            path: "out.bin".into(),
+            mode: 0o644,
+            sha256: [0x11; 32],
+            bytes: vec![0x41; payload_bytes],
+        }],
+    });
+    PublicPromoteRequest {
+        key: OperationKey {
+            deployment: "fixture-deployment".try_into().unwrap(),
+            owner: "8".try_into().unwrap(),
+            window: 1.try_into().unwrap(),
+            sequence: 4.try_into().unwrap(),
+        },
+        winner_branch_id: 11,
+        winner_snapshot_id: 22,
+        expected_accepted_version: 2,
+        diff_digest: ContentDigest::from_sha256([0x33; 32]),
+        diff_bytes: u64::try_from(payload_bytes).unwrap(),
+        diff_manifest: manifest,
+    }
+}
+
+fn promote_call(secret: &str, session: &str, body: &[u8]) -> Request<Body> {
+    Request::builder()
+        .method("POST")
+        .uri(format!("/sandproof/lifecycle/sessions/{session}/promote"))
+        .header("x-api-key", secret)
+        .header("content-type", "application/json")
+        .body(Body::from(body.to_vec()))
+        .unwrap()
+}
+
+fn query_promote_call(secret: &str, session: &str, promote_key: &str) -> Request<Body> {
+    Request::builder()
+        .method("GET")
+        .uri(format!(
+            "/sandproof/lifecycle/sessions/{session}/promote/{promote_key}"
+        ))
+        .header("x-api-key", secret)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn promote_enforces_auth_unknown_fields_owner_scope_and_promote_body_limit() {
+    let port = Arc::new(Port::default());
+    let router = router_with_admission(
+        port.clone(),
+        vec![ApiCredential {
+            tenant: "8".into(),
+            secret: SECRET.into(),
+        }],
+        Arc::new(RequestAdmission::default()),
+    )
+    .unwrap();
+
+    let payload = promote_request_payload(0);
+    let body = serde_json::to_value(&payload).unwrap();
+
+    // 401 bad key
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(promote_call(
+                "wrong",
+                "original-session",
+                &serde_json::to_vec(&body).unwrap()
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 400 unknown fields
+    for field in ["owner", "session", "node", "extra_field"] {
+        let mut forged = body.clone();
+        forged[field] = "forged".into();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(promote_call(
+                    SECRET,
+                    "original-session",
+                    &serde_json::to_vec(&forged).unwrap()
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert!(port.4.lock().unwrap().is_empty());
+
+    // 202 POST /promote with owner scoping
+    let response = router
+        .clone()
+        .oneshot(promote_call(
+            SECRET,
+            "original-session",
+            &serde_json::to_vec(&body).unwrap(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_JSON_BYTES)
+        .await
+        .unwrap();
+    let view: PublicPromoteView = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(view.state, PublicPromoteState::Settled);
+    assert_eq!(view.promote_key, "original-session:1:4");
+    assert_eq!(view.key.owner.as_str(), "8");
+    assert_eq!(port.4.lock().unwrap().len(), 1);
+    assert_eq!(port.4.lock().unwrap()[0].0, "8");
+
+    // Large promote body (> MAX_JSON_BYTES = 64 KiB, <= PROMOTE_BODY_BYTES) succeeds on /promote
+    // while > MAX_JSON_BYTES fails on /create (preserving existing route body limit).
+    let large_promote = serde_json::to_vec(&promote_request_payload(128 * 1024)).unwrap();
+    assert!(large_promote.len() > MAX_JSON_BYTES);
+    let large_resp = router
+        .clone()
+        .oneshot(promote_call(SECRET, "original-session", &large_promote))
+        .await
+        .unwrap();
+    assert_eq!(large_resp.status(), StatusCode::ACCEPTED);
+
+    let oversized_create = serde_json::json!({
+        "window": 1,
+        "sequence": 2,
+        "parameters": {
+            "template_revision": "fixture-template",
+            "template_digest": vec![0u8; 32],
+            "resources": { "instances": 1, "cpu": 1, "memory_bytes": 1, "disk_bytes": 1 },
+            "options": vec![0u8; MAX_JSON_BYTES + 1024],
+            "startup_timeout_ms": 1000,
+            "timeout_ms": 1000,
+            "max_lifetime_ms": 1000
+        }
+    });
+    assert_eq!(
+        router
+            .oneshot(request(SECRET, &oversized_create))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+}
+
+#[tokio::test]
+async fn query_promote_validates_auth_session_and_canonical_promote_key() {
+    let port = Arc::new(Port::default());
+    let router = router_with_admission(
+        port.clone(),
+        vec![ApiCredential {
+            tenant: "8".into(),
+            secret: SECRET.into(),
+        }],
+        Arc::new(RequestAdmission::default()),
+    )
+    .unwrap();
+
+    // 401 bad key
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(query_promote_call(
+                "wrong",
+                "original-session",
+                "original-session:1:4"
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    // 404 malformed or foreign promote_key
+    for bad_key in [
+        "other-session:1:4",
+        "original-session:01:4",
+        "original-session:1:0",
+        "original-session:1:4:9",
+        "bad",
+    ] {
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(query_promote_call(SECRET, "original-session", bad_key))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert!(port.5.lock().unwrap().is_empty());
+
+    // 200 GET /promote/{promote_key}
+    let response = router
+        .oneshot(query_promote_call(
+            SECRET,
+            "original-session",
+            "original-session:1:4",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), MAX_JSON_BYTES)
+        .await
+        .unwrap();
+    let view: PublicPromoteView = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(view.session.as_protocol_id().as_str(), "original-session");
+    assert_eq!(view.promote_key, "original-session:1:4");
+    assert_eq!(view.state, PublicPromoteState::WinnerPinned);
+    assert_eq!(view.key.owner.as_str(), "8");
+    assert_eq!(
+        *port.5.lock().unwrap(),
+        vec![(
+            "8".to_owned(),
+            "original-session".try_into().unwrap(),
+            "original-session:1:4".to_owned()
+        )]
+    );
 }

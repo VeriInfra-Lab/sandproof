@@ -429,4 +429,146 @@ impl InternalClient {
             .await
             .map_err(|_| TransportError::Deadline)?
     }
+
+    /// Drive one Mode 2 -> Mode 1 winner promote phase on the registered host.
+    /// # Errors
+    /// Rejects wrong node, oversized payload, transport faults, or mismatched reply.
+    pub async fn promote_lifecycle(
+        &self,
+        call: &crate::promote::HostPromoteCall,
+    ) -> Result<crate::promote::HostPromoteReply, TransportError> {
+        use crate::promote::{HostPromotePhase, HostPromoteReply};
+        use sandproof_protocol::lifecycle::{
+            MAX_PROMOTE_DIFF_BYTES, PROMOTE_BODY_BYTES, PROMOTE_PATH, PROMOTE_QUERY_BODY_BYTES,
+            PromoteRequestAdmission, format_promote_key, valid_promote_key_for_session,
+            validate_public_promote_request,
+        };
+        if call.node != self.endpoint.node
+            || call.key.deployment != self.endpoint.node.deployment_id
+        {
+            return Err(TransportError::Rejected);
+        }
+        let promote_key = format_promote_key(&call.session, &call.key);
+        if !valid_promote_key_for_session(&call.session, &promote_key) {
+            return Err(TransportError::Rejected);
+        }
+        match &call.phase {
+            HostPromotePhase::PinAndApply {
+                access,
+                winner_branch_id,
+                winner_snapshot_id,
+                expected_accepted_version,
+                diff_bytes,
+                ..
+            } => {
+                match validate_public_promote_request(
+                    *winner_branch_id,
+                    *winner_snapshot_id,
+                    *expected_accepted_version,
+                    *diff_bytes,
+                    MAX_PROMOTE_DIFF_BYTES,
+                    access.accepted_version == *expected_accepted_version,
+                ) {
+                    PromoteRequestAdmission::Admit => {}
+                    PromoteRequestAdmission::RejectInvalidWinner
+                    | PromoteRequestAdmission::RejectInvalidVersion
+                    | PromoteRequestAdmission::RejectDiffTooLarge
+                    | PromoteRequestAdmission::RejectVersionMismatch => {
+                        return Err(TransportError::Rejected);
+                    }
+                }
+                if access.session != call.session
+                    || access.node != call.node
+                    || access.operation.owner != call.key.owner
+                {
+                    return Err(TransportError::Rejected);
+                }
+            }
+            HostPromotePhase::CommitAndSettle {
+                mode1_commit_version,
+                diff_bytes,
+                ..
+            } => {
+                if *mode1_commit_version == 0 || *diff_bytes > MAX_PROMOTE_DIFF_BYTES {
+                    return Err(TransportError::Rejected);
+                }
+            }
+        }
+        let _permit = self
+            .calls
+            .try_acquire()
+            .map_err(|_| TransportError::Overloaded)?;
+        let work = async {
+            let encoded =
+                sandproof_controller_service::template_registry::evidence::encode_bounded(
+                    call,
+                    PROMOTE_BODY_BYTES,
+                )
+                .map_err(|_| TransportError::Rejected)?;
+            let bytes = self
+                .exchange_bytes(
+                    PROMOTE_PATH,
+                    encoded,
+                    PROMOTE_BODY_BYTES,
+                    PROMOTE_QUERY_BODY_BYTES,
+                )
+                .await?;
+            let reply: HostPromoteReply =
+                serde_json::from_slice(&bytes).map_err(|_| TransportError::InvalidResponse)?;
+            if !reply.matches_call(call) {
+                return Err(TransportError::InvalidResponse);
+            }
+            Ok(reply)
+        };
+        timeout(self.limits.request_timeout, work)
+            .await
+            .map_err(|_| TransportError::Deadline)?
+    }
+
+    /// Query durable promote state from the registered host's `SQLite` WAL.
+    /// # Errors
+    /// Rejects wrong node, malformed promote key, transport faults, or mismatched reply.
+    pub async fn query_promote(
+        &self,
+        query: &crate::promote::HostPromoteQuery,
+    ) -> Result<crate::promote::HostPromoteReply, TransportError> {
+        use crate::promote::HostPromoteReply;
+        use sandproof_protocol::lifecycle::{
+            PROMOTE_QUERY_BODY_BYTES, PROMOTE_QUERY_PATH, valid_promote_key_for_session,
+        };
+        if query.node != self.endpoint.node
+            || !valid_promote_key_for_session(&query.session, &query.promote_key)
+        {
+            return Err(TransportError::Rejected);
+        }
+        let _permit = self
+            .calls
+            .try_acquire()
+            .map_err(|_| TransportError::Overloaded)?;
+        let work = async {
+            let encoded =
+                sandproof_controller_service::template_registry::evidence::encode_bounded(
+                    query,
+                    PROMOTE_QUERY_BODY_BYTES,
+                )
+                .map_err(|_| TransportError::Rejected)?;
+            let bytes = self
+                .exchange_bytes(
+                    PROMOTE_QUERY_PATH,
+                    encoded,
+                    PROMOTE_QUERY_BODY_BYTES,
+                    PROMOTE_QUERY_BODY_BYTES,
+                )
+                .await?;
+            let reply: HostPromoteReply =
+                serde_json::from_slice(&bytes).map_err(|_| TransportError::InvalidResponse)?;
+            if !reply.matches_query(query) {
+                return Err(TransportError::InvalidResponse);
+            }
+            Ok(reply)
+        };
+        timeout(self.limits.request_timeout, work)
+            .await
+            .map_err(|_| TransportError::Deadline)?
+    }
 }

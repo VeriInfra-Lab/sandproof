@@ -249,6 +249,26 @@ pub trait LifecycleReceiver: Send + Sync + 'static {
     > + Send {
         std::future::ready(Err(ReceiveError::Unavailable))
     }
+
+    /// Drive Mode 2 -> Mode 1 winner promote on the hosting node's `SQLite` WAL.
+    fn promote_lifecycle(
+        &self,
+        _call: crate::promote::HostPromoteCall,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<crate::promote::HostPromoteReply, ReceiveError>> + Send
+    {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
+
+    /// Query durable promote state from the hosting node's `SQLite` WAL.
+    fn query_promote(
+        &self,
+        _query: crate::promote::HostPromoteQuery,
+        _context: AuthenticatedCenterContext,
+    ) -> impl std::future::Future<Output = Result<crate::promote::HostPromoteReply, ReceiveError>> + Send
+    {
+        std::future::ready(Err(ReceiveError::Unavailable))
+    }
 }
 
 /// A data stream is authorized AGAIN by the original local application. Mutual
@@ -443,75 +463,7 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
             };
             return Ok(receive_data(request, context, prefix, &*self.handler, streaming).await);
         }
-        if request.uri().path() == sandproof_protocol::lifecycle::LIFECYCLE_PATH
-            || request.uri().path() == sandproof_protocol::lifecycle::UNLOAD_OBSERVATION_PATH
-            || request.uri().path() == sandproof_protocol::lifecycle::CREATE_OBSERVATION_PATH
-            || request.uri().path() == sandproof_protocol::lifecycle::RESUME_OBSERVATION_PATH
-            || request.uri().path() == sandproof_protocol::lifecycle::TERMINAL_OBSERVATION_PATH
-            || request.uri().path() == sandproof_protocol::lifecycle::RESULT_CONFIRMATION_PATH
-            || request.uri().path() == sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_PATH
-            || request.uri().path() == sandproof_protocol::lifecycle::WINDOW_CLOSE_PATH
-            || request.uri().path() == VALIDATION_PATH
-            || request.uri().path() == BRANCH_CONTROL_PATH
-            || request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH
-            || request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH
-            || request.uri().path() == crate::checkpoint_retirement::PATH
-            || request.uri().path() == crate::frozen_lifecycle::PATH
-            || request.uri().path() == crate::branch_resume_cleanup::PATH
-            || request.uri().path() == crate::checkpoint_preparation::PATH
-            || request.uri().path() == crate::checkpoint_restore::PHASE_PATH
-            || request.uri().path() == crate::checkpoint_restore::PATH
-            || request.uri().path() == crate::checkpoint_restore::ACTIVATION_PATH
-        {
-            let call = if request.uri().path()
-                == sandproof_protocol::lifecycle::UNLOAD_OBSERVATION_PATH
-            {
-                lifecycle::Call::UnloadObservation
-            } else if request.uri().path() == sandproof_protocol::lifecycle::RESUME_OBSERVATION_PATH
-            {
-                lifecycle::Call::ResumeObservation
-            } else if request.uri().path() == sandproof_protocol::lifecycle::CREATE_OBSERVATION_PATH
-            {
-                lifecycle::Call::CreateObservation
-            } else if request.uri().path()
-                == sandproof_protocol::lifecycle::TERMINAL_OBSERVATION_PATH
-            {
-                lifecycle::Call::TerminalObservation
-            } else if request.uri().path()
-                == sandproof_protocol::lifecycle::RESULT_CONFIRMATION_PATH
-            {
-                lifecycle::Call::Confirm
-            } else if request.uri().path() == sandproof_protocol::lifecycle::WINDOW_CLOSE_PATH {
-                lifecycle::Call::Close
-            } else if request.uri().path()
-                == sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_PATH
-            {
-                lifecycle::Call::RenewalConfirm
-            } else if request.uri().path() == sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH {
-                lifecycle::Call::HistoricalPrepare
-            } else if request.uri().path() == sandproof_protocol::checkpoint::host::SAVE_PATH {
-                lifecycle::Call::SaveCheckpoint
-            } else if request.uri().path() == crate::checkpoint_restore::PHASE_PATH {
-                lifecycle::Call::RestoreCheckpointPhase
-            } else if request.uri().path() == crate::checkpoint_restore::PATH {
-                lifecycle::Call::RestoreCheckpoint
-            } else if request.uri().path() == crate::checkpoint_restore::ACTIVATION_PATH {
-                lifecycle::Call::ActivateRestore
-            } else if request.uri().path() == crate::checkpoint_retirement::PATH {
-                lifecycle::Call::CheckpointRetirement
-            } else if request.uri().path() == crate::frozen_lifecycle::PATH {
-                lifecycle::Call::FrozenLifecycle
-            } else if request.uri().path() == crate::branch_resume_cleanup::PATH {
-                lifecycle::Call::BranchResumeCleanup
-            } else if request.uri().path() == crate::checkpoint_preparation::PATH {
-                lifecycle::Call::CheckpointPreparation
-            } else if request.uri().path() == BRANCH_CONTROL_PATH {
-                lifecycle::Call::BranchControl
-            } else if request.uri().path() == VALIDATION_PATH {
-                lifecycle::Call::Validation
-            } else {
-                lifecycle::Call::Record
-            };
+        if let Some(call) = lifecycle_call_for_path(request.uri().path()) {
             let work =
                 lifecycle::respond(request, peer, self.lifecycle.as_ref(), &*self.handler, call);
             return Ok(timeout(self.limits.request_timeout, work)
@@ -527,6 +479,37 @@ impl<H: LifecycleReceiver + DataReceiver + ValidationReceiver + CacheReceiver + 
         )
         .await
     }
+}
+
+fn lifecycle_call_for_path(path: &str) -> Option<lifecycle::Call> {
+    Some(match path {
+        sandproof_protocol::lifecycle::LIFECYCLE_PATH => lifecycle::Call::Record,
+        sandproof_protocol::lifecycle::UNLOAD_OBSERVATION_PATH => lifecycle::Call::UnloadObservation,
+        sandproof_protocol::lifecycle::CREATE_OBSERVATION_PATH => lifecycle::Call::CreateObservation,
+        sandproof_protocol::lifecycle::RESUME_OBSERVATION_PATH => lifecycle::Call::ResumeObservation,
+        sandproof_protocol::lifecycle::TERMINAL_OBSERVATION_PATH => {
+            lifecycle::Call::TerminalObservation
+        }
+        sandproof_protocol::lifecycle::RESULT_CONFIRMATION_PATH => lifecycle::Call::Confirm,
+        sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_PATH => lifecycle::Call::RenewalConfirm,
+        sandproof_protocol::lifecycle::WINDOW_CLOSE_PATH => lifecycle::Call::Close,
+        sandproof_protocol::lifecycle::PROMOTE_PATH => lifecycle::Call::Promote,
+        sandproof_protocol::lifecycle::PROMOTE_QUERY_PATH => lifecycle::Call::PromoteQuery,
+        VALIDATION_PATH => lifecycle::Call::Validation,
+        BRANCH_CONTROL_PATH => lifecycle::Call::BranchControl,
+        sandproof_controller_service::application::branching::historical::HISTORICAL_PREPARE_PATH => {
+            lifecycle::Call::HistoricalPrepare
+        }
+        sandproof_protocol::checkpoint::host::SAVE_PATH => lifecycle::Call::SaveCheckpoint,
+        crate::checkpoint_retirement::PATH => lifecycle::Call::CheckpointRetirement,
+        crate::frozen_lifecycle::PATH => lifecycle::Call::FrozenLifecycle,
+        crate::branch_resume_cleanup::PATH => lifecycle::Call::BranchResumeCleanup,
+        crate::checkpoint_preparation::PATH => lifecycle::Call::CheckpointPreparation,
+        crate::checkpoint_restore::PHASE_PATH => lifecycle::Call::RestoreCheckpointPhase,
+        crate::checkpoint_restore::PATH => lifecycle::Call::RestoreCheckpoint,
+        crate::checkpoint_restore::ACTIVATION_PATH => lifecycle::Call::ActivateRestore,
+        _ => return None,
+    })
 }
 
 async fn route<
