@@ -31,7 +31,7 @@ use sandbox_controller_core::{self as core, maintenance::slots::HostSlotPhase};
 use sandbox_runtime::{
     RuntimeError, TEMPLATE_MANIFEST_FILE, TemplateBundleInspection, TemplateSnapshotManifest,
     allow_artifact_retirement, check_trusted_path_for_owner, inspect_template_snapshot_bundle,
-    snapshot_store::SnapshotStore,
+    open_and_inspect_template_snapshot_bundle, snapshot_store::SnapshotStore,
 };
 use sandproof_controller_service::{
     ControllerJournal, HostEvidence, HostSlotContext, NeverCrash, WorkerTransportError,
@@ -984,12 +984,16 @@ fn build_sealed_template_dir(parent: &Path, name: &str, sealed: bool) -> Templat
         b"VERINEST-MEM",
         0o400,
     );
+    let memory_bytes = fs::read(dir.join(BASE_MEMORY_FILE)).unwrap();
+    let memory_sha256 = hex_32(Sha256::digest(&memory_bytes).into());
     write_readonly_file(
         &dir.join(BASE_ROOTFS_FILE),
         TEMPLATE_DISK_BYTES,
         b"VERINEST-DISK",
         0o400,
     );
+    let disk_bytes = fs::read(dir.join(BASE_ROOTFS_FILE)).unwrap();
+    let disk_sha256 = hex_32(Sha256::digest(&disk_bytes).into());
     let manifest = TemplateSnapshotManifest {
         version: 1,
         vcpu_count: TEMPLATE_VCPUS,
@@ -1001,6 +1005,8 @@ fn build_sealed_template_dir(parent: &Path, name: &str, sealed: bool) -> Templat
         disk_bytes: TEMPLATE_DISK_BYTES,
         tenant_free_sealed: sealed,
         state_sha256: Some(state_sha256),
+        memory_sha256: Some(memory_sha256),
+        disk_sha256: Some(disk_sha256),
     };
     write_template_manifest(&dir, &manifest, 0o400);
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
@@ -1566,43 +1572,163 @@ fn assert_template_bundle_validation_cases() {
         );
     }
 
-    // Same-length 1-byte flip on base-state.bin must also fail state_sha256 validation.
-    let same_len_corrupt = build_sealed_template_dir(tmp.path(), "same-len-corrupt-state", true);
-    fs::set_permissions(&same_len_corrupt.dir, fs::Permissions::from_mode(0o700)).unwrap();
-    let state_path = same_len_corrupt.dir.join(BASE_STATE_FILE);
-    let mut state_bytes = fs::read(&state_path).unwrap();
-    state_bytes[0] ^= 0xff;
-    fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::write(&state_path, &state_bytes).unwrap();
-    fs::set_permissions(&state_path, fs::Permissions::from_mode(0o400)).unwrap();
-    fs::set_permissions(&same_len_corrupt.dir, fs::Permissions::from_mode(0o500)).unwrap();
-    assert!(
-        !same_len_corrupt.inspect().stamps_valid,
-        "same-length byte corruption on base-state.bin must fail template inspection"
-    );
+    assert_b6_template_tamper_and_integrity_cases(tmp.path());
+}
 
-    let writable_file = build_sealed_template_dir(tmp.path(), "writable-file", true);
-    fs::set_permissions(&writable_file.dir, fs::Permissions::from_mode(0o700)).unwrap();
-    fs::set_permissions(
-        writable_file.dir.join(BASE_MEMORY_FILE),
-        fs::Permissions::from_mode(0o620),
+fn assert_b6_template_tamper_and_integrity_cases(root: &Path) {
+    // Same-length 1-byte bitflip on any of the 3 artifacts must fail validation.
+    for artifact in [BASE_STATE_FILE, BASE_MEMORY_FILE, BASE_ROOTFS_FILE] {
+        let same_len_corrupt =
+            build_sealed_template_dir(root, &format!("same-len-corrupt-{artifact}"), true);
+        fs::set_permissions(&same_len_corrupt.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let path = same_len_corrupt.dir.join(artifact);
+        let mut bytes = fs::read(&path).unwrap();
+        bytes[0] ^= 0xff;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&path, &bytes).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&same_len_corrupt.dir, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            !same_len_corrupt.inspect().stamps_valid,
+            "same-length 1-byte corruption on {artifact} must fail template inspection"
+        );
+        assert!(
+            open_and_inspect_template_snapshot_bundle(
+                &same_len_corrupt.dir,
+                same_len_corrupt.owner,
+                TEMPLATE_VCPUS,
+                TEMPLATE_MEMORY_MIB,
+                &same_len_corrupt.kernel_sha256,
+                &same_len_corrupt.rootfs_sha256,
+            )
+            .is_err(),
+            "same-length 1-byte corruption on {artifact} must fail open_and_inspect"
+        );
+        fs::set_permissions(&same_len_corrupt.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Missing state_sha256, memory_sha256, or disk_sha256 in template-manifest.json must fail closed.
+    for missing_digest in ["state_sha256", "memory_sha256", "disk_sha256"] {
+        let spec =
+            build_sealed_template_dir(root, &format!("missing-digest-{missing_digest}"), true);
+        fs::set_permissions(&spec.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest_path = spec.dir.join(TEMPLATE_MANIFEST_FILE);
+        let mut manifest: TemplateSnapshotManifest =
+            serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
+        match missing_digest {
+            "state_sha256" => manifest.state_sha256 = None,
+            "memory_sha256" => manifest.memory_sha256 = None,
+            "disk_sha256" => manifest.disk_sha256 = None,
+            _ => unreachable!(),
+        }
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(
+            &manifest_path,
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&manifest_path, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&spec.dir, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            !spec.inspect().stamps_valid,
+            "missing {missing_digest} must fail template inspection"
+        );
+        fs::set_permissions(&spec.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    assert_b6_template_permissions_and_swap_cases(root);
+}
+
+fn assert_b6_template_permissions_and_swap_cases(root: &Path) {
+    for bad_file_mode in [0o444_u32, 0o600_u32, 0o620_u32] {
+        let writable_file =
+            build_sealed_template_dir(root, &format!("bad-file-mode-{bad_file_mode:o}"), true);
+        fs::set_permissions(&writable_file.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            writable_file.dir.join(BASE_MEMORY_FILE),
+            fs::Permissions::from_mode(bad_file_mode),
+        )
+        .unwrap();
+        fs::set_permissions(&writable_file.dir, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            !writable_file.inspect().stamps_valid,
+            "file mode {bad_file_mode:o} must fail BundleIntegrity"
+        );
+        fs::set_permissions(&writable_file.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    for bad_dir_mode in [0o555_u32, 0o700_u32, 0o720_u32] {
+        let writable_dir =
+            build_sealed_template_dir(root, &format!("bad-dir-mode-{bad_dir_mode:o}"), true);
+        fs::set_permissions(&writable_dir.dir, fs::Permissions::from_mode(bad_dir_mode)).unwrap();
+        assert_eq!(
+            writable_dir.inspect(),
+            TemplateBundleInspection {
+                vcpus_match: false,
+                memory_match: false,
+                kernel_digest_match: false,
+                rootfs_digest_match: false,
+                stamps_valid: false,
+            },
+            "dir mode {bad_dir_mode:o} must fail BundleIntegrity"
+        );
+        fs::set_permissions(&writable_dir.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    // Hardlink nlink == 2 on any template artifact must fail BundleIntegrity.
+    let hardlinked = build_sealed_template_dir(root, "hardlinked", true);
+    fs::set_permissions(&hardlinked.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::hard_link(
+        hardlinked.dir.join(BASE_ROOTFS_FILE),
+        root.join("extra-rootfs-link"),
     )
     .unwrap();
-    fs::set_permissions(&writable_file.dir, fs::Permissions::from_mode(0o500)).unwrap();
-    assert!(!writable_file.inspect().stamps_valid);
+    fs::set_permissions(&hardlinked.dir, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(!hardlinked.inspect().stamps_valid);
+    fs::set_permissions(&hardlinked.dir, fs::Permissions::from_mode(0o700)).unwrap();
 
-    let writable_dir = build_sealed_template_dir(tmp.path(), "writable-dir", true);
-    fs::set_permissions(&writable_dir.dir, fs::Permissions::from_mode(0o720)).unwrap();
-    assert_eq!(
-        writable_dir.inspect(),
-        TemplateBundleInspection {
-            vcpus_match: false,
-            memory_match: false,
-            kernel_digest_match: false,
-            rootfs_digest_match: false,
-            stamps_valid: false,
-        }
+    // Open-once handle remains valid and pinned even if the path is swapped afterwards.
+    let active_parent = root.join("swap-parent");
+    fs::create_dir(&active_parent).unwrap();
+    let swappable = build_sealed_template_dir(&active_parent, "bundle", true);
+    let opened = open_and_inspect_template_snapshot_bundle(
+        &swappable.dir,
+        swappable.owner,
+        TEMPLATE_VCPUS,
+        TEMPLATE_MEMORY_MIB,
+        &swappable.kernel_sha256,
+        &swappable.rootfs_sha256,
+    )
+    .unwrap();
+    assert!(opened.inspection().stamps_valid);
+    let tampered = build_sealed_template_dir(root, "tampered-swap", true);
+    fs::set_permissions(&tampered.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let t_mem = tampered.dir.join(BASE_MEMORY_FILE);
+    let mut t_bytes = fs::read(&t_mem).unwrap();
+    t_bytes[0] ^= 0xff;
+    fs::set_permissions(&t_mem, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::write(&t_mem, &t_bytes).unwrap();
+    fs::set_permissions(&t_mem, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(&tampered.dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let old_dir = root.join("old-bundle");
+    fs::rename(&swappable.dir, &old_dir).unwrap();
+    fs::rename(&tampered.dir, &swappable.dir).unwrap();
+    assert!(
+        open_and_inspect_template_snapshot_bundle(
+            &swappable.dir,
+            swappable.owner,
+            TEMPLATE_VCPUS,
+            TEMPLATE_MEMORY_MIB,
+            &swappable.kernel_sha256,
+            &swappable.rootfs_sha256,
+        )
+        .is_err(),
+        "swapped tampered bundle at original path must fail fresh open"
     );
+    assert!(opened.inspection().stamps_valid);
+    assert_eq!(opened.manifest().memory_bytes, TEMPLATE_MEMORY_BYTES);
+    fs::set_permissions(&old_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&swappable.dir, fs::Permissions::from_mode(0o700)).unwrap();
 }
 
 #[allow(clippy::too_many_lines, reason = "6-case WAL lag admission table")]

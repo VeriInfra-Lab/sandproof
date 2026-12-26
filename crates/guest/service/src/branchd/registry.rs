@@ -41,6 +41,9 @@ pub struct RegisterBranchRequest {
     pub root_path: PathBuf,
     #[serde(default)]
     pub keeper_pid: Option<u32>,
+    /// Opaque caller-managed cgroup metadata retained for external reconciliation
+    /// (child cgroup membership is inherited from the keeper process via `nsenter`,
+    /// not moved by `branchd`).
     #[serde(default)]
     pub cgroup_path: Option<PathBuf>,
     pub auth_token: String,
@@ -71,6 +74,9 @@ pub struct BranchSummary {
     pub listen_addr: SocketAddr,
     pub root_path: PathBuf,
     pub keeper_pid: Option<u32>,
+    /// Opaque caller-managed cgroup metadata retained for external reconciliation
+    /// (child cgroup membership is inherited from the keeper process via `nsenter`,
+    /// not moved by `branchd`).
     pub cgroup_path: Option<PathBuf>,
     pub active: bool,
 }
@@ -106,6 +112,9 @@ pub struct BranchHandle {
     pub root: ContainedRoot,
     pub keeper_pid: Option<u32>,
     pub keeper: Option<KeeperIdentity>,
+    /// Opaque caller-managed cgroup metadata retained for external reconciliation
+    /// (child cgroup membership is inherited from the keeper process via `nsenter`,
+    /// not moved by `branchd`).
     pub cgroup_path: Option<PathBuf>,
     auth_token_sha512: [u8; 64],
     active: AtomicBool,

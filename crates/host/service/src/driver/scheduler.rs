@@ -229,11 +229,11 @@ fn recorded_candidates<H: ControllerHost>(
             result.push(Candidate::Resume(intent));
         }
     }
-    for (sandbox, terminal) in app.pending_workflows()? {
+    for (sandbox, is_cleanup) in app.pending_workflows()? {
         if sandbox_needs_scheduling(SandboxCandidateSource::NativeWorkflow {
             covered_by_intent: covered.contains(&sandbox),
         }) {
-            result.push(Candidate::Native(sandbox, terminal));
+            result.push(Candidate::Native(sandbox, is_cleanup));
         }
     }
     // Material obligations outlive native workflows and remain in the journal.

@@ -336,7 +336,10 @@ fn export_diff_blocking(
 }
 
 /// Handle `POST /promote/export-diff` scoped strictly to an authenticated active branch.
-pub async fn handle_export_diff(branch: &BranchHandle, request: Request<Body>) -> Response {
+pub async fn handle_export_diff(branch: &Arc<BranchHandle>, request: Request<Body>) -> Response {
+    if !branch.is_active() {
+        return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+    }
     let bytes = match read_bounded_body(
         branch,
         request.into_body(),
@@ -365,8 +368,17 @@ pub async fn handle_export_diff(branch: &BranchHandle, request: Request<Body>) -
         }
     };
 
-    let root = branch.root.clone();
-    let res = tokio::task::spawn_blocking(move || export_diff_blocking(&root, req)).await;
+    let branch_handle = Arc::clone(branch);
+    let res = tokio::task::spawn_blocking(move || {
+        if !branch_handle.is_active() {
+            return Err(PromoteApplyError::Inactive);
+        }
+        export_diff_blocking(&branch_handle.root, req)
+    })
+    .await;
+    if !branch.is_active() {
+        return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+    }
     match res {
         Ok(Ok(resp)) => json_response(StatusCode::OK, &resp),
         Ok(Err(err)) => err.into_response(),
@@ -380,6 +392,9 @@ pub async fn handle_export_diff(branch: &BranchHandle, request: Request<Body>) -
 
 /// Handle `POST /promote/apply-diff` scoped strictly to an authenticated active branch.
 pub async fn handle_apply_diff(branch: &Arc<BranchHandle>, request: Request<Body>) -> Response {
+    if !branch.is_active() {
+        return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+    }
     let bytes = match read_bounded_body(
         branch,
         request.into_body(),
@@ -404,6 +419,9 @@ pub async fn handle_apply_diff(branch: &Arc<BranchHandle>, request: Request<Body
     })
     .await;
 
+    if !branch.is_active() {
+        return error_response(StatusCode::UNAUTHORIZED, "branch inactive", true);
+    }
     match res {
         Ok(Ok(resp)) => json_response(StatusCode::OK, &resp),
         Ok(Err(err)) => err.into_response(),
@@ -559,6 +577,66 @@ mod tests {
                 .await
                 .0,
             401
+        );
+
+        server.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn inactive_unregistered_branch_handlers_return_401_close() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("branchd-unreg-promote.sock");
+        let root = tmp.path().join("branch_unreg");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("data.txt"), b"hello").unwrap();
+
+        let server = BranchdServer::start(test_daemon_config(sock.clone())).unwrap();
+        let mut client = ControlClient::connect_vsock_compat(&sock, 785)
+            .await
+            .unwrap();
+        let _port = register_branch(&mut client, "branch-unreg", root, "tok-unreg").await;
+        let handle = server
+            .registry()
+            .get_handle_for_test("branch-unreg")
+            .unwrap();
+
+        assert!(client.unregister_branch("branch-unreg").await.unwrap());
+        assert!(!handle.is_active());
+
+        let export_req = Request::builder()
+            .method("POST")
+            .uri("/promote/export-diff")
+            .header("x-access-token", "tok-unreg")
+            .body(Body::from("{}"))
+            .unwrap();
+        let export_resp = handle_export_diff(&handle, export_req).await;
+        assert_eq!(export_resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            export_resp
+                .headers()
+                .get("connection")
+                .and_then(|v| v.to_str().ok()),
+            Some("close")
+        );
+
+        let apply_payload = signed_apply_payload(vec![PromoteDiffOp::CreateDir {
+            path: "blocked".to_owned(),
+            mode: 0o755,
+        }]);
+        let apply_req = Request::builder()
+            .method("POST")
+            .uri("/promote/apply-diff")
+            .header("x-access-token", "tok-unreg")
+            .body(Body::from(apply_payload))
+            .unwrap();
+        let apply_resp = handle_apply_diff(&handle, apply_req).await;
+        assert_eq!(apply_resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            apply_resp
+                .headers()
+                .get("connection")
+                .and_then(|v| v.to_str().ok()),
+            Some("close")
         );
 
         server.shutdown().await;

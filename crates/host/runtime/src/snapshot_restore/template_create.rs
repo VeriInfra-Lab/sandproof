@@ -63,6 +63,10 @@ pub struct TemplateSnapshotManifest {
     pub tenant_free_sealed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_sha256: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,7 +80,9 @@ pub struct TemplateBundleInspection {
 }
 
 impl TemplateBundleInspection {
-    const fn failed() -> Self {
+    /// Failed inspection result with all checks set to `false`.
+    #[must_use]
+    pub const fn failed() -> Self {
         Self {
             vcpus_match: false,
             memory_match: false,
@@ -85,6 +91,125 @@ impl TemplateBundleInspection {
             stamps_valid: false,
         }
     }
+}
+
+/// Already-opened, SHA-256-verified Base Template Snapshot bundle descriptors.
+///
+/// Holding the verified directory and artifact FDs across inspection and
+/// staging prevents post-inspection parent-symlink or directory-swap TOCTOU.
+#[derive(Debug)]
+pub struct VerifiedTemplateBundle {
+    dir: File,
+    base_state: File,
+    base_mem: File,
+    base_rootfs: File,
+    base_state_stamp: FileStamp,
+    base_mem_stamp: FileStamp,
+    base_rootfs_stamp: FileStamp,
+    manifest: TemplateSnapshotManifest,
+    inspection: TemplateBundleInspection,
+    template_dir: PathBuf,
+    verified_owner: u32,
+}
+
+impl VerifiedTemplateBundle {
+    /// Inspection dimensions computed when opening and verifying this bundle.
+    #[must_use]
+    pub const fn inspection(&self) -> TemplateBundleInspection {
+        self.inspection
+    }
+
+    /// Parsed and verified `template-manifest.json` contents.
+    #[must_use]
+    pub const fn manifest(&self) -> &TemplateSnapshotManifest {
+        &self.manifest
+    }
+}
+
+/// Open, verify, and inspect a sealed Base Template Snapshot bundle without
+/// re-opening its directory or artifact paths during subsequent staging.
+///
+/// # Errors
+/// Returns [`RuntimeError`] if the path is untrusted, `0o500`/`0o400` sealed
+/// bundle permissions or `nlink == 1` invariants fail, `template-manifest.json`
+/// is missing/invalid/unsealed, or any artifact (`base-state.bin`,
+/// `base-mem.bin`, `base-rootfs.ext4`) fails length or SHA-256 verification.
+pub fn open_and_inspect_template_snapshot_bundle(
+    template_dir: &Path,
+    expected_owner: u32,
+    expected_vcpus: u8,
+    expected_memory_mib: u32,
+    expected_kernel_sha256: &str,
+    expected_rootfs_sha256: &str,
+) -> Result<VerifiedTemplateBundle, RuntimeError> {
+    super::super::check_trusted_path_for_owner(template_dir, expected_owner)?;
+    open_and_inspect_template_snapshot_bundle_open(
+        template_dir,
+        expected_owner,
+        expected_vcpus,
+        expected_memory_mib,
+        expected_kernel_sha256,
+        expected_rootfs_sha256,
+    )
+}
+
+fn open_and_inspect_template_snapshot_bundle_open(
+    template_dir_path: &Path,
+    expected_owner: u32,
+    expected_vcpus: u8,
+    expected_memory_mib: u32,
+    expected_kernel_sha256: &str,
+    expected_rootfs_sha256: &str,
+) -> Result<VerifiedTemplateBundle, RuntimeError> {
+    let dir = open_verified_template_dir(template_dir_path, expected_owner)?;
+    let manifest = open_and_verify_manifest(&dir, expected_owner)?;
+
+    let (base_state, base_state_stamp, _state_len) = open_and_verify_sealed_artifact(
+        &dir,
+        BASE_STATE_FILE,
+        expected_owner,
+        manifest.state_bytes,
+        manifest.state_sha256.as_deref(),
+    )?;
+    let (base_mem, base_mem_stamp, memory_bytes) = open_and_verify_sealed_artifact(
+        &dir,
+        BASE_MEMORY_FILE,
+        expected_owner,
+        manifest.memory_bytes,
+        manifest.memory_sha256.as_deref(),
+    )?;
+    let (base_rootfs, base_rootfs_stamp, _disk_len) = open_and_verify_sealed_artifact(
+        &dir,
+        BASE_ROOTFS_FILE,
+        expected_owner,
+        manifest.disk_bytes,
+        manifest.disk_sha256.as_deref(),
+    )?;
+
+    let expected_bytes = u64::from(expected_memory_mib).checked_mul(1_048_576);
+    let inspection = TemplateBundleInspection {
+        vcpus_match: manifest.vcpu_count == expected_vcpus,
+        memory_match: manifest.memory_mib == expected_memory_mib
+            && expected_bytes
+                .is_some_and(|bytes| manifest.memory_bytes == bytes && memory_bytes == bytes),
+        kernel_digest_match: manifest.kernel_sha256 == expected_kernel_sha256,
+        rootfs_digest_match: manifest.rootfs_sha256 == expected_rootfs_sha256,
+        stamps_valid: true,
+    };
+
+    Ok(VerifiedTemplateBundle {
+        dir,
+        base_state,
+        base_mem,
+        base_rootfs,
+        base_state_stamp,
+        base_mem_stamp,
+        base_rootfs_stamp,
+        manifest,
+        inspection,
+        template_dir: template_dir_path.to_path_buf(),
+        verified_owner: expected_owner,
+    })
 }
 
 /// Inspect a sealed Base Template Snapshot bundle without panicking on missing,
@@ -98,120 +223,16 @@ pub fn inspect_template_snapshot_bundle(
     expected_kernel_sha256: &str,
     expected_rootfs_sha256: &str,
 ) -> TemplateBundleInspection {
-    let trusted_ancestors = if expected_owner == 0 {
-        check_trusted_path(template_dir)
-    } else {
-        super::super::check_trusted_path_for_owner(template_dir, expected_owner)
-    };
-    if trusted_ancestors.is_err() {
-        return TemplateBundleInspection::failed();
-    }
-    inspect_template_snapshot_bundle_open(
+    match open_and_inspect_template_snapshot_bundle(
         template_dir,
         expected_owner,
         expected_vcpus,
         expected_memory_mib,
         expected_kernel_sha256,
         expected_rootfs_sha256,
-    )
-}
-
-fn inspect_template_snapshot_bundle_open(
-    template_dir: &Path,
-    expected_owner: u32,
-    expected_vcpus: u8,
-    expected_memory_mib: u32,
-    expected_kernel_sha256: &str,
-    expected_rootfs_sha256: &str,
-) -> TemplateBundleInspection {
-    let Ok(dir_fd) = fs::open(
-        template_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return TemplateBundleInspection::failed();
-    };
-    let dir = File::from(dir_fd);
-    let Ok(dir_meta) = dir.metadata() else {
-        return TemplateBundleInspection::failed();
-    };
-    if !dir_meta.is_dir() || dir_meta.uid() != expected_owner || dir_meta.mode() & 0o022 != 0 {
-        return TemplateBundleInspection::failed();
-    }
-
-    let Ok(manifest_fd) = fs::openat(
-        &dir,
-        TEMPLATE_MANIFEST_FILE,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-        Mode::empty(),
-    ) else {
-        return TemplateBundleInspection::failed();
-    };
-    let manifest_file = File::from(manifest_fd);
-    let Ok(manifest_meta) = manifest_file.metadata() else {
-        return TemplateBundleInspection::failed();
-    };
-    if !manifest_meta.is_file()
-        || manifest_meta.nlink() != 1
-        || manifest_meta.uid() != expected_owner
-        || manifest_meta.mode() & 0o022 != 0
-        || manifest_meta.len() == 0
-        || manifest_meta.len() > MAX_TEMPLATE_MANIFEST_BYTES
-    {
-        return TemplateBundleInspection::failed();
-    }
-    if matches_entry(&dir, OsStr::new(TEMPLATE_MANIFEST_FILE), &manifest_file).is_err() {
-        return TemplateBundleInspection::failed();
-    }
-
-    let mut manifest_bytes = Vec::new();
-    if (&manifest_file)
-        .take(MAX_TEMPLATE_MANIFEST_BYTES + 1)
-        .read_to_end(&mut manifest_bytes)
-        .is_err()
-    {
-        return TemplateBundleInspection::failed();
-    }
-    if manifest_bytes.len() as u64 != manifest_meta.len()
-        || manifest_bytes.len() as u64 > MAX_TEMPLATE_MANIFEST_BYTES
-    {
-        return TemplateBundleInspection::failed();
-    }
-    let Ok(manifest) = serde_json::from_slice::<TemplateSnapshotManifest>(&manifest_bytes) else {
-        return TemplateBundleInspection::failed();
-    };
-
-    let state_ok = open_verified_template_file(&dir, BASE_STATE_FILE, expected_owner).is_ok_and(
-        |(mut state_file, state_stamp, len)| {
-            len > 0
-                && len == manifest.state_bytes
-                && manifest.state_sha256.as_deref().is_none_or(|expected| {
-                    sha256_bounded_file(&mut state_file, &state_stamp)
-                        .is_ok_and(|actual| actual == expected)
-                })
-        },
-    );
-    let mem_len = open_verified_template_file(&dir, BASE_MEMORY_FILE, expected_owner)
-        .ok()
-        .map(|(_, _, len)| len);
-    let mem_ok = mem_len.is_some_and(|len| len > 0 && len == manifest.memory_bytes);
-    let disk_ok = open_verified_template_file(&dir, BASE_ROOTFS_FILE, expected_owner)
-        .is_ok_and(|(_, _, len)| len > 0 && len == manifest.disk_bytes);
-
-    let expected_memory_bytes = u64::from(expected_memory_mib).checked_mul(1_048_576);
-    TemplateBundleInspection {
-        vcpus_match: manifest.vcpu_count == expected_vcpus,
-        memory_match: manifest.memory_mib == expected_memory_mib
-            && expected_memory_bytes.is_some_and(|expected| {
-                manifest.memory_bytes == expected && mem_len == Some(expected)
-            }),
-        kernel_digest_match: manifest.kernel_sha256 == expected_kernel_sha256,
-        rootfs_digest_match: manifest.rootfs_sha256 == expected_rootfs_sha256,
-        stamps_valid: manifest.version == 1
-            && manifest.tenant_free_sealed
-            && state_ok
-            && mem_ok
-            && disk_ok,
+    ) {
+        Ok(bundle) => bundle.inspection(),
+        Err(_) => TemplateBundleInspection::failed(),
     }
 }
 
@@ -453,10 +474,45 @@ fn invalid(message: &'static str) -> RuntimeError {
     RuntimeError::IdentityMismatch(message)
 }
 
+fn is_valid_sha256_hex(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn open_verified_template_dir(
+    template_dir: &Path,
+    expected_owner: u32,
+) -> Result<File, RuntimeError> {
+    let dir = File::from(
+        fs::open(
+            template_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    let dir_meta = dir.metadata()?;
+    if !dir_meta.is_dir()
+        || !crate::snapshot_policy::accepts_sealed_bundle_dir(
+            dir_meta.uid(),
+            dir_meta.mode(),
+            expected_owner,
+        )
+    {
+        return Err(invalid(
+            "base template directory must be sealed 0500 and owned by trusted owner",
+        ));
+    }
+    Ok(dir)
+}
+
 fn open_verified_template_file(
     template_dir: &File,
     name: &str,
     expected_owner: u32,
+    max_length: u64,
 ) -> Result<(File, FileStamp, u64), RuntimeError> {
     let file = File::from(
         fs::openat(
@@ -468,19 +524,76 @@ fn open_verified_template_file(
         .map_err(std::io::Error::from)?,
     );
     let metadata = file.metadata()?;
-    if !metadata.is_file()
-        || metadata.nlink() != 1
-        || metadata.len() == 0
-        || metadata.uid() != expected_owner
-        || metadata.mode() & 0o022 != 0
-    {
+    let facts = crate::snapshot_policy::SnapshotFileFacts {
+        owner: metadata.uid(),
+        mode: metadata.mode(),
+        regular: metadata.is_file(),
+        links: metadata.nlink(),
+        length: metadata.len(),
+    };
+    if !crate::snapshot_policy::accepts_sealed_file(facts, expected_owner, max_length) {
         return Err(invalid(
-            "base template artifact must be a read-only regular file with nlink == 1",
+            "base template artifact must be a 0400 regular file with nlink == 1",
         ));
     }
     matches_entry(template_dir, OsStr::new(name), &file)?;
     let len = metadata.len();
     let stamp = FileStamp::from_metadata(&metadata);
+    Ok((file, stamp, len))
+}
+
+fn open_and_verify_manifest(
+    dir: &File,
+    expected_owner: u32,
+) -> Result<TemplateSnapshotManifest, RuntimeError> {
+    let (manifest_file, manifest_stamp, manifest_len) = open_verified_template_file(
+        dir,
+        TEMPLATE_MANIFEST_FILE,
+        expected_owner,
+        MAX_TEMPLATE_MANIFEST_BYTES,
+    )?;
+    let mut manifest_bytes = Vec::new();
+    (&manifest_file)
+        .take(MAX_TEMPLATE_MANIFEST_BYTES + 1)
+        .read_to_end(&mut manifest_bytes)?;
+    let actual_len = u64::try_from(manifest_bytes.len())
+        .map_err(|_| invalid("template manifest length overflow"))?;
+    let extra_read = usize::from(actual_len > MAX_TEMPLATE_MANIFEST_BYTES);
+    let stamp_matches = actual_len == manifest_len
+        && FileStamp::from_metadata(&manifest_file.metadata()?) == manifest_stamp;
+    if !crate::snapshot_policy::accepts_stamped_measurement(stamp_matches, extra_read) {
+        return Err(invalid("template manifest changed while reading"));
+    }
+    let manifest: TemplateSnapshotManifest = serde_json::from_slice(&manifest_bytes)?;
+    if manifest.version != 1
+        || !manifest.tenant_free_sealed
+        || !is_valid_sha256_hex(&manifest.kernel_sha256)
+        || !is_valid_sha256_hex(&manifest.rootfs_sha256)
+    {
+        return Err(invalid("template manifest failed sealed v1 invariants"));
+    }
+    Ok(manifest)
+}
+
+fn open_and_verify_sealed_artifact(
+    template_dir: &File,
+    name: &str,
+    expected_owner: u32,
+    expected_bytes: u64,
+    expected_sha256: Option<&str>,
+) -> Result<(File, FileStamp, u64), RuntimeError> {
+    let expected_sha256 = expected_sha256
+        .filter(|digest| is_valid_sha256_hex(digest))
+        .ok_or(invalid("template manifest missing valid artifact sha256"))?;
+    let (mut file, stamp, len) =
+        open_verified_template_file(template_dir, name, expected_owner, u64::MAX)?;
+    if len != expected_bytes {
+        return Err(invalid("template artifact length differs from manifest"));
+    }
+    let actual_sha256 = sha256_bounded_file(&mut file, &stamp)?;
+    if actual_sha256 != expected_sha256 {
+        return Err(invalid("template artifact sha256 mismatch"));
+    }
     Ok((file, stamp, len))
 }
 
@@ -534,69 +647,9 @@ fn clone_into_jail(
     Ok((destination, stamp, len))
 }
 
-struct VerifiedTemplateSource {
-    base_state: File,
-    base_mem: File,
-    base_rootfs: File,
-    base_state_stamp: FileStamp,
-    base_mem_stamp: FileStamp,
-    base_rootfs_stamp: FileStamp,
-    state_bytes: u64,
-    memory_bytes: u64,
-    disk_bytes: u64,
-}
-
-fn open_verified_template_bundle(
-    template_dir_path: &Path,
-    expected_template_owner: u32,
-    expected_memory_bytes: u64,
-) -> Result<VerifiedTemplateSource, RuntimeError> {
-    let template_dir = File::from(
-        fs::open(
-            template_dir_path,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(std::io::Error::from)?,
-    );
-    let dir_meta = template_dir.metadata()?;
-    if !dir_meta.is_dir()
-        || dir_meta.uid() != expected_template_owner
-        || dir_meta.mode() & 0o022 != 0
-    {
-        return Err(invalid(
-            "base template directory must be read-only and owned by trusted owner",
-        ));
-    }
-
-    let (base_state, base_state_stamp, state_bytes) =
-        open_verified_template_file(&template_dir, BASE_STATE_FILE, expected_template_owner)?;
-    let (base_mem, base_mem_stamp, memory_bytes) =
-        open_verified_template_file(&template_dir, BASE_MEMORY_FILE, expected_template_owner)?;
-    let (base_rootfs, base_rootfs_stamp, disk_bytes) =
-        open_verified_template_file(&template_dir, BASE_ROOTFS_FILE, expected_template_owner)?;
-
-    if expected_memory_bytes > 0 && memory_bytes != expected_memory_bytes {
-        return Err(invalid(
-            "base-mem.bin length differs from configured VM memory_mib",
-        ));
-    }
-    Ok(VerifiedTemplateSource {
-        base_state,
-        base_mem,
-        base_rootfs,
-        base_state_stamp,
-        base_mem_stamp,
-        base_rootfs_stamp,
-        state_bytes,
-        memory_bytes,
-        disk_bytes,
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 fn stage_verified_template_files(
-    source: &VerifiedTemplateSource,
+    bundle: &VerifiedTemplateBundle,
     jail_root: &File,
     layout: Option<&SnapshotLayout>,
     target_user: u32,
@@ -604,6 +657,14 @@ fn stage_verified_template_files(
     use_file_backend: bool,
     start: Instant,
 ) -> Result<StagedTemplateFiles, RuntimeError> {
+    matches_entry(&bundle.dir, OsStr::new(BASE_STATE_FILE), &bundle.base_state)?;
+    matches_entry(&bundle.dir, OsStr::new(BASE_MEMORY_FILE), &bundle.base_mem)?;
+    matches_entry(
+        &bundle.dir,
+        OsStr::new(BASE_ROOTFS_FILE),
+        &bundle.base_rootfs,
+    )?;
+
     let owner = JailOwner {
         user: target_user,
         group: target_group,
@@ -623,7 +684,7 @@ fn stage_verified_template_files(
     }
 
     let (state_file, state_stamp, state_bytes) = clone_into_jail(
-        &source.base_state,
+        &bundle.base_state,
         &backing_dir,
         RESTORE_STATE_FILE,
         owner,
@@ -631,7 +692,7 @@ fn stage_verified_template_files(
         false,
     )?;
     let (memory_file, memory_stamp, memory_bytes) = clone_into_jail(
-        &source.base_mem,
+        &bundle.base_mem,
         &backing_dir,
         RESTORE_MEMORY_FILE,
         owner,
@@ -639,7 +700,7 @@ fn stage_verified_template_files(
         use_file_backend,
     )?;
     let (disk_file, disk_stamp, disk_bytes) = clone_into_jail(
-        &source.base_rootfs,
+        &bundle.base_rootfs,
         jail_root,
         ROOTFS_FILE,
         owner,
@@ -659,9 +720,9 @@ fn stage_verified_template_files(
     drop((state_file, memory_file, disk_file));
     super::sync_restore_staging(jail_root, &backing_dir)?;
 
-    if FileStamp::from_metadata(&source.base_state.metadata()?) != source.base_state_stamp
-        || FileStamp::from_metadata(&source.base_mem.metadata()?) != source.base_mem_stamp
-        || FileStamp::from_metadata(&source.base_rootfs.metadata()?) != source.base_rootfs_stamp
+    if FileStamp::from_metadata(&bundle.base_state.metadata()?) != bundle.base_state_stamp
+        || FileStamp::from_metadata(&bundle.base_mem.metadata()?) != bundle.base_mem_stamp
+        || FileStamp::from_metadata(&bundle.base_rootfs.metadata()?) != bundle.base_rootfs_stamp
     {
         return Err(invalid(
             "base template files mutated during FICLONE staging",
@@ -698,14 +759,26 @@ pub(crate) fn stage_template_snapshot_files(
     target_group: u32,
     use_file_backend: bool,
 ) -> Result<StagedTemplateFiles, RuntimeError> {
-    let start = Instant::now();
-    let source = open_verified_template_bundle(
+    let memory_mib = u32::try_from(expected_memory_bytes / 1_048_576)
+        .map_err(|_| invalid("expected_memory_bytes exceeds u32 MiB"))?;
+    let kernel_sha = "a".repeat(64);
+    let rootfs_sha = "b".repeat(64);
+    let bundle = open_and_inspect_template_snapshot_bundle_open(
         template_dir_path,
         expected_template_owner,
-        expected_memory_bytes,
+        2,
+        memory_mib,
+        &kernel_sha,
+        &rootfs_sha,
     )?;
+    if expected_memory_bytes > 0 && bundle.manifest.memory_bytes != expected_memory_bytes {
+        return Err(invalid(
+            "base-mem.bin length differs from configured VM memory_mib",
+        ));
+    }
+    let start = Instant::now();
     stage_verified_template_files(
-        &source,
+        &bundle,
         jail_root,
         layout,
         target_user,
@@ -715,18 +788,37 @@ pub(crate) fn stage_template_snapshot_files(
     )
 }
 
-fn template_binding_digest_from_lengths(
-    template_dir: &Path,
-    state_bytes: u64,
-    memory_bytes: u64,
-    disk_bytes: u64,
-) -> [u8; 32] {
+fn template_binding_digest(bundle: &VerifiedTemplateBundle) -> Result<[u8; 32], RuntimeError> {
+    let manifest = &bundle.manifest;
+    let state_sha256 = manifest
+        .state_sha256
+        .as_deref()
+        .filter(|digest| is_valid_sha256_hex(digest))
+        .ok_or(invalid("template manifest missing valid state_sha256"))?;
+    let memory_sha256 = manifest
+        .memory_sha256
+        .as_deref()
+        .filter(|digest| is_valid_sha256_hex(digest))
+        .ok_or(invalid("template manifest missing valid memory_sha256"))?;
+    let disk_sha256 = manifest
+        .disk_sha256
+        .as_deref()
+        .filter(|digest| is_valid_sha256_hex(digest))
+        .ok_or(invalid("template manifest missing valid disk_sha256"))?;
     let mut hasher = Sha256::new();
-    hasher.update(template_dir.as_os_str().as_encoded_bytes());
-    hasher.update(state_bytes.to_le_bytes());
-    hasher.update(memory_bytes.to_le_bytes());
-    hasher.update(disk_bytes.to_le_bytes());
-    hasher.finalize().into()
+    hasher.update(bundle.template_dir.as_os_str().as_encoded_bytes());
+    hasher.update(manifest.version.to_le_bytes());
+    hasher.update([manifest.vcpu_count]);
+    hasher.update(manifest.memory_mib.to_le_bytes());
+    hasher.update(manifest.state_bytes.to_le_bytes());
+    hasher.update(manifest.memory_bytes.to_le_bytes());
+    hasher.update(manifest.disk_bytes.to_le_bytes());
+    hasher.update(manifest.kernel_sha256.as_bytes());
+    hasher.update(manifest.rootfs_sha256.as_bytes());
+    hasher.update(state_sha256.as_bytes());
+    hasher.update(memory_sha256.as_bytes());
+    hasher.update(disk_sha256.as_bytes());
+    Ok(hasher.finalize().into())
 }
 
 struct StagedDiffParent {
@@ -957,6 +1049,41 @@ impl Runtime {
         self.create_from_template_snapshot_inner(id, &spec, layout, prewarm_net, |_, _| Ok(()))
     }
 
+    /// Fast-create a sandbox from an already-opened, already-verified
+    /// [`VerifiedTemplateBundle`] without re-opening the template path.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if validation, bundle inspection checks,
+    /// network adoption, cloning, jail launch, or `/snapshot/load` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_from_verified_template_snapshot_with_handoff(
+        &self,
+        id: &str,
+        bundle: &VerifiedTemplateBundle,
+        layout: Option<&SnapshotLayout>,
+        track_dirty_pages: bool,
+        resume_vm: bool,
+        timeout: Duration,
+        prewarm_net: Option<&PrewarmedNetworkHandoff>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        let mut spec = TemplateSnapshotSpec::for_fast_create(
+            &bundle.template_dir,
+            self.config.memory_mib,
+            timeout,
+        );
+        spec.track_dirty_pages = track_dirty_pages;
+        spec.resume_vm = resume_vm;
+        self.validate_template_launch_preconditions(id, &spec, layout, prewarm_net)?;
+        self.create_from_template_snapshot_with_bundle_inner(
+            id,
+            &spec,
+            bundle,
+            layout,
+            prewarm_net,
+            |_, _| Ok(()),
+        )
+    }
+
     /// Fast-create a sandbox from a Base Template Snapshot using a host
     /// `userfaultfd` pager listening on `uffd_uds_path` inside the jail chroot.
     ///
@@ -1001,7 +1128,7 @@ impl Runtime {
         &self,
         id: &str,
         claim: &Path,
-        source: &VerifiedTemplateSource,
+        bundle: &VerifiedTemplateBundle,
         layout: Option<&SnapshotLayout>,
         spec: &TemplateSnapshotSpec,
         start: Instant,
@@ -1033,7 +1160,7 @@ impl Runtime {
         self.stage_restore_kernel(id, &root, false)?;
         let staging_start = timing_log_enabled().then(Instant::now);
         let staged = stage_verified_template_files(
-            source,
+            bundle,
             &root,
             layout,
             self.config.vm_uid,
@@ -1065,15 +1192,14 @@ impl Runtime {
         Ok((gate, diff_parent))
     }
 
-    fn create_from_template_snapshot_inner(
+    fn validate_template_launch_preconditions(
         &self,
         id: &str,
         spec: &TemplateSnapshotSpec,
         layout: Option<&SnapshotLayout>,
         prewarm_net: Option<&PrewarmedNetworkHandoff>,
-        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
-    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-        let creator = TemplateSnapshotCreate::new(spec.clone())?;
+    ) -> Result<(), RuntimeError> {
+        let _ = TemplateSnapshotCreate::new(spec.clone())?;
         validate_id(id)?;
         self.validate_network_id(id)?;
         validate_socket_path(&self.socket_path(id))?;
@@ -1096,17 +1222,71 @@ impl Runtime {
             layout.store_for_runtime(&self.config.chroot_base)?;
         }
         check_trusted_path(&self.config.kernel)?;
-        check_trusted_path(&spec.template_dir)?;
+        Ok(())
+    }
+
+    fn create_from_template_snapshot_inner(
+        &self,
+        id: &str,
+        spec: &TemplateSnapshotSpec,
+        layout: Option<&SnapshotLayout>,
+        prewarm_net: Option<&PrewarmedNetworkHandoff>,
+        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        self.validate_template_launch_preconditions(id, spec, layout, prewarm_net)?;
+        let (mut kernel_file, kernel_stamp) = open_trusted_source_file(&self.config.kernel)?;
+        let (mut rootfs_file, rootfs_stamp) = open_trusted_source_file(&self.config.rootfs)?;
+        let kernel_sha256 = sha256_bounded_file(&mut kernel_file, &kernel_stamp)?;
+        let rootfs_sha256 = sha256_bounded_file(&mut rootfs_file, &rootfs_stamp)?;
+        let bundle = open_and_inspect_template_snapshot_bundle(
+            &spec.template_dir,
+            0,
+            self.config.vcpu_count,
+            self.config.memory_mib,
+            &kernel_sha256,
+            &rootfs_sha256,
+        )?;
+        self.create_from_template_snapshot_with_bundle_inner(
+            id,
+            spec,
+            &bundle,
+            layout,
+            prewarm_net,
+            prepare_uffd,
+        )
+    }
+
+    fn create_from_template_snapshot_with_bundle_inner(
+        &self,
+        id: &str,
+        spec: &TemplateSnapshotSpec,
+        bundle: &VerifiedTemplateBundle,
+        layout: Option<&SnapshotLayout>,
+        prewarm_net: Option<&PrewarmedNetworkHandoff>,
+        prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        let creator = TemplateSnapshotCreate::new(spec.clone())?;
+        validate_verified_bundle_for_launch(bundle)?;
+        if bundle.manifest.vcpu_count != self.config.vcpu_count
+            || bundle.manifest.memory_mib != self.config.memory_mib
+            || (spec.expected_memory_bytes > 0
+                && bundle.manifest.memory_bytes != spec.expected_memory_bytes)
+        {
+            return Err(invalid(
+                "verified template bundle differs from configured VM geometry",
+            ));
+        }
+        if FileStamp::from_metadata(&bundle.base_state.metadata()?) != bundle.base_state_stamp
+            || FileStamp::from_metadata(&bundle.base_mem.metadata()?) != bundle.base_mem_stamp
+            || FileStamp::from_metadata(&bundle.base_rootfs.metadata()?) != bundle.base_rootfs_stamp
+        {
+            return Err(invalid(
+                "verified template bundle files mutated before staging",
+            ));
+        }
 
         let start = Instant::now();
-        let source =
-            open_verified_template_bundle(&spec.template_dir, 0, spec.expected_memory_bytes)?;
-        let work_sha256 = template_binding_digest_from_lengths(
-            &spec.template_dir,
-            source.state_bytes,
-            source.memory_bytes,
-            source.disk_bytes,
-        );
+        let work_sha256 = template_binding_digest(bundle)?;
         let claim = self.claim_resource(id)?;
         let intent = RestoreIntent {
             version: 1,
@@ -1138,7 +1318,7 @@ impl Runtime {
                     let (gate, outcome) = self.launch_and_stage_template_vm(
                         id,
                         &claim,
-                        &source,
+                        bundle,
                         layout,
                         spec,
                         start,
@@ -1362,8 +1542,8 @@ impl Runtime {
         rootfs_sha256: String,
     ) -> Result<TemplateSnapshotManifest, RuntimeError> {
         let mut src_state = open_seal_vm_artifact(stage_dir, BASE_STATE_FILE, self.config.vm_uid)?;
-        let src_mem = open_seal_vm_artifact(stage_dir, BASE_MEMORY_FILE, self.config.vm_uid)?;
-        let src_rootfs = open_seal_vm_artifact(jail_root, ROOTFS_FILE, self.config.vm_uid)?;
+        let mut src_mem = open_seal_vm_artifact(stage_dir, BASE_MEMORY_FILE, self.config.vm_uid)?;
+        let mut src_rootfs = open_seal_vm_artifact(jail_root, ROOTFS_FILE, self.config.vm_uid)?;
         let expected_mem_bytes = u64::from(self.config.memory_mib) * 1_048_576;
         if src_mem.metadata()?.len() != expected_mem_bytes {
             return Err(invalid(
@@ -1371,11 +1551,23 @@ impl Runtime {
             ));
         }
         let state_stamp = FileStamp::from_metadata(&src_state.metadata()?);
+        let mem_stamp = FileStamp::from_metadata(&src_mem.metadata()?);
+        let disk_stamp = FileStamp::from_metadata(&src_rootfs.metadata()?);
         let state_sha256 = sha256_bounded_file(&mut src_state, &state_stamp)?;
+        let memory_sha256 = sha256_bounded_file(&mut src_mem, &mem_stamp)?;
+        let disk_sha256 = sha256_bounded_file(&mut src_rootfs, &disk_stamp)?;
 
         let state_bytes = clone_sealed_artifact(&src_state, output_dir_fd, BASE_STATE_FILE)?;
         let memory_bytes = clone_sealed_artifact(&src_mem, output_dir_fd, BASE_MEMORY_FILE)?;
         let disk_bytes = clone_sealed_artifact(&src_rootfs, output_dir_fd, BASE_ROOTFS_FILE)?;
+        if FileStamp::from_metadata(&src_state.metadata()?) != state_stamp
+            || FileStamp::from_metadata(&src_mem.metadata()?) != mem_stamp
+            || FileStamp::from_metadata(&src_rootfs.metadata()?) != disk_stamp
+        {
+            return Err(invalid(
+                "sealed template source artifacts changed during clone",
+            ));
+        }
 
         let manifest = TemplateSnapshotManifest {
             version: 1,
@@ -1388,6 +1580,8 @@ impl Runtime {
             disk_bytes,
             tenant_free_sealed: true,
             state_sha256: Some(state_sha256),
+            memory_sha256: Some(memory_sha256),
+            disk_sha256: Some(disk_sha256),
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
         let manifest_file = File::from(
@@ -1552,9 +1746,10 @@ fn sha256_bounded_file(
     }
     file.rewind()?;
     let expected_len = before.len();
-    let mut reader = file.take(expected_len.saturating_add(1));
+    let buf_len = usize::try_from(expected_len.clamp(1, 1024 * 1024)).unwrap_or(64 * 1024);
+    let mut reader = file.take(expected_len);
     let mut hasher = Sha256::new();
-    let mut buf = vec![0_u8; 64 * 1024];
+    let mut buf = vec![0_u8; buf_len];
     let mut read_total = 0_u64;
     loop {
         let n = reader.read(&mut buf)?;
@@ -1564,11 +1759,15 @@ fn sha256_bounded_file(
         read_total = read_total.saturating_add(n as u64);
         hasher.update(&buf[..n]);
     }
-    if read_total != expected_len
-        || &FileStamp::from_metadata(&reader.get_ref().metadata()?) != expected_stamp
-    {
+    let file_ref = reader.into_inner();
+    let mut extra = [0_u8; 1];
+    let extra_read = file_ref.read(&mut extra)?;
+    let stamp_matches = read_total == expected_len
+        && &FileStamp::from_metadata(&file_ref.metadata()?) == expected_stamp;
+    if !crate::snapshot_policy::accepts_stamped_measurement(stamp_matches, extra_read) {
         return Err(invalid("source image changed while hashing"));
     }
+    file_ref.rewind()?;
     let digest: [u8; 32] = hasher.finalize().into();
     let mut hex = String::with_capacity(64);
     for byte in digest {
@@ -1622,6 +1821,24 @@ fn clone_sealed_artifact(
         return Err(invalid("sealed artifact destination mode or links invalid"));
     }
     Ok(meta.len())
+}
+
+fn validate_verified_bundle_for_launch(
+    bundle: &VerifiedTemplateBundle,
+) -> Result<(), RuntimeError> {
+    if bundle.verified_owner != 0 || bundle.dir.metadata()?.uid() != 0 {
+        return Err(invalid("verified template bundle must be owned by root"));
+    }
+    let insp = bundle.inspection();
+    if !insp.vcpus_match
+        || !insp.memory_match
+        || !insp.kernel_digest_match
+        || !insp.rootfs_digest_match
+        || !insp.stamps_valid
+    {
+        return Err(invalid("verified template bundle failed inspection checks"));
+    }
+    Ok(())
 }
 
 fn verify_staged_diff_parent(outcome: &StagedLaunchOutcome) -> Result<(), RuntimeError> {
@@ -1882,6 +2099,10 @@ mod tests {
     }
 
     #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "end-to-end 2GiB+2GiB XFS ficlone staging invariant and latency test"
+    )]
     fn xfs_ficlone_template_staging_preserves_security_invariants_and_benchmark() {
         let root_tmp = tempfile::tempdir().unwrap();
         std::fs::set_permissions(root_tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1898,11 +2119,31 @@ mod tests {
             BASE_STATE_FILE,
             4 * 1024 * 1024,
             b"FCSTATE",
-            0o444,
+            0o400,
         );
-        create_sparse_template_file(&template_dir, BASE_MEMORY_FILE, mem_bytes, b"FCMEM", 0o444);
-        create_sparse_template_file(&template_dir, BASE_ROOTFS_FILE, disk_bytes, b"EXT4", 0o444);
-        std::fs::set_permissions(&template_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        create_sparse_template_file(&template_dir, BASE_MEMORY_FILE, mem_bytes, b"FCMEM", 0o400);
+        create_sparse_template_file(&template_dir, BASE_ROOTFS_FILE, disk_bytes, b"EXT4", 0o400);
+        let hash_file = |name: &str| {
+            let mut f = File::open(template_dir.join(name)).unwrap();
+            let stamp = FileStamp::from_metadata(&f.metadata().unwrap());
+            sha256_bounded_file(&mut f, &stamp).unwrap()
+        };
+        let manifest = TemplateSnapshotManifest {
+            version: 1,
+            vcpu_count: 2,
+            memory_mib: 2048,
+            kernel_sha256: "a".repeat(64),
+            rootfs_sha256: "b".repeat(64),
+            state_bytes: 4 * 1024 * 1024,
+            memory_bytes: mem_bytes,
+            disk_bytes,
+            tenant_free_sealed: true,
+            state_sha256: Some(hash_file(BASE_STATE_FILE)),
+            memory_sha256: Some(hash_file(BASE_MEMORY_FILE)),
+            disk_sha256: Some(hash_file(BASE_ROOTFS_FILE)),
+        };
+        write_template_manifest(&template_dir, &manifest, 0o400);
+        std::fs::set_permissions(&template_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
 
         let uid = rustix::process::geteuid().as_raw();
         let gid = rustix::process::getegid().as_raw();
@@ -1971,6 +2212,12 @@ mod tests {
             )
             .is_err()
         );
+        std::fs::set_permissions(
+            jail_dir.join("restore"),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        std::fs::set_permissions(&template_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
@@ -2107,12 +2354,14 @@ mod tests {
             disk_bytes: 4096,
             tenant_free_sealed: true,
             state_sha256: Some("c".repeat(64)),
+            memory_sha256: Some("d".repeat(64)),
+            disk_sha256: Some("e".repeat(64)),
         };
         let encoded = serde_json::to_vec(&manifest).unwrap();
         let decoded: TemplateSnapshotManifest = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(decoded, manifest);
 
-        // Backward compatibility when optional state_sha256 is omitted.
+        // Deserialization tolerates omitted digests as None, which bundle open rejects fail-closed.
         let legacy_json = serde_json::json!({
             "version": 1,
             "vcpu_count": 2,
@@ -2126,6 +2375,8 @@ mod tests {
         });
         let legacy_decoded: TemplateSnapshotManifest = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(legacy_decoded.state_sha256, None);
+        assert_eq!(legacy_decoded.memory_sha256, None);
+        assert_eq!(legacy_decoded.disk_sha256, None);
 
         let extra = serde_json::json!({
             "version": 1,
@@ -2142,6 +2393,49 @@ mod tests {
         assert!(serde_json::from_value::<TemplateSnapshotManifest>(extra).is_err());
     }
 
+    fn build_sealed_test_bundle(dir: &Path, manifest: &TemplateSnapshotManifest) {
+        std::fs::create_dir(dir).unwrap();
+        create_sparse_template_file(dir, BASE_STATE_FILE, manifest.state_bytes, b"ST", 0o400);
+        create_sparse_template_file(dir, BASE_MEMORY_FILE, manifest.memory_bytes, b"MM", 0o400);
+        create_sparse_template_file(dir, BASE_ROOTFS_FILE, manifest.disk_bytes, b"RD", 0o400);
+        let hash_file = |name: &str| {
+            let mut file = File::open(dir.join(name)).unwrap();
+            let stamp = FileStamp::from_metadata(&file.metadata().unwrap());
+            sha256_bounded_file(&mut file, &stamp).unwrap()
+        };
+        let mut m = manifest.clone();
+        if m.state_sha256.as_deref() == Some("") {
+            m.state_sha256 = Some(hash_file(BASE_STATE_FILE));
+        }
+        if m.memory_sha256.as_deref() == Some("") {
+            m.memory_sha256 = Some(hash_file(BASE_MEMORY_FILE));
+        }
+        if m.disk_sha256.as_deref() == Some("") {
+            m.disk_sha256 = Some(hash_file(BASE_ROOTFS_FILE));
+        }
+        write_template_manifest(dir, &m, 0o400);
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+
+    fn flip_first_byte_preserving_len(dir: &Path, file_name: &str, expected_len: u64) {
+        use std::io::{Seek as _, Write as _};
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = dir.join(file_name);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        {
+            let mut f = File::options().read(true).write(true).open(&path).unwrap();
+            let mut first = [0_u8; 1];
+            f.read_exact(&mut first).unwrap();
+            first[0] ^= 0xff;
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(&first).unwrap();
+            f.sync_all().unwrap();
+            assert_eq!(f.metadata().unwrap().len(), expected_len);
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    }
+
     #[test]
     #[allow(
         clippy::too_many_lines,
@@ -2156,21 +2450,6 @@ mod tests {
         let mem_mib = 128_u32;
         let mem_bytes = u64::from(mem_mib) * 1_048_576;
 
-        let build_bundle = |dir: &Path, manifest: &TemplateSnapshotManifest| {
-            std::fs::create_dir(dir).unwrap();
-            create_sparse_template_file(dir, BASE_STATE_FILE, 4096, b"ST", 0o400);
-            create_sparse_template_file(dir, BASE_MEMORY_FILE, mem_bytes, b"MM", 0o400);
-            create_sparse_template_file(dir, BASE_ROOTFS_FILE, 8192, b"RD", 0o400);
-            let mut state_file = File::open(dir.join(BASE_STATE_FILE)).unwrap();
-            let state_stamp = FileStamp::from_metadata(&state_file.metadata().unwrap());
-            let mut m = manifest.clone();
-            if m.state_sha256.is_some() {
-                m.state_sha256 = Some(sha256_bounded_file(&mut state_file, &state_stamp).unwrap());
-            }
-            write_template_manifest(dir, &m, 0o400);
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        };
-
         let valid_manifest = TemplateSnapshotManifest {
             version: 1,
             vcpu_count: 2,
@@ -2182,10 +2461,12 @@ mod tests {
             disk_bytes: 8192,
             tenant_free_sealed: true,
             state_sha256: Some(String::new()),
+            memory_sha256: Some(String::new()),
+            disk_sha256: Some(String::new()),
         };
 
         let valid_dir = root_tmp.path().join("valid");
-        build_bundle(&valid_dir, &valid_manifest);
+        build_sealed_test_bundle(&valid_dir, &valid_manifest);
         let inspect = |dir: &Path, vcpus: u8, mib: u32, k: &str, r: &str| {
             if super::super::super::check_trusted_path_for_owner(root_tmp.path(), uid).is_ok() {
                 inspect_template_snapshot_bundle(dir, uid, vcpus, mib, k, r)
@@ -2195,7 +2476,8 @@ mod tests {
                     inspect_template_snapshot_bundle(dir, uid, vcpus, mib, k, r),
                     TemplateBundleInspection::failed()
                 );
-                inspect_template_snapshot_bundle_open(dir, uid, vcpus, mib, k, r)
+                open_and_inspect_template_snapshot_bundle_open(dir, uid, vcpus, mib, k, r)
+                    .map_or_else(|_| TemplateBundleInspection::failed(), |b| b.inspection())
             }
         };
 
@@ -2210,32 +2492,33 @@ mod tests {
             }
         );
 
-        // Same-length byte corruption of base-state.bin fails stamps_valid via state_sha256.
-        let corrupt_dir = root_tmp.path().join("corrupt-state");
-        build_bundle(&corrupt_dir, &valid_manifest);
-        std::fs::set_permissions(&corrupt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(
-            corrupt_dir.join(BASE_STATE_FILE),
-            std::fs::Permissions::from_mode(0o600),
-        )
-        .unwrap();
-        {
-            use std::io::{Seek as _, Write as _};
-            let mut f = File::options()
-                .write(true)
-                .open(corrupt_dir.join(BASE_STATE_FILE))
-                .unwrap();
-            f.seek(std::io::SeekFrom::Start(0)).unwrap();
-            f.write_all(b"XX").unwrap();
-            assert_eq!(f.metadata().unwrap().len(), 4096);
+        // Same-length 1-byte bitflip corruption of ANY of the 3 artifacts fails closed.
+        for (file_name, expected_len) in [
+            (BASE_STATE_FILE, 4096_u64),
+            (BASE_MEMORY_FILE, mem_bytes),
+            (BASE_ROOTFS_FILE, 8192_u64),
+        ] {
+            let corrupt_dir = root_tmp.path().join(format!("corrupt-{file_name}"));
+            build_sealed_test_bundle(&corrupt_dir, &valid_manifest);
+            flip_first_byte_preserving_len(&corrupt_dir, file_name, expected_len);
+            assert!(
+                !inspect(&corrupt_dir, 2, mem_mib, &kernel_sha, &rootfs_sha).stamps_valid,
+                "1-byte bitflip in {file_name} must fail inspection"
+            );
+            assert!(
+                open_and_inspect_template_snapshot_bundle_open(
+                    &corrupt_dir,
+                    uid,
+                    2,
+                    mem_mib,
+                    &kernel_sha,
+                    &rootfs_sha,
+                )
+                .is_err(),
+                "1-byte bitflip in {file_name} must fail open_and_inspect"
+            );
+            std::fs::set_permissions(&corrupt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        std::fs::set_permissions(
-            corrupt_dir.join(BASE_STATE_FILE),
-            std::fs::Permissions::from_mode(0o400),
-        )
-        .unwrap();
-        std::fs::set_permissions(&corrupt_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        assert!(!inspect(&corrupt_dir, 2, mem_mib, &kernel_sha, &rootfs_sha).stamps_valid);
 
         // Mismatched vcpus, memory, kernel, rootfs
         assert_eq!(
@@ -2253,12 +2536,12 @@ mod tests {
         let unsealed_dir = root_tmp.path().join("unsealed");
         let mut unsealed_manifest = valid_manifest.clone();
         unsealed_manifest.tenant_free_sealed = false;
-        build_bundle(&unsealed_dir, &unsealed_manifest);
+        build_sealed_test_bundle(&unsealed_dir, &unsealed_manifest);
         assert!(!inspect(&unsealed_dir, 2, mem_mib, &kernel_sha, &rootfs_sha).stamps_valid);
 
         // Missing file (base-state.bin absent)
         let missing_dir = root_tmp.path().join("missing");
-        build_bundle(&missing_dir, &valid_manifest);
+        build_sealed_test_bundle(&missing_dir, &valid_manifest);
         std::fs::set_permissions(&missing_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::remove_file(missing_dir.join(BASE_STATE_FILE)).unwrap();
         std::fs::set_permissions(&missing_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
@@ -2266,7 +2549,7 @@ mod tests {
 
         // Writable file mode (0o620) -> stamps_valid: false
         let writable_file_dir = root_tmp.path().join("writable-file");
-        build_bundle(&writable_file_dir, &valid_manifest);
+        build_sealed_test_bundle(&writable_file_dir, &valid_manifest);
         std::fs::set_permissions(&writable_file_dir, std::fs::Permissions::from_mode(0o700))
             .unwrap();
         std::fs::set_permissions(
@@ -2282,12 +2565,356 @@ mod tests {
 
         // Writable directory mode (0o720) -> all false
         let writable_dir = root_tmp.path().join("writable-dir");
-        build_bundle(&writable_dir, &valid_manifest);
+        build_sealed_test_bundle(&writable_dir, &valid_manifest);
         std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o720)).unwrap();
         assert_eq!(
             inspect(&writable_dir, 2, mem_mib, &kernel_sha, &rootfs_sha),
             TemplateBundleInspection::failed()
         );
+
+        for dir in [
+            &valid_dir,
+            &unsealed_dir,
+            &missing_dir,
+            &writable_file_dir,
+            &writable_dir,
+        ] {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn b6_missing_or_malformed_sha256_fails_closed() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root_tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let kernel_sha = "1".repeat(64);
+        let rootfs_sha = "2".repeat(64);
+        let mem_mib = 1_u32;
+        let mem_bytes = u64::from(mem_mib) * 1_048_576;
+
+        let base_manifest = TemplateSnapshotManifest {
+            version: 1,
+            vcpu_count: 2,
+            memory_mib: mem_mib,
+            kernel_sha256: kernel_sha.clone(),
+            rootfs_sha256: rootfs_sha.clone(),
+            state_bytes: 4096,
+            memory_bytes: mem_bytes,
+            disk_bytes: 8192,
+            tenant_free_sealed: true,
+            state_sha256: Some(String::new()),
+            memory_sha256: Some(String::new()),
+            disk_sha256: Some(String::new()),
+        };
+
+        for case in [
+            "none-state",
+            "none-memory",
+            "none-disk",
+            "badhex-state",
+            "short-memory",
+            "upper-disk",
+        ] {
+            let mut m = base_manifest.clone();
+            match case {
+                "none-state" => m.state_sha256 = None,
+                "none-memory" => m.memory_sha256 = None,
+                "none-disk" => m.disk_sha256 = None,
+                "badhex-state" => m.state_sha256 = Some("g".repeat(64)),
+                "short-memory" => m.memory_sha256 = Some("a".repeat(63)),
+                "upper-disk" => m.disk_sha256 = Some("A".repeat(64)),
+                _ => unreachable!(),
+            }
+            let dir = root_tmp.path().join(case);
+            build_sealed_test_bundle(&dir, &m);
+            assert!(
+                open_and_inspect_template_snapshot_bundle_open(
+                    &dir,
+                    uid,
+                    2,
+                    mem_mib,
+                    &kernel_sha,
+                    &rootfs_sha,
+                )
+                .is_err(),
+                "{case}: open_and_inspect must reject missing/malformed digest"
+            );
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    #[test]
+    fn b6_mismatched_image_digests_and_non_root_owner_fail_launch_validation() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root_tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let kernel_sha = "1".repeat(64);
+        let rootfs_sha = "2".repeat(64);
+        let wrong_sha = "9".repeat(64);
+        let mem_mib = 1_u32;
+        let mem_bytes = u64::from(mem_mib) * 1_048_576;
+
+        let manifest = TemplateSnapshotManifest {
+            version: 1,
+            vcpu_count: 2,
+            memory_mib: mem_mib,
+            kernel_sha256: kernel_sha.clone(),
+            rootfs_sha256: rootfs_sha.clone(),
+            state_bytes: 4096,
+            memory_bytes: mem_bytes,
+            disk_bytes: 8192,
+            tenant_free_sealed: true,
+            state_sha256: Some(String::new()),
+            memory_sha256: Some(String::new()),
+            disk_sha256: Some(String::new()),
+        };
+
+        let dir = root_tmp.path().join("mismatch-and-owner");
+        build_sealed_test_bundle(&dir, &manifest);
+
+        let kernel_mismatch = open_and_inspect_template_snapshot_bundle_open(
+            &dir,
+            uid,
+            2,
+            mem_mib,
+            &wrong_sha,
+            &rootfs_sha,
+        )
+        .unwrap();
+        assert!(!kernel_mismatch.inspection().kernel_digest_match);
+        assert!(validate_verified_bundle_for_launch(&kernel_mismatch).is_err());
+
+        let rootfs_mismatch = open_and_inspect_template_snapshot_bundle_open(
+            &dir,
+            uid,
+            2,
+            mem_mib,
+            &kernel_sha,
+            &wrong_sha,
+        )
+        .unwrap();
+        assert!(!rootfs_mismatch.inspection().rootfs_digest_match);
+        assert!(validate_verified_bundle_for_launch(&rootfs_mismatch).is_err());
+
+        let mut matching = open_and_inspect_template_snapshot_bundle_open(
+            &dir,
+            uid,
+            2,
+            mem_mib,
+            &kernel_sha,
+            &rootfs_sha,
+        )
+        .unwrap();
+        assert!(matching.inspection().kernel_digest_match);
+        assert!(matching.inspection().rootfs_digest_match);
+        // Non-root verified_owner must be rejected fail-closed even when all inspection flags are true.
+        matching.verified_owner = 1000;
+        assert!(validate_verified_bundle_for_launch(&matching).is_err());
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn b6_bundle_integrity_permissions_and_hardlinks_fail_closed() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root_tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let kernel_sha = "1".repeat(64);
+        let rootfs_sha = "2".repeat(64);
+        let mem_mib = 1_u32;
+        let mem_bytes = u64::from(mem_mib) * 1_048_576;
+
+        let base_manifest = TemplateSnapshotManifest {
+            version: 1,
+            vcpu_count: 2,
+            memory_mib: mem_mib,
+            kernel_sha256: kernel_sha.clone(),
+            rootfs_sha256: rootfs_sha.clone(),
+            state_bytes: 4096,
+            memory_bytes: mem_bytes,
+            disk_bytes: 8192,
+            tenant_free_sealed: true,
+            state_sha256: Some(String::new()),
+            memory_sha256: Some(String::new()),
+            disk_sha256: Some(String::new()),
+        };
+
+        for file_mode in [0o444_u32, 0o600_u32] {
+            let dir = root_tmp.path().join(format!("file-mode-{file_mode:o}"));
+            build_sealed_test_bundle(&dir, &base_manifest);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(
+                dir.join(BASE_ROOTFS_FILE),
+                std::fs::Permissions::from_mode(file_mode),
+            )
+            .unwrap();
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+            assert!(
+                open_and_inspect_template_snapshot_bundle_open(
+                    &dir,
+                    uid,
+                    2,
+                    mem_mib,
+                    &kernel_sha,
+                    &rootfs_sha,
+                )
+                .is_err(),
+                "file mode {file_mode:o} must fail BundleIntegrity"
+            );
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        for dir_mode in [0o555_u32, 0o700_u32] {
+            let dir = root_tmp.path().join(format!("dir-mode-{dir_mode:o}"));
+            build_sealed_test_bundle(&dir, &base_manifest);
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(dir_mode)).unwrap();
+            assert!(
+                open_and_inspect_template_snapshot_bundle_open(
+                    &dir,
+                    uid,
+                    2,
+                    mem_mib,
+                    &kernel_sha,
+                    &rootfs_sha,
+                )
+                .is_err(),
+                "dir mode {dir_mode:o} must fail BundleIntegrity"
+            );
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let hardlink_dir = root_tmp.path().join("hardlink");
+        build_sealed_test_bundle(&hardlink_dir, &base_manifest);
+        std::fs::set_permissions(&hardlink_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::hard_link(
+            hardlink_dir.join(BASE_STATE_FILE),
+            root_tmp.path().join("extra-link"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&hardlink_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(
+            open_and_inspect_template_snapshot_bundle_open(
+                &hardlink_dir,
+                uid,
+                2,
+                mem_mib,
+                &kernel_sha,
+                &rootfs_sha,
+            )
+            .is_err(),
+            "hardlinked template artifact (nlink == 2) must fail BundleIntegrity"
+        );
+        std::fs::set_permissions(&hardlink_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn b6_parent_symlink_swap_after_open_preserves_verified_fds() {
+        use std::io::Seek as _;
+
+        let root_tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root_tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let kernel_sha = "1".repeat(64);
+        let rootfs_sha = "2".repeat(64);
+        let mem_mib = 1_u32;
+        let mem_bytes = u64::from(mem_mib) * 1_048_576;
+        let manifest = TemplateSnapshotManifest {
+            version: 1,
+            vcpu_count: 2,
+            memory_mib: mem_mib,
+            kernel_sha256: kernel_sha.clone(),
+            rootfs_sha256: rootfs_sha.clone(),
+            state_bytes: 4096,
+            memory_bytes: mem_bytes,
+            disk_bytes: 8192,
+            tenant_free_sealed: true,
+            state_sha256: Some(String::new()),
+            memory_sha256: Some(String::new()),
+            disk_sha256: Some(String::new()),
+        };
+
+        let real_parent = root_tmp.path().join("real-parent");
+        let tampered_parent = root_tmp.path().join("tampered-parent");
+        std::fs::create_dir(&real_parent).unwrap();
+        std::fs::create_dir(&tampered_parent).unwrap();
+
+        let real_bundle = real_parent.join("bundle");
+        let tampered_bundle = tampered_parent.join("bundle");
+        build_sealed_test_bundle(&real_bundle, &manifest);
+        build_sealed_test_bundle(&tampered_bundle, &manifest);
+        flip_first_byte_preserving_len(&tampered_bundle, BASE_STATE_FILE, 4096);
+        flip_first_byte_preserving_len(&tampered_bundle, BASE_MEMORY_FILE, mem_bytes);
+        flip_first_byte_preserving_len(&tampered_bundle, BASE_ROOTFS_FILE, 8192);
+
+        let parent_link = root_tmp.path().join("active-parent");
+        std::os::unix::fs::symlink(&real_parent, &parent_link).unwrap();
+        let linked_bundle = parent_link.join("bundle");
+
+        // Public entry must reject symlinked ancestor path.
+        assert!(
+            open_and_inspect_template_snapshot_bundle(
+                &linked_bundle,
+                uid,
+                2,
+                mem_mib,
+                &kernel_sha,
+                &rootfs_sha,
+            )
+            .is_err()
+        );
+
+        // Open and verify through the parent symlink once, then swap the parent
+        // symlink to the tampered directory before consuming the returned FDs.
+        let mut bundle = open_and_inspect_template_snapshot_bundle_open(
+            &linked_bundle,
+            uid,
+            2,
+            mem_mib,
+            &kernel_sha,
+            &rootfs_sha,
+        )
+        .unwrap();
+        assert_eq!(
+            bundle.inspection(),
+            TemplateBundleInspection {
+                vcpus_match: true,
+                memory_match: true,
+                kernel_digest_match: true,
+                rootfs_digest_match: true,
+                stamps_valid: true,
+            }
+        );
+
+        std::fs::remove_file(&parent_link).unwrap();
+        std::os::unix::fs::symlink(&tampered_parent, &parent_link).unwrap();
+
+        // Swapping the parent symlink must fail a fresh inspect, while the
+        // already-open FDs remain rewound to offset 0 with the original bytes.
+        assert!(
+            open_and_inspect_template_snapshot_bundle_open(
+                &linked_bundle,
+                uid,
+                2,
+                mem_mib,
+                &kernel_sha,
+                &rootfs_sha,
+            )
+            .is_err()
+        );
+        for (file, expected_prefix) in [
+            (&mut bundle.base_state, b"ST".as_slice()),
+            (&mut bundle.base_mem, b"MM".as_slice()),
+            (&mut bundle.base_rootfs, b"RD".as_slice()),
+        ] {
+            assert_eq!(file.stream_position().unwrap(), 0);
+            let mut prefix = [0_u8; 2];
+            file.read_exact(&mut prefix).unwrap();
+            assert_eq!(&prefix, expected_prefix);
+        }
+
+        std::fs::set_permissions(&real_bundle, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&tampered_bundle, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]

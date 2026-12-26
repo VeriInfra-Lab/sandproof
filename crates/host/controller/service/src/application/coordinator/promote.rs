@@ -637,6 +637,13 @@ mod tests {
         assert_eq!(pinned.state, PromoteState::WinnerPinned);
         assert!(!pin_meta.diff_applied);
 
+        // Replaying pin in WinnerPinned is idempotent.
+        let (replayed_pin, replayed_pin_meta) = app
+            .promote_pin_winner_with_digest(key, 100, 200, digest, 1024)
+            .unwrap();
+        assert_eq!(replayed_pin.state, PromoteState::WinnerPinned);
+        assert!(!replayed_pin_meta.diff_applied);
+
         let (applying, apply_meta) = app
             .promote_begin_mode1_apply_checked(key, digest, 1024)
             .unwrap();
@@ -648,12 +655,17 @@ mod tests {
         assert_eq!(still_applying.state, PromoteState::Mode1Applying);
         assert!(marked_meta.diff_applied);
 
-        // Replaying pin in Mode1Applying must never reset diff_applied to false.
-        let (replayed_pin, replayed_pin_meta) = app
-            .promote_pin_winner_with_digest(key, 100, 200, digest, 1024)
+        // Pinning again once in Mode1Applying must be rejected (InvalidState -> Conflict),
+        // while resuming Mode1Applying via begin_mode1_apply_checked preserves diff_applied.
+        assert_eq!(
+            app.promote_pin_winner_with_digest(key, 100, 200, digest, 1024),
+            Err(ApplicationError::Conflict)
+        );
+        let (resumed_applying, resumed_meta) = app
+            .promote_begin_mode1_apply_checked(key, digest, 1024)
             .unwrap();
-        assert_eq!(replayed_pin.state, PromoteState::Mode1Applying);
-        assert!(replayed_pin_meta.diff_applied);
+        assert_eq!(resumed_applying.state, PromoteState::Mode1Applying);
+        assert!(resumed_meta.diff_applied);
 
         let (committed, commit_meta) = app
             .promote_commit_verified_mode1(key, 99, digest, 1024)

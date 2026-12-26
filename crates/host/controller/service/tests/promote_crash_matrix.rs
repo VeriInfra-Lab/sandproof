@@ -441,12 +441,18 @@ fn mid_promote_mode1_apply() {
         Err(ApplicationError::Conflict)
     );
 
-    // Idempotent pin replay in Mode1Applying succeeds and preserves diff_applied == false.
-    let (replayed_pin, replayed_meta) = reopened
-        .promote_pin_winner_with_digest(key, 303, 404, digest, payload_bytes)
+    // Pinning again once in Mode1Applying must be rejected (InvalidState -> Conflict);
+    // recovery resumes Mode1Applying via promote_begin_mode1_apply_checked without
+    // losing diff_applied == false.
+    assert_eq!(
+        reopened.promote_pin_winner_with_digest(key, 303, 404, digest, payload_bytes),
+        Err(ApplicationError::Conflict)
+    );
+    let (resumed_apply, resumed_meta) = reopened
+        .promote_begin_mode1_apply_checked(key, digest, payload_bytes)
         .unwrap();
-    assert_eq!(replayed_pin.state, PromoteState::Mode1Applying);
-    assert!(!replayed_meta.diff_applied);
+    assert_eq!(resumed_apply.state, PromoteState::Mode1Applying);
+    assert!(!resumed_meta.diff_applied);
 
     #[cfg(target_os = "linux")]
     apply_and_verify_sample_rootfs(
@@ -806,5 +812,36 @@ fn anti_syncjack_rejects_symlink_parent_hardlink_fifo_setuid_and_digest_mismatch
             bytes: b"bad".to_vec(),
         }],
         PromoteDiffError::PathEscape,
+    );
+}
+
+#[test]
+fn b1_pin_winner_with_digest_rejects_mode1_applying_invalid_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("promote-b1-pin-bypass.db");
+    let key = "sess-b1-pin:1:1";
+    let (_, digest, payload_bytes) = sample_manifest_digest_and_bytes();
+
+    let app = fresh_app(&db);
+    let (pinned, _) = app
+        .promote_pin_winner_with_digest(key, 10, 20, digest, payload_bytes)
+        .unwrap();
+    assert_eq!(pinned.state, PromoteState::WinnerPinned);
+
+    // Matching replay in WinnerPinned is idempotent.
+    let (replayed, _) = app
+        .promote_pin_winner_with_digest(key, 10, 20, digest, payload_bytes)
+        .unwrap();
+    assert_eq!(replayed.state, PromoteState::WinnerPinned);
+
+    let (applying, _) = app
+        .promote_begin_mode1_apply_checked(key, digest, payload_bytes)
+        .unwrap();
+    assert_eq!(applying.state, PromoteState::Mode1Applying);
+
+    // Even with exact matching winner & digest, Mode1Applying must NOT re-enter pin.
+    assert_eq!(
+        app.promote_pin_winner_with_digest(key, 10, 20, digest, payload_bytes),
+        Err(ApplicationError::Conflict)
     );
 }

@@ -97,7 +97,7 @@ theorem begin_promote_mode1_apply_spec_ok : BeginPromoteMode1ApplySpec := by
 
 @[qedup.proof of := CommitPromoteMode1Spec]
 theorem commit_promote_mode1_spec_ok : CommitPromoteMode1Spec := by
-  refine ⟨?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro rec mode1_version hZero
     unfold commit_promote_mode1
     simp [hZero]
@@ -114,6 +114,33 @@ theorem commit_promote_mode1_spec_ok : CommitPromoteMode1Spec := by
   · intro rec mode1_version hVer hBadState
     unfold commit_promote_mode1
     rcases hBadState with hBad | hBad | hBad <;> simp [hVer, hBad]
+  · intro rec mode1_version hVer hApp hCorrupt
+    unfold commit_promote_mode1
+    rcases hCorrupt with hNoPin | hBZero | hSZero
+    · simp [hVer, hApp, hNoPin]
+    · have hNotB : ¬ (rec.winner_branch_id > 0#u64) :=
+        (u64_eq_zero_iff_not_gt_zero rec.winner_branch_id).mp hBZero
+      cases rec.winner_pinned_mode2 <;> simp [hVer, hApp, hNotB]
+    · have hNotS : ¬ (rec.winner_snapshot_id > 0#u64) :=
+        (u64_eq_zero_iff_not_gt_zero rec.winner_snapshot_id).mp hSZero
+      cases rec.winner_pinned_mode2 <;>
+        by_cases hB : rec.winner_branch_id > 0#u64 <;> simp [hVer, hApp, hB, hNotS]
+  · intro rec mode1_version hVer hComm hCorrupt
+    unfold commit_promote_mode1
+    rcases hCorrupt with hNotDur | hVerNe | hBZero | hSZero
+    · simp [hVer, hComm, hNotDur]
+    · cases rec.mode1_durable <;> simp [hVer, hComm, hVerNe]
+    · have hNotB : ¬ (rec.winner_branch_id > 0#u64) :=
+        (u64_eq_zero_iff_not_gt_zero rec.winner_branch_id).mp hBZero
+      cases rec.mode1_durable <;>
+        by_cases hEqV : rec.mode1_commit_version = mode1_version <;>
+        simp [hVer, hComm, hEqV, hNotB]
+    · have hNotS : ¬ (rec.winner_snapshot_id > 0#u64) :=
+        (u64_eq_zero_iff_not_gt_zero rec.winner_snapshot_id).mp hSZero
+      cases rec.mode1_durable <;>
+        by_cases hEqV : rec.mode1_commit_version = mode1_version <;>
+        by_cases hB : rec.winner_branch_id > 0#u64 <;>
+        simp [hVer, hComm, hEqV, hB, hNotS]
 
 @[qedup.proof of := DecidePromoteDeleteMode2WinnerIff]
 theorem decide_promote_delete_mode2_winner_iff_ok : DecidePromoteDeleteMode2WinnerIff := by
@@ -123,7 +150,7 @@ theorem decide_promote_delete_mode2_winner_iff_ok : DecidePromoteDeleteMode2Winn
 
 @[qedup.proof of := SettlePromoteDeleteWinnerSpec]
 theorem settle_promote_delete_winner_spec_ok : SettlePromoteDeleteWinnerSpec := by
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · intro rec hBad
     unfold settle_promote_delete_winner
     rcases hBad with hIdle | hPin | hApp | hNotDur
@@ -142,6 +169,24 @@ theorem settle_promote_delete_winner_spec_ok : SettlePromoteDeleteWinnerSpec := 
     simp [hSet, hDur, hNotPin, hVgt]
     cases rec
     simp_all
+  · intro rec hComm hCorrupt
+    unfold settle_promote_delete_winner
+    rcases hCorrupt with hNotPin | hVerZero
+    · cases rec.mode1_durable <;>
+        simp [hComm, hNotPin, decide_promote_delete_mode2_winner, bind_tc_ok]
+    · have hNotV : ¬ (rec.mode1_commit_version > 0#u64) :=
+        (u64_eq_zero_iff_not_gt_zero rec.mode1_commit_version).mp hVerZero
+      cases rec.mode1_durable <;> cases rec.winner_pinned_mode2 <;>
+        simp [hComm, hNotV, decide_promote_delete_mode2_winner, bind_tc_ok]
+  · intro rec hSet hCorrupt
+    unfold settle_promote_delete_winner
+    rcases hCorrupt with hPin | hVerZero
+    · cases rec.mode1_durable <;>
+        simp [hSet, hPin, decide_promote_delete_mode2_winner, bind_tc_ok]
+    · have hNotV : ¬ (rec.mode1_commit_version > 0#u64) :=
+        (u64_eq_zero_iff_not_gt_zero rec.mode1_commit_version).mp hVerZero
+      cases rec.mode1_durable <;> cases rec.winner_pinned_mode2 <;>
+        simp [hSet, hNotV, decide_promote_delete_mode2_winner, bind_tc_ok]
 
 @[qedup.proof of := RecoverPromoteAfterCrashExhaustive]
 theorem recover_promote_after_crash_exhaustive_ok : RecoverPromoteAfterCrashExhaustive := by

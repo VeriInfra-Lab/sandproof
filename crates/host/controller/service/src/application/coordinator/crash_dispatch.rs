@@ -39,8 +39,9 @@ pub(crate) enum CrashDispatchRoute {
 /// - `FreezeVm`, `SealSnapshot`, `CommitSnapshot`, and pre-commit `StopVm`
 ///   (`capture_commit != Some(Registered)` and `!sandbox_terminal`) never return `SafeResumeAction`.
 /// - Terminal `Revoking` never resumes or reclaims `InstallFence { terminal: false }`,
-///   `PrepareVm`, `ConfigureNetwork(Ipv4)`, or `ActivateVm`; instead they route to
-///   `ObserveOnly` so a `Kill` racing startup crash never deadlocks in `blocked`.
+///   `PrepareVm`, `ConfigureNetwork(Ipv4)`, or `ActivateVm`; instead a `Kill` racing
+///   startup crash routes to `ObserveOnly` (awaiting a physical observation receipt)
+///   rather than `RejectInvalid`.
 #[allow(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,

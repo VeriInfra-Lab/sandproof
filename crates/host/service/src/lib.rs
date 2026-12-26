@@ -35,6 +35,10 @@ pub use driver::{DriveReport, DriverConfig, TemplateSource};
 #[cfg(target_os = "linux")]
 pub use driver::{PrewarmDriverConfig, PrewarmPoolPort, run_prewarm_driver};
 pub use facade::HostFacade;
+pub use promote::{
+    BranchdControlWinnerCleaner, Mode2WinnerCleaner, Mode2WinnerCleanupError, Mode2WinnerTarget,
+    UnconfiguredMode2WinnerCleaner,
+};
 
 // Closed categories only; the finite sink never controls admission or retries.
 fn create_observation_failure(category: &'static str) {
@@ -70,6 +74,7 @@ pub struct HostLifecycle<H: ControllerHost> {
     max_work: usize,
     scan_cursor: Arc<AtomicUsize>,
     wakeup: Arc<Notify>,
+    mode2_winner_cleaner: Arc<dyn Mode2WinnerCleaner>,
 }
 impl<H: ControllerHost> Clone for HostLifecycle<H> {
     fn clone(&self) -> Self {
@@ -84,6 +89,7 @@ impl<H: ControllerHost> Clone for HostLifecycle<H> {
             max_work: self.max_work,
             scan_cursor: Arc::clone(&self.scan_cursor),
             wakeup: Arc::clone(&self.wakeup),
+            mode2_winner_cleaner: Arc::clone(&self.mode2_winner_cleaner),
         }
     }
 }
@@ -229,7 +235,15 @@ impl<H: ControllerHost + Send + 'static> HostLifecycle<H> {
             max_work: 4,
             scan_cursor: Arc::new(AtomicUsize::new(0)),
             wakeup: Arc::new(Notify::new()),
+            mode2_winner_cleaner: Arc::new(UnconfiguredMode2WinnerCleaner),
         }
+    }
+
+    /// Attach the cleaner responsible for deleting pinned Mode 2 winners after Mode 1 commit.
+    #[must_use]
+    pub fn with_mode2_winner_cleaner(mut self, cleaner: Arc<dyn Mode2WinnerCleaner>) -> Self {
+        self.mode2_winner_cleaner = cleaner;
+        self
     }
 
     pub fn wake_driver(&self) {

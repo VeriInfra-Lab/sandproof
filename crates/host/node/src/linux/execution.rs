@@ -311,20 +311,28 @@ impl LinuxWorker {
                 self.write_node_json(&self.slot_path(*slot), &binding)?;
                 let runtime = self.runtime(*sandbox, *vm)?;
                 let name = self.vm_name(*vm);
+                let mut verified_bundle: Option<sandbox_runtime::VerifiedTemplateBundle> = None;
                 let inspection = match (
                     hot_parent.is_some(),
                     self.config.template_snapshot_dir.as_deref(),
                 ) {
                     (false, Some(template_dir)) => {
                         let (kernel_sha256, rootfs_sha256) = self.image_sha256_digests()?;
-                        Some(sandbox_runtime::inspect_template_snapshot_bundle(
+                        match sandbox_runtime::open_and_inspect_template_snapshot_bundle(
                             template_dir,
                             0,
                             self.config.vcpu_count,
                             self.config.memory_mib,
                             &kernel_sha256,
                             &rootfs_sha256,
-                        ))
+                        ) {
+                            Ok(bundle) => {
+                                let info = bundle.inspection();
+                                verified_bundle = Some(bundle);
+                                Some(info)
+                            }
+                            Err(_) => Some(sandbox_runtime::TemplateBundleInspection::failed()),
+                        }
                     }
                     _ => None,
                 };
@@ -339,7 +347,9 @@ impl LinuxWorker {
                             self.verify_cold_rootfs(&template.rootfs, disk)
                         })?)
                     },
-                    |template_dir, track_dirty_pages| {
+                    |_template_dir, track_dirty_pages| {
+                        let bundle = verified_bundle
+                            .ok_or("missing verified template bundle for fast create")?;
                         let started = Instant::now();
                         let claimed_shell = self.prewarm_pool.claim_prewarm_shell();
                         let handoff = claimed_shell.as_ref().map(|shell| {
@@ -349,9 +359,9 @@ impl LinuxWorker {
                                 expected_device: shell.netns_device,
                             }
                         });
-                        let result = runtime.create_from_template_snapshot_with_handoff(
+                        let result = runtime.create_from_verified_template_snapshot_with_handoff(
                             &name,
-                            template_dir,
+                            &bundle,
                             None,
                             track_dirty_pages,
                             true,

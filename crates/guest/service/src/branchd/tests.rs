@@ -1266,3 +1266,60 @@ async fn b5_inactive_branch_rejected_by_all_file_and_process_handlers() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn h2_inactive_process_start_and_json_exec_return_401_close() {
+    use axum::http::StatusCode;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let sock = tmp.path().join("branchd-h2-proc-inactive.sock");
+    let root = tmp.path().join("branch_h2_proc");
+    std::fs::create_dir_all(&root).unwrap();
+
+    let server = BranchdServer::start(test_daemon_config(sock.clone())).unwrap();
+    let mut client = ControlClient::connect(&sock).await.unwrap();
+    let _ = register_test_branch(&mut client, "branch-h2-proc", root, "tok-h2-proc").await;
+    let handle = server
+        .registry()
+        .get_handle_for_test("branch-h2-proc")
+        .unwrap();
+    handle.revoke_and_kill_all();
+
+    let start_http_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/process.Process/Start")
+        .header("x-access-token", "tok-h2-proc")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(r#"{"process":{"cmd":"/bin/true"}}"#))
+        .unwrap();
+    let start_resp =
+        super::http_plane::handle_process_start_for_test(&handle, start_http_req, None).await;
+    assert_eq!(start_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        start_resp
+            .headers()
+            .get("connection")
+            .and_then(|v| v.to_str().ok()),
+        Some("close")
+    );
+
+    let json_exec_req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/exec")
+        .header("x-access-token", "tok-h2-proc")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(r#"{"cmd":"/bin/true"}"#))
+        .unwrap();
+    let json_exec_resp =
+        super::http_plane::handle_json_exec_for_test(&handle, json_exec_req, None).await;
+    assert_eq!(json_exec_resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        json_exec_resp
+            .headers()
+            .get("connection")
+            .and_then(|v| v.to_str().ok()),
+        Some("close")
+    );
+
+    server.shutdown().await;
+}

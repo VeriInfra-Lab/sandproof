@@ -220,7 +220,7 @@ impl BundleMeasurements {
             (cache.min_evicted_failed_epoch > 0).then_some(cache.min_evicted_failed_epoch);
         if !crate::snapshot_policy::cache_epoch_permits_install(
             start_epoch,
-            latest_failed.or(min_evicted),
+            latest_failed.max(min_evicted),
         ) {
             return Ok(());
         }

@@ -207,7 +207,10 @@ fn check_peer_uid(actual_uid: u32, expected_uid: u32) -> Result<u32, RuntimeErro
 /// # Errors
 /// Returns [`RuntimeError`] if `SO_PEERCRED` fails or the peer UID does not
 /// match `expected_uid`.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "experimental UFFD pager; hardened ahead of production activation"
+)]
 pub(crate) fn verify_uffd_peer_uid(
     socket: &UnixStream,
     expected_uid: u32,
@@ -243,7 +246,10 @@ fn region_page_size(region: &GuestRegionUffdMapping) -> Result<u64, RuntimeError
 ///
 /// # Errors
 /// Returns [`RuntimeError::Protocol`] on any invalid or out-of-bounds fault.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "experimental UFFD pager; hardened ahead of production activation"
+)]
 pub(crate) fn validate_uffd_fault_range(
     region: &GuestRegionUffdMapping,
     fault_addr: u64,
@@ -252,15 +258,15 @@ pub(crate) fn validate_uffd_fault_range(
 ) -> Result<u64, RuntimeError> {
     let page_size = region_page_size(region)?;
     if region.size == 0
-        || region.size % page_size != 0
-        || region.offset % page_size != 0
-        || region.base_host_virt_addr % page_size != 0
+        || !region.size.is_multiple_of(page_size)
+        || !region.offset.is_multiple_of(page_size)
+        || !region.base_host_virt_addr.is_multiple_of(page_size)
     {
         return Err(RuntimeError::Protocol(
             "UFFD region size, offset, or address is not page-aligned",
         ));
     }
-    if len == 0 || len % page_size != 0 || fault_addr % page_size != 0 {
+    if len == 0 || !len.is_multiple_of(page_size) || !fault_addr.is_multiple_of(page_size) {
         return Err(RuntimeError::Protocol(
             "UFFD fault address or length is zero or not page-aligned",
         ));
@@ -303,7 +309,10 @@ pub(crate) fn validate_uffd_fault_range(
 /// # Errors
 /// Returns [`RuntimeError`] on malformed JSON, empty/oversized payloads,
 /// unaligned region offsets/sizes, or overlapping virtual address ranges.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "experimental UFFD pager; hardened ahead of production activation"
+)]
 pub(crate) fn parse_uffd_mappings(
     payload: &[u8],
 ) -> Result<Vec<GuestRegionUffdMapping>, RuntimeError> {
@@ -319,9 +328,9 @@ pub(crate) fn parse_uffd_mappings(
     for region in &mappings {
         let page_size = region_page_size(region)?;
         if region.size == 0
-            || region.size % page_size != 0
-            || region.offset % page_size != 0
-            || region.base_host_virt_addr % page_size != 0
+            || !region.size.is_multiple_of(page_size)
+            || !region.offset.is_multiple_of(page_size)
+            || !region.base_host_virt_addr.is_multiple_of(page_size)
         {
             return Err(RuntimeError::Protocol(
                 "UFFD region size, offset, or address is not page-aligned",
@@ -360,7 +369,10 @@ pub(crate) fn parse_uffd_mappings(
 /// # Errors
 /// Returns [`RuntimeError`] if peer UID verification fails, the socket read
 /// fails, no descriptor is attached, or the region JSON fails validation.
-#[allow(dead_code)]
+#[allow(
+    dead_code,
+    reason = "experimental UFFD pager; hardened ahead of production activation"
+)]
 pub(crate) fn receive_uffd_handshake(
     socket: &UnixStream,
     expected_peer_uid: u32,

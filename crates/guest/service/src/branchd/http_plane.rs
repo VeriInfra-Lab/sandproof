@@ -771,11 +771,23 @@ async fn terminate_and_reap_tracked(branch: &BranchHandle, tracked: &mut Tracked
     untrack_pid(branch, tracked.pid);
 }
 
+#[cfg(test)]
+pub(super) async fn handle_process_start_for_test(
+    branch: &Arc<BranchHandle>,
+    request: Request<Body>,
+    explicit_user: Option<&str>,
+) -> Response {
+    handle_process_start(branch, request, explicit_user).await
+}
+
 async fn handle_process_start(
     branch: &Arc<BranchHandle>,
     request: Request<Body>,
     explicit_user: Option<&str>,
 ) -> Response {
+    if !branch.is_active() {
+        return inactive_response();
+    }
     let content_type = request
         .headers()
         .get("content-type")
@@ -1053,11 +1065,23 @@ struct JsonExecResponse {
     stderr: String,
 }
 
+#[cfg(test)]
+pub(super) async fn handle_json_exec_for_test(
+    branch: &Arc<BranchHandle>,
+    request: Request<Body>,
+    explicit_user: Option<&str>,
+) -> Response {
+    handle_json_exec(branch, request, explicit_user).await
+}
+
 async fn handle_json_exec(
     branch: &Arc<BranchHandle>,
     request: Request<Body>,
     explicit_user: Option<&str>,
 ) -> Response {
+    if !branch.is_active() {
+        return inactive_response();
+    }
     let bytes = match read_bounded_body(
         branch,
         request.into_body(),
@@ -1162,6 +1186,10 @@ async fn run_unary_exec_with_limits(
         Err(resp) => return *resp,
     };
     let mut shutdown_rx = branch.subscribe_shutdown();
+    if *shutdown_rx.borrow_and_update() || !branch.is_active() {
+        terminate_and_reap_tracked(branch, &mut tracked).await;
+        return inactive_response();
+    }
     let cancel = Arc::clone(&tracked.cancel);
     let stdout = tracked.child.stdout.take();
     let stderr = tracked.child.stderr.take();
@@ -1461,6 +1489,9 @@ pub(super) async fn handle_process_signal_for_test(
 }
 
 async fn handle_process_signal(branch: &BranchHandle, request: Request<Body>) -> Response {
+    if !branch.is_active() {
+        return inactive_response();
+    }
     let bytes = match read_bounded_body(
         branch,
         request.into_body(),

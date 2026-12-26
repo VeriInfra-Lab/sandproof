@@ -127,6 +127,23 @@ def CommitPromoteMode1Spec : Prop :=
      rec.state = PromoteState.WinnerPinned ∨
      rec.state = PromoteState.Settled) →
     commit_promote_mode1 rec mode1_version =
+      ok (core.result.Result.Err PromoteError.InvalidState)) ∧
+  (∀ (rec : PromoteRecord) (mode1_version : Std.U64),
+    mode1_version ≠ 0#u64 →
+    rec.state = PromoteState.Mode1Applying →
+    (rec.winner_pinned_mode2 = false ∨
+     rec.winner_branch_id = 0#u64 ∨
+     rec.winner_snapshot_id = 0#u64) →
+    commit_promote_mode1 rec mode1_version =
+      ok (core.result.Result.Err PromoteError.InvalidState)) ∧
+  (∀ (rec : PromoteRecord) (mode1_version : Std.U64),
+    mode1_version ≠ 0#u64 →
+    rec.state = PromoteState.Mode1Committed →
+    (rec.mode1_durable = false ∨
+     rec.mode1_commit_version ≠ mode1_version ∨
+     rec.winner_branch_id = 0#u64 ∨
+     rec.winner_snapshot_id = 0#u64) →
+    commit_promote_mode1 rec mode1_version =
       ok (core.result.Result.Err PromoteError.InvalidState))
 
 /-- 4. Exact deletion-guard equivalence: `decide_promote_delete_mode2_winner` returns `true`
@@ -171,7 +188,19 @@ def SettlePromoteDeleteWinnerSpec : Prop :=
     rec.mode1_durable = true →
     rec.winner_pinned_mode2 = false →
     0 < rec.mode1_commit_version.val →
-    settle_promote_delete_winner rec = ok (core.result.Result.Ok rec))
+    settle_promote_delete_winner rec = ok (core.result.Result.Ok rec)) ∧
+  (∀ (rec : PromoteRecord),
+    rec.state = PromoteState.Mode1Committed →
+    (rec.winner_pinned_mode2 = false ∨
+     rec.mode1_commit_version = 0#u64) →
+    settle_promote_delete_winner rec =
+      ok (core.result.Result.Err PromoteError.Mode1NotCommitted)) ∧
+  (∀ (rec : PromoteRecord),
+    rec.state = PromoteState.Settled →
+    (rec.winner_pinned_mode2 = true ∨
+     rec.mode1_commit_version = 0#u64) →
+    settle_promote_delete_winner rec =
+      ok (core.result.Result.Err PromoteError.Mode1NotCommitted))
 
 /-- 6. Exhaustive recovery action characterization over all 5 `PromoteState` variants. -/
 @[qedup.spec id := "recover_promote_after_crash_exhaustive", root := "sandbox_controller_core::promote::recover_promote_after_crash"]

@@ -48,6 +48,16 @@ impl<H: ControllerHost + Send + 'static> HostFacade<H> {
         })
     }
 
+    /// Attach the cleaner responsible for deleting pinned Mode 2 winners after Mode 1 commit.
+    #[must_use]
+    pub fn with_mode2_winner_cleaner(
+        mut self,
+        cleaner: Arc<dyn crate::Mode2WinnerCleaner>,
+    ) -> Self {
+        self.lifecycle = self.lifecycle.with_mode2_winner_cleaner(cleaner);
+        self
+    }
+
     /// Every background driver/reception clone shares the original work gate.
     /// This does not construct another worker or application.
     #[must_use]
