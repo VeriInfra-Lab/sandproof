@@ -629,7 +629,7 @@ theorem validate_accepted_intent_guards_ok : ValidateAcceptedIntentGuards := by
           simp only [retention_valid_for_4096_bool, bind_tc_ok]
           by_cases hRet : 0 < ret.slot.val ∧ ret.slot.val ≤ 4096
           · rcases expected_accepted_version_is_ok req.expected with ⟨o, ho⟩
-            rw [if_pos hRet, ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
+            rw [if_pos (decide_eq_true hRet), ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
             by_cases hEq : o = some ver <;> simp [hEq]
           · simp [hRet]
   · intro cm cd req ret ver
@@ -646,7 +646,7 @@ theorem validate_accepted_intent_guards_ok : ValidateAcceptedIntentGuards := by
           simp only [retention_valid_for_4096_bool, bind_tc_ok]
           by_cases hRet : 0 < ret.slot.val ∧ ret.slot.val ≤ 4096
           · rcases expected_accepted_version_is_ok req.expected with ⟨o, ho⟩
-            rw [if_pos hRet, ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
+            rw [if_pos (decide_eq_true hRet), ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
             by_cases hEq : o = some ver <;> simp [hEq]
           · simp [hRet]
   · intro cm cd req ret ver e
@@ -664,7 +664,7 @@ theorem validate_accepted_intent_guards_ok : ValidateAcceptedIntentGuards := by
           simp only [retention_valid_for_4096_bool, bind_tc_ok]
           by_cases hRet : 0 < ret.slot.val ∧ ret.slot.val ≤ 4096
           · rcases expected_accepted_version_is_ok req.expected with ⟨o, ho⟩
-            rw [if_pos hRet, ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
+            rw [if_pos (decide_eq_true hRet), ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
             by_cases hEq : o = some ver <;> simp [hEq]
           · simp [hRet]
   · intro cm cd req ret ver
@@ -681,7 +681,7 @@ theorem validate_accepted_intent_guards_ok : ValidateAcceptedIntentGuards := by
           simp only [retention_valid_for_4096_bool, bind_tc_ok]
           by_cases hRet : 0 < ret.slot.val ∧ ret.slot.val ≤ 4096
           · rcases expected_accepted_version_is_ok req.expected with ⟨o, ho⟩
-            rw [if_pos hRet, ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
+            rw [if_pos (decide_eq_true hRet), ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
             by_cases hEq : o = some ver
             · simp only [hEq, ne_eq, not_true_eq_false, decide_false, Bool.false_eq_true,
                 ↓reduceIte, ok.injEq, reduceCtorEq, false_iff, not_and, not_or]
@@ -705,7 +705,7 @@ theorem validate_accepted_intent_guards_ok : ValidateAcceptedIntentGuards := by
           simp only [retention_valid_for_4096_bool, bind_tc_ok]
           by_cases hRet : 0 < ret.slot.val ∧ ret.slot.val ≤ 4096
           · rcases expected_accepted_version_is_ok req.expected with ⟨o, ho⟩
-            rw [if_pos hRet, ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
+            rw [if_pos (decide_eq_true hRet), ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
             by_cases hEq : o = some ver
             · simp [hEq, hRet]
             · simp [ne_eq, hEq, hRet]
@@ -727,7 +727,7 @@ theorem validate_accepted_intent_guards_ok : ValidateAcceptedIntentGuards := by
           simp only [retention_valid_for_4096_bool, bind_tc_ok]
           by_cases hRet : 0 < ret.slot.val ∧ ret.slot.val ≤ 4096
           · rcases expected_accepted_version_is_ok req.expected with ⟨o, ho⟩
-            rw [if_pos hRet, ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
+            rw [if_pos (decide_eq_true hRet), ho, bind_tc_ok, option_u64_ne_spec, bind_tc_ok]
             by_cases hEq : o = some ver
             · simp [hEq, hRet]
             · simp [ne_eq, hEq, hRet]

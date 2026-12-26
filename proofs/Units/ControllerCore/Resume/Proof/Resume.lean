@@ -221,7 +221,7 @@ private theorem handle_resume_err_after_record
             exact Or.inr (Or.inr (Or.inr (by simp)))
     · simp only [hTerm, ↓reduceIte] at h2
       have he := core.result.Result.Err.inj (Result.ok_injective h2)
-      exact Or.inr (Or.inl ⟨hPaused, hTerm, he.symm⟩)
+      exact Or.inr (Or.inl ⟨hPaused, rfl, he.symm⟩)
   · simp only [↓reduceIte] at h2
     have hNotPaused : record.phase ≠ Phase.Paused := by
       intro hp
@@ -233,6 +233,34 @@ private theorem handle_resume_err_after_record
       cases Result.ok_injective hbPh
     have he := core.result.Result.Err.inj (Result.ok_injective h2)
     exact Or.inl ⟨hNotPaused, he.symm⟩
+
+private theorem handle_resume_err_after_up
+    (world : World) (input : ResumeRequest) (e : Reject)
+    (hUp : world.controller_up = true)
+    (hNe : e ≠ Reject.ResourceNotFound)
+    (hErr : handle_resume world input = ok (core.result.Result.Err e)) :
+    ∃ record,
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes input.sandbox =
+        ok (some record) ∧
+      ((record.phase ≠ Phase.Paused ∧ e = Reject.WrongPhase) ∨
+       (record.phase = Phase.Paused ∧ record.terminal = true ∧ e = Reject.Terminal) ∨
+       (record.phase = Phase.Paused ∧ record.terminal = false ∧
+         (record.durable_snapshot = none ∨
+          ∃ src, record.durable_snapshot = some src ∧
+            usable_snapshot_check world input.sandbox record src = ok false) ∧
+         e = Reject.SnapshotUnavailable) ∨
+       (e ≠ Reject.ControllerDown ∧ e ≠ Reject.Terminal ∧ e ≠ Reject.SnapshotUnavailable)) := by
+  have hErrOrig := hErr
+  unfold handle_resume at hErr
+  rw [hUp, if_pos rfl] at hErr
+  rcases bind_eq_ok hErr with ⟨oSb, hoSb, h1⟩
+  cases oSb with
+  | none =>
+    simp at h1
+    exact absurd h1.symm hNe
+  | some record =>
+    exact ⟨record, hoSb,
+      handle_resume_err_after_record world input record e hUp hoSb hErrOrig⟩
 
 @[qedup.proof of := HandleResumeRejectsControllerDown]
 theorem handle_resume_rejects_controller_down_ok : HandleResumeRejectsControllerDown := by
@@ -305,12 +333,17 @@ theorem handle_resume_rejects_wrong_phase_ok : HandleResumeRejectsWrongPhase := 
           rcases bind_eq_ok h13 with ⟨bRel, hbRel, h14⟩
           rcases if_err_eq_ok h14 with ⟨hbRelF, h15⟩
           rw [hbRelF] at hbRel
-          rcases if_err_eq_ok h15 with ⟨_, h16⟩
-          rcases bind_eq_ok h16 with ⟨_, _, h17⟩
-          rcases bind_eq_ok h17 with ⟨_, _, h18⟩
-          rcases bind_eq_ok h18 with ⟨_, _, h19⟩
-          have hDec := core.result.Result.Ok.inj (Result.ok_injective h19)
-          exact ⟨record, source, hUp, hoSb, hPaused, hTermF, hSnap, hbUse, hbAuth, hbRel, by rw [← hDec]⟩
+          by_cases hEpMax : record.epoch = core.num.U64.MAX
+          · simp [hEpMax] at h15
+          · simp only [hEpMax, ↓reduceIte] at h15
+            by_cases hGenMax : record.generation = core.num.U64.MAX
+            · simp [hGenMax] at h15
+            · simp only [hGenMax, ↓reduceIte] at h15
+              rcases bind_eq_ok h15 with ⟨_, _, h17⟩
+              rcases bind_eq_ok h17 with ⟨_, _, h18⟩
+              rcases bind_eq_ok h18 with ⟨_, _, h19⟩
+              have hDec := core.result.Result.Ok.inj (Result.ok_injective h19)
+              exact ⟨record, source, hUp, hoSb, hPaused, hTermF, hSnap, hbUse, hbAuth, hbRel, by rw [← hDec]⟩
     · simp [hUp] at hOk
 
 @[qedup.proof of := HandleResumeRejectsTerminal]

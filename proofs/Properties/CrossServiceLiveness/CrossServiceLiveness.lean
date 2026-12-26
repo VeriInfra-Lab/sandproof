@@ -1281,6 +1281,7 @@ theorem cross_service_terminal_observation_convergence_ok :
     hWaitA⟩
   · intro hOk hMatch hCur hOp
     rw [hOp] at hTgt
+    dsimp only [svcReconcileTarget] at hTgt
     have hEq := ((decide_reconcile_target_routing_ok st.record_ok st.record_matches
       st.record_current .Destroy st.is_resumed_exec).2 hOk hMatch hCur).2.1
     rw [hTgt, ok.injEq] at hEq
