@@ -7,7 +7,7 @@
 //! durable precondition is persisted.
 
 use super::{ApplicationError, ControllerApplication, ControllerHost, map_journal};
-use crate::controller::PromoteJournalError;
+use crate::controller::{PromoteBindingMetadata, PromoteJournalError};
 use sandbox_controller_core::promote::{
     PromoteError, PromoteRecord, PromoteRecoveryAction, PromoteState,
     decide_promote_delete_mode2_winner,
@@ -172,6 +172,150 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .journal
             .promote_recover(promote_key)
             .map_err(map_journal)
+    }
+
+    /// Load the durable `PromoteRecord` and optional diff binding metadata for `promote_key`.
+    ///
+    /// # Errors
+    /// Returns mapped journal/storage errors if the store is unreadable or corrupt.
+    pub fn promote_record_with_metadata(
+        &self,
+        promote_key: &str,
+    ) -> Result<(PromoteRecord, Option<PromoteBindingMetadata>), ApplicationError> {
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        inner
+            .journal
+            .promote_load_with_metadata(promote_key)
+            .map_err(map_journal)
+    }
+
+    /// Pin the Mode 2 winner `(branch_id, snapshot_id)` together with verified
+    /// diff binding metadata `(diff_digest, diff_bytes)`.
+    ///
+    /// # Errors
+    /// Returns [`ApplicationError::Invalid`] for zero IDs or
+    /// [`ApplicationError::Conflict`] on conflicting winner/metadata or invalid state.
+    pub fn promote_pin_winner_with_digest(
+        &self,
+        promote_key: &str,
+        branch_id: u64,
+        snapshot_id: u64,
+        diff_digest: [u8; 32],
+        diff_bytes: u64,
+    ) -> Result<(PromoteRecord, PromoteBindingMetadata), ApplicationError> {
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        inner
+            .journal
+            .promote_pin_winner_with_digest(
+                promote_key,
+                branch_id,
+                snapshot_id,
+                diff_digest,
+                diff_bytes,
+            )
+            .map_err(map_promote_error)
+    }
+
+    /// Transition `WinnerPinned` -> `Mode1Applying` only if persisted metadata
+    /// matches `(expected_digest, expected_bytes)`.
+    ///
+    /// # Errors
+    /// Returns [`ApplicationError::Conflict`] on metadata mismatch or invalid state.
+    pub fn promote_begin_mode1_apply_checked(
+        &self,
+        promote_key: &str,
+        expected_digest: [u8; 32],
+        expected_bytes: u64,
+    ) -> Result<(PromoteRecord, PromoteBindingMetadata), ApplicationError> {
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        inner
+            .journal
+            .promote_begin_mode1_apply_checked(promote_key, expected_digest, expected_bytes)
+            .map_err(map_promote_error)
+    }
+
+    /// Atomically persist `diff_applied = true` while in `Mode1Applying` for
+    /// matching `(expected_digest, expected_bytes)`.
+    ///
+    /// # Errors
+    /// Returns [`ApplicationError::Conflict`] on metadata mismatch or invalid state.
+    pub fn promote_mark_diff_applied(
+        &self,
+        promote_key: &str,
+        expected_digest: [u8; 32],
+        expected_bytes: u64,
+    ) -> Result<(PromoteRecord, PromoteBindingMetadata), ApplicationError> {
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        inner
+            .journal
+            .promote_mark_diff_applied(promote_key, expected_digest, expected_bytes)
+            .map_err(map_promote_error)
+    }
+
+    /// Commit Mode 1 at `mode1_version` only after verifying metadata matches
+    /// `(expected_digest, expected_bytes)` and `diff_applied == true`.
+    ///
+    /// # Errors
+    /// Returns [`ApplicationError::Invalid`] if `mode1_version == 0` or
+    /// [`ApplicationError::Conflict`] on metadata mismatch, unapplied diff, or invalid state.
+    pub fn promote_commit_verified_mode1(
+        &self,
+        promote_key: &str,
+        mode1_version: u64,
+        expected_digest: [u8; 32],
+        expected_bytes: u64,
+    ) -> Result<(PromoteRecord, PromoteBindingMetadata), ApplicationError> {
+        let mut inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        inner
+            .journal
+            .promote_commit_verified_mode1(
+                promote_key,
+                mode1_version,
+                expected_digest,
+                expected_bytes,
+            )
+            .map_err(map_promote_error)
+    }
+
+    /// Verify `diff_applied` when metadata exists, run `promote_delete_mode2_winner`,
+    /// and reload `(PromoteRecord, Option<PromoteBindingMetadata>)` under lock.
+    ///
+    /// # Errors
+    /// Returns [`ApplicationError::Conflict`] if preconditions fail (including
+    /// `diff_applied == false` when metadata exists) or [`ApplicationError::Failed`]
+    /// if `delete_mode2_winner` fails.
+    pub fn promote_settle_with_metadata<F, E>(
+        &self,
+        promote_key: &str,
+        delete_mode2_winner: F,
+    ) -> Result<(PromoteRecord, Option<PromoteBindingMetadata>), ApplicationError>
+    where
+        F: FnOnce(&PromoteRecord) -> Result<(), E>,
+    {
+        {
+            let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+            let (_, meta) = inner
+                .journal
+                .promote_load_with_metadata(promote_key)
+                .map_err(map_journal)?;
+            if let Some(meta) = meta
+                && !meta.diff_applied
+            {
+                return Err(ApplicationError::Conflict);
+            }
+        }
+        let _settled = self.promote_delete_mode2_winner(promote_key, delete_mode2_winner)?;
+        let inner = self.inner.lock().map_err(|_| ApplicationError::Busy)?;
+        let (record, meta) = inner
+            .journal
+            .promote_load_with_metadata(promote_key)
+            .map_err(map_journal)?;
+        if let Some(meta) = meta
+            && !meta.diff_applied
+        {
+            return Err(ApplicationError::Conflict);
+        }
+        Ok((record, meta))
     }
 }
 
@@ -410,5 +554,154 @@ mod tests {
             Err(ApplicationError::Conflict)
         );
         assert_eq!(delete_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn verified_metadata_rejects_altered_digest_or_bytes_on_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("promote-meta-conflict.db");
+        let key = "sess-1:1:1";
+        let digest = [0x42; 32];
+        let other_digest = [0x99; 32];
+
+        let app = fresh_app(&db);
+        let (rec, meta) = app
+            .promote_pin_winner_with_digest(key, 10, 20, digest, 512)
+            .unwrap();
+        assert_eq!(rec.state, PromoteState::WinnerPinned);
+        assert_eq!(
+            meta,
+            PromoteBindingMetadata {
+                diff_digest: digest,
+                diff_bytes: 512,
+                diff_applied: false,
+            }
+        );
+
+        assert_eq!(
+            app.promote_pin_winner_with_digest(key, 10, 20, other_digest, 512),
+            Err(ApplicationError::Conflict)
+        );
+        assert_eq!(
+            app.promote_pin_winner_with_digest(key, 10, 20, digest, 513),
+            Err(ApplicationError::Conflict)
+        );
+        assert_eq!(
+            app.promote_pin_winner_with_digest(key, 11, 20, digest, 512),
+            Err(ApplicationError::Conflict)
+        );
+        assert_eq!(
+            app.promote_begin_mode1_apply_checked(key, other_digest, 512),
+            Err(ApplicationError::Conflict)
+        );
+        assert_eq!(
+            app.promote_begin_mode1_apply_checked(key, digest, 513),
+            Err(ApplicationError::Conflict)
+        );
+    }
+
+    #[test]
+    fn verified_commit_refuses_before_diff_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("promote-meta-unapplied.db");
+        let key = "sess-1:1:2";
+        let digest = [0x55; 32];
+
+        let app = fresh_app(&db);
+        app.promote_pin_winner_with_digest(key, 12, 24, digest, 256)
+            .unwrap();
+        app.promote_begin_mode1_apply_checked(key, digest, 256)
+            .unwrap();
+
+        assert_eq!(
+            app.promote_commit_verified_mode1(key, 7, digest, 256),
+            Err(ApplicationError::Conflict)
+        );
+        assert_eq!(
+            app.promote_record(key).unwrap().state,
+            PromoteState::Mode1Applying
+        );
+    }
+
+    #[test]
+    fn verified_flow_succeeds_and_preserves_diff_applied_across_reopen_and_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("promote-meta-happy.db");
+        let key = "sess-1:2:9";
+        let digest = [0xAB; 32];
+
+        let app = fresh_app(&db);
+        let (pinned, pin_meta) = app
+            .promote_pin_winner_with_digest(key, 100, 200, digest, 1024)
+            .unwrap();
+        assert_eq!(pinned.state, PromoteState::WinnerPinned);
+        assert!(!pin_meta.diff_applied);
+
+        let (applying, apply_meta) = app
+            .promote_begin_mode1_apply_checked(key, digest, 1024)
+            .unwrap();
+        assert_eq!(applying.state, PromoteState::Mode1Applying);
+        assert!(!apply_meta.diff_applied);
+
+        let (still_applying, marked_meta) =
+            app.promote_mark_diff_applied(key, digest, 1024).unwrap();
+        assert_eq!(still_applying.state, PromoteState::Mode1Applying);
+        assert!(marked_meta.diff_applied);
+
+        // Replaying pin in Mode1Applying must never reset diff_applied to false.
+        let (replayed_pin, replayed_pin_meta) = app
+            .promote_pin_winner_with_digest(key, 100, 200, digest, 1024)
+            .unwrap();
+        assert_eq!(replayed_pin.state, PromoteState::Mode1Applying);
+        assert!(replayed_pin_meta.diff_applied);
+
+        let (committed, commit_meta) = app
+            .promote_commit_verified_mode1(key, 99, digest, 1024)
+            .unwrap();
+        assert_eq!(committed.state, PromoteState::Mode1Committed);
+        assert_eq!(committed.mode1_commit_version, 99);
+        assert!(commit_meta.diff_applied);
+        drop(app);
+
+        let reopened = reopen_app(&db);
+        let (loaded_rec, loaded_meta) = reopened.promote_record_with_metadata(key).unwrap();
+        assert_eq!(loaded_rec.state, PromoteState::Mode1Committed);
+        assert_eq!(
+            loaded_meta,
+            Some(PromoteBindingMetadata {
+                diff_digest: digest,
+                diff_bytes: 1024,
+                diff_applied: true,
+            })
+        );
+
+        let delete_calls = AtomicUsize::new(0);
+        let (settled, settle_meta) = reopened
+            .promote_settle_with_metadata(key, |_| {
+                delete_calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(settled.state, PromoteState::Settled);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            settle_meta,
+            Some(PromoteBindingMetadata {
+                diff_digest: digest,
+                diff_bytes: 1024,
+                diff_applied: true,
+            })
+        );
+
+        // Replay after Settled preserves diff_applied and does not delete twice.
+        let (replayed_settled, replayed_settle_meta) = reopened
+            .promote_settle_with_metadata(key, |_| {
+                delete_calls.fetch_add(1, Ordering::SeqCst);
+                Ok::<(), ()>(())
+            })
+            .unwrap();
+        assert_eq!(replayed_settled, settled);
+        assert_eq!(replayed_settle_meta, settle_meta);
+        assert_eq!(delete_calls.load(Ordering::SeqCst), 1);
     }
 }

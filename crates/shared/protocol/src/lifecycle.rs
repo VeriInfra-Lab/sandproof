@@ -10,6 +10,8 @@ mod digest;
 mod identity;
 mod manifest;
 mod observation;
+mod promote;
+mod promote_diff;
 mod public;
 mod renewal;
 mod request;
@@ -34,6 +36,17 @@ pub use manifest::{
 };
 pub use observation::{
     CreateObservation, CreateRefusalReason, CurrentCreateReadiness, CurrentReadyFacts,
+};
+pub use promote::{
+    PROMOTE_BODY_BYTES, PROMOTE_PATH, PROMOTE_QUERY_BODY_BYTES, PROMOTE_QUERY_PATH,
+    PromoteRequestAdmission, PublicPromoteRequest, PublicPromoteState, PublicPromoteView,
+    format_promote_key, valid_promote_key_for_session, validate_public_promote_request,
+};
+pub use promote_diff::{
+    MAX_PROMOTE_DIFF_BYTES, MAX_PROMOTE_DIFF_ENTRIES, MAX_PROMOTE_PATH_BYTES,
+    PROMOTE_DIFF_FORMAT_VERSION, PROMOTE_DIFF_HASH_DOMAIN, PromoteDiffEntryDecision,
+    PromoteDiffManifest, PromoteDiffOp, PromotePathFlags, decide_promote_diff_entry,
+    inspect_promote_diff_path,
 };
 pub use public::{
     CreateParameters, PublicAcceptance, PublicCreateRequest, PublicDestroyRequest,

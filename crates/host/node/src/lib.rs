@@ -48,3 +48,12 @@ pub use linux::{
 pub mod full_snapshot;
 
 pub mod branch_recovery;
+
+/// Debug-only deterministic crash boundary for Mode 2 -> Mode 1 winner promote.
+/// Compiles to a no-op in release builds and non-Linux targets.
+pub fn promote_fault_point(stage: &str) {
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    adapter::faults::hit_promote_stage(stage);
+    #[cfg(not(all(target_os = "linux", debug_assertions)))]
+    let _ = stage;
+}

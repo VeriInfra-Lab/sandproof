@@ -169,6 +169,12 @@ pub async fn handle(branch: Arc<BranchHandle>, request: Request<Body>) -> Respon
         (Method::POST, "/process.Process/SendSignal") => {
             handle_process_signal(&branch, request).await
         }
+        (Method::POST, "/promote/export-diff") => {
+            super::promote_diff::handle_export_diff(&branch, request).await
+        }
+        (Method::POST, "/promote/apply-diff") => {
+            super::promote_diff::handle_apply_diff(&branch, request).await
+        }
         _ => error_response(StatusCode::NOT_FOUND, "route not found", false),
     }
 }
@@ -192,7 +198,7 @@ struct BranchInitPayload {
     env_vars: Option<BTreeMap<String, String>>,
 }
 
-async fn read_bounded_body(
+pub(super) async fn read_bounded_body(
     branch: &BranchHandle,
     body: Body,
     limit: usize,
@@ -1424,7 +1430,7 @@ async fn handle_process_signal(branch: &BranchHandle, request: Request<Body>) ->
     }
 }
 
-fn map_branch_path_error(err: BranchPathError) -> Response {
+pub(super) fn map_branch_path_error(err: BranchPathError) -> Response {
     let (status, msg) = match err {
         BranchPathError::Traversal => (StatusCode::FORBIDDEN, "path escapes branch root"),
         BranchPathError::NotFound => (StatusCode::NOT_FOUND, "path not found"),
@@ -1443,7 +1449,7 @@ fn map_branch_path_error(err: BranchPathError) -> Response {
     error_response(status, msg, false)
 }
 
-fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
+pub(super) fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
     match serde_json::to_vec(value) {
         Ok(body) => (status, [("content-type", "application/json")], body).into_response(),
         Err(_) => error_response(
@@ -1454,7 +1460,7 @@ fn json_response(status: StatusCode, value: &impl Serialize) -> Response {
     }
 }
 
-fn error_response(status: StatusCode, message: &str, close: bool) -> Response {
+pub(super) fn error_response(status: StatusCode, message: &str, close: bool) -> Response {
     let body = serde_json::json!({
         "code": status.as_u16(),
         "message": message,

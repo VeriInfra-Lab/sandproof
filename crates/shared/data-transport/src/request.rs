@@ -17,6 +17,9 @@ fn operation(method: &Method, path: &str) -> Option<(DataKind, bool)> {
             _ => None,
         };
     }
+    if path == "/promote/apply-diff" && method == Method::POST {
+        return Some((DataKind::FileWrite, true));
+    }
     if let Some(name) = path.strip_prefix("/filesystem.Filesystem/") {
         if method != Method::POST {
             return None;
@@ -68,4 +71,26 @@ pub fn access_token(headers: &axum::http::HeaderMap) -> Result<String, StatusCod
         .to_str()
         .map(str::to_owned)
         .map_err(|_| StatusCode::UNAUTHORIZED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn promote_apply_diff_route_requires_post_and_file_write() {
+        let post_req = Request::builder()
+            .method(Method::POST)
+            .uri("/promote/apply-diff")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(request_kind(&post_req), Ok((DataKind::FileWrite, true)));
+
+        let get_req = Request::builder()
+            .method(Method::GET)
+            .uri("/promote/apply-diff")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(request_kind(&get_req), Err(StatusCode::NOT_FOUND));
+    }
 }

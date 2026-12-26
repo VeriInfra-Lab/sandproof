@@ -126,3 +126,54 @@ pub(super) fn refuse_reclaim(action: &WorkAction<core::EffectId>, variable: &str
         .and_then(|value| value.parse::<u64>().ok())
         == Some(action.command.command().sandbox().0)
 }
+
+#[cfg(debug_assertions)]
+pub(crate) fn hit_promote_stage(stage: &str) {
+    if matches!(
+        stage,
+        "after_promote_pin_winner" | "mid_promote_mode1_apply" | "after_promote_mode1_commit"
+    ) && std::env::var("SANDPROOF_TEST_EXIT_PROMOTE_STAGE")
+        .ok()
+        .as_deref()
+        == Some(stage)
+    {
+        std::process::exit(86);
+    }
+}
+
+#[cfg(all(test, debug_assertions))]
+mod tests {
+    use super::hit_promote_stage;
+
+    #[test]
+    fn promote_stage_exit_child() {
+        if std::env::var("SANDPROOF_TEST_RUN_PROMOTE_CHILD").as_deref() == Ok("1") {
+            let stage = std::env::var("SANDPROOF_TEST_EXIT_PROMOTE_STAGE").unwrap_or_default();
+            hit_promote_stage(&stage);
+            panic!("expected hit_promote_stage({stage}) to exit with 86");
+        }
+    }
+
+    #[test]
+    fn promote_fault_stages_exit_with_86_in_subprocess() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let child_test = "adapter::faults::tests::promote_stage_exit_child";
+        for stage in [
+            "after_promote_pin_winner",
+            "mid_promote_mode1_apply",
+            "after_promote_mode1_commit",
+        ] {
+            let status = std::process::Command::new(&exe)
+                .args(["--exact", child_test, "--nocapture"])
+                .env("SANDPROOF_TEST_RUN_PROMOTE_CHILD", "1")
+                .env("SANDPROOF_TEST_EXIT_PROMOTE_STAGE", stage)
+                .status()
+                .expect("spawn child test process");
+            assert_eq!(
+                status.code(),
+                Some(86),
+                "expected exit code 86 for promote fault stage {stage}"
+            );
+        }
+    }
+}

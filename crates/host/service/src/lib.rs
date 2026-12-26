@@ -29,6 +29,7 @@ pub use checkpoint_save::{CheckpointGuestBinding, CheckpointGuestPort};
 mod driver;
 mod facade;
 mod observation;
+mod promote;
 mod status_admission;
 pub use driver::{DriveReport, DriverConfig, TemplateSource};
 pub use facade::HostFacade;

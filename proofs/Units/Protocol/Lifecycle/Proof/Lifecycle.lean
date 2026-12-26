@@ -1438,4 +1438,106 @@ theorem manifest_file_and_drive_bounds_spec_ok : ManifestFileAndDriveBoundsSpec 
           · simp only [↓reduceIte, reduceCtorEq, false_and, false_or, hGe2, hLt18, true_and, and_true]
             exact check_tail_iff path_matches length running_total next_total
 
+/-! ## Theorem 15: `validate_public_promote_request` -/
+
+@[qedup.proof of := ValidatePublicPromoteRequestExhaustive]
+theorem validate_public_promote_request_exhaustive_ok :
+    ValidatePublicPromoteRequestExhaustive := by
+  intro winner_branch_id winner_snapshot_id expected_accepted_version
+    diff_bytes max_diff_bytes expected_version_matches
+  unfold lifecycle.promote.validate_public_promote_request
+  by_cases hw1 : winner_branch_id = 0#u64
+  · have hv1 : winner_branch_id.val = 0 := by rw [hw1]; rfl
+    simp [hw1, hv1]
+  · have hv1 : winner_branch_id.val ≠ 0 := fun h => hw1 (UScalar.eq_of_val_eq h)
+    by_cases hw2 : winner_snapshot_id = 0#u64
+    · have hv2 : winner_snapshot_id.val = 0 := by rw [hw2]; rfl
+      simp [hw1, hw2, hv1, hv2]
+    · have hv2 : winner_snapshot_id.val ≠ 0 := fun h => hw2 (UScalar.eq_of_val_eq h)
+      by_cases hv : expected_accepted_version = 0#u64
+      · have hvv : expected_accepted_version.val = 0 := by rw [hv]; rfl
+        simp [hw1, hw2, hv, hv1, hv2, hvv]
+      · have hvv : expected_accepted_version.val ≠ 0 := fun h => hv (UScalar.eq_of_val_eq h)
+        by_cases hd : diff_bytes > max_diff_bytes
+        · have hdv : diff_bytes.val > max_diff_bytes.val := by scalar_tac
+          have hnd : ¬(diff_bytes.val ≤ max_diff_bytes.val) := by omega
+          simp [hw1, hw2, hv, hd, hv1, hv2, hvv, hdv, hnd]
+        · have hdv : diff_bytes.val ≤ max_diff_bytes.val := by scalar_tac
+          have hnd : ¬(diff_bytes.val > max_diff_bytes.val) := by omega
+          cases expected_version_matches <;>
+            simp [hw1, hw2, hv, hd, hv1, hv2, hvv, hdv, hnd]
+
+/-! ## Theorem 16: `decide_promote_diff_entry` (exhaustive) -/
+
+@[qedup.proof of := PromoteDiffEntryExhaustive]
+theorem promote_diff_entry_exhaustive_ok : PromoteDiffEntryExhaustive := by
+  intro is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+    entry_bytes cumulative_bytes max_total_bytes entry_count max_entries
+  unfold lifecycle.promote_diff.decide_promote_diff_entry
+  cases is_absolute <;> try (simp; done)
+  cases has_parent_dir <;> try (simp; done)
+  cases is_symlink <;> try (simp; done)
+  cases is_hardlink <;> try (simp; done)
+  cases is_special_device <;> try (simp; done)
+  simp only [Bool.false_eq_true, ↓reduceIte, or_self, false_and, true_and, lift, bind_tc_ok,
+    ok.injEq, reduceCtorEq, false_iff, true_iff]
+  cases hBytes : U64.checked_add cumulative_bytes entry_bytes with
+  | none =>
+    have hOv := (u64_checked_add_none_iff cumulative_bytes entry_bytes).mp hBytes
+    refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> simp [hOv] <;> omega
+  | some next_bytes =>
+    rcases (u64_checked_add_some_iff cumulative_bytes entry_bytes next_bytes).mp hBytes with
+      ⟨hBLe, hBVal⟩
+    have hNotBOv : ¬(cumulative_bytes.val + entry_bytes.val > Std.U64.max) := by omega
+    cases hCnt : U64.checked_add entry_count 1#u64 with
+    | none =>
+      have hCOv := (u64_checked_add_none_iff entry_count 1#u64).mp hCnt
+      have hCOv' : entry_count.val + 1 > Std.U64.max := by scalar_tac
+      refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> simp [hCOv'] <;> omega
+    | some next_entries =>
+      rcases (u64_checked_add_some_iff entry_count 1#u64 next_entries).mp hCnt with
+        ⟨hCLe, hCVal⟩
+      have hCLe' : entry_count.val + 1 ≤ Std.U64.max := by scalar_tac
+      have hCVal' : next_entries.val = entry_count.val + 1 := by scalar_tac
+      have hNotCOv : ¬(entry_count.val + 1 > Std.U64.max) := by omega
+      by_cases hCapB : next_bytes > max_total_bytes
+      · have hCapBV : cumulative_bytes.val + entry_bytes.val > max_total_bytes.val := by
+          scalar_tac
+        have hNotCapB : ¬(cumulative_bytes.val + entry_bytes.val ≤ max_total_bytes.val) := by omega
+        simp [hCapB, hCapBV, hNotCapB]
+      · have hCapBV : cumulative_bytes.val + entry_bytes.val ≤ max_total_bytes.val := by
+          scalar_tac
+        have hNotCapB : ¬(cumulative_bytes.val + entry_bytes.val > max_total_bytes.val) := by omega
+        by_cases hCapC : next_entries > max_entries
+        · have hCapCV : entry_count.val + 1 > max_entries.val := by scalar_tac
+          have hNotCapC : ¬(entry_count.val + 1 ≤ max_entries.val) := by omega
+          simp [hCapB, hCapC, hCapCV, hNotCapC]
+        · have hCapCV : entry_count.val + 1 ≤ max_entries.val := by scalar_tac
+          have hNotCapC : ¬(entry_count.val + 1 > max_entries.val) := by omega
+          simp [hCapB, hCapC, hBLe, hCLe', hCapBV, hCapCV, hNotBOv, hNotCOv, hNotCapB, hNotCapC]
+
+/-! ## Theorem 17: `decide_promote_diff_entry` (forbids symlink/escape) -/
+
+@[qedup.proof of := PromoteDiffForbidsSymlinkEscape]
+theorem promote_diff_forbids_symlink_escape_ok : PromoteDiffForbidsSymlinkEscape := by
+  intro is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+    entry_bytes cumulative_bytes max_total_bytes entry_count max_entries hFlag hApply
+  have hEx := (promote_diff_entry_exhaustive_ok
+    is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+    entry_bytes cumulative_bytes max_total_bytes entry_count max_entries).2.2.2.2
+  rcases hEx.mp hApply with ⟨hAbs, hPar, hSym, hHard, hSpec, _⟩
+  rcases hFlag with h | h | h | h | h <;> simp_all
+
+/-! ## Theorem 18: `decide_promote_diff_entry` (quota monotonicity) -/
+
+@[qedup.proof of := PromoteDiffQuotaMonotone]
+theorem promote_diff_quota_monotone_ok : PromoteDiffQuotaMonotone := by
+  intro is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+    entry_bytes cumulative_bytes max_total_bytes entry_count max_entries hApply
+  have hEx := (promote_diff_entry_exhaustive_ok
+    is_absolute has_parent_dir is_symlink is_hardlink is_special_device
+    entry_bytes cumulative_bytes max_total_bytes entry_count max_entries).2.2.2.2
+  rcases hEx.mp hApply with ⟨_, _, _, _, _, hBOv, hCOv, hBCap, hCCap⟩
+  exact ⟨hBOv, hBCap, hCOv, hCCap, Nat.le_add_right _ _, Nat.lt_succ_self _⟩
+
 end Proofs.Units.Protocol.Lifecycle

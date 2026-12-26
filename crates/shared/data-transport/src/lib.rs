@@ -93,6 +93,22 @@ pub async fn prepare_body(
         && request.method() == Method::POST
     {
         request = prepare_upload(request, limits, gzip_upload).await?;
+    } else if request.uri().path() == "/promote/apply-diff" && request.method() == Method::POST {
+        let (parts, body) = request.into_parts();
+        let Ok(bytes) = to_bytes(body, sandproof_protocol::lifecycle::PROMOTE_BODY_BYTES).await
+        else {
+            let status = if parts
+                .extensions
+                .get::<Activity>()
+                .is_some_and(Activity::timed_out)
+            {
+                StatusCode::REQUEST_TIMEOUT
+            } else {
+                StatusCode::PAYLOAD_TOO_LARGE
+            };
+            return Err(response(status));
+        };
+        request = Request::from_parts(parts, Body::from(bytes));
     } else if file_request {
         let (parts, body) = request.into_parts();
         let budget = limits.map_or(FILE_REQUEST_LIMIT, |value| value.rpc_request_bytes);
@@ -208,7 +224,8 @@ pub async fn forward_request(
     let gzip = request.extensions().get::<gzip_upload::Progress>().cloned();
     let activity = request.extensions().get::<Activity>().cloned();
     let file_response = request.uri().path() == "/files"
-        || request.uri().path().starts_with("/filesystem.Filesystem/");
+        || request.uri().path().starts_with("/filesystem.Filesystem/")
+        || request.uri().path() == "/promote/apply-diff";
     let file_download = request.uri().path() == "/files" && request.method() == Method::GET;
     // Start/Connect carry a potentially long guest output stream. Backpressure,
     // connection admission and revocation bound host residency, not total bytes.
@@ -323,3 +340,53 @@ fn response_limit(limits: Option<&TransferLimits>, file_download: bool) -> usize
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod promote_tests {
+    use super::*;
+    use axum::body::Bytes;
+    use futures_util::stream;
+    use http_body_util::BodyExt;
+    use sandproof_protocol::lifecycle::PROMOTE_BODY_BYTES;
+
+    #[tokio::test]
+    async fn promote_apply_diff_allows_promote_body_bytes_and_rejects_excess() {
+        let oversized = vec![b'a'; FILE_REQUEST_LIMIT + 1024];
+        let req = Request::builder()
+            .version(Version::HTTP_11)
+            .method(Method::POST)
+            .uri("/promote/apply-diff")
+            .body(Body::from(oversized.clone()))
+            .unwrap();
+        let limits = TransferLimits::fixture();
+        let prepared = prepare_body(req, true, Some(&limits)).await.unwrap();
+        let collected = prepared.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(collected.len(), oversized.len());
+
+        let too_large = Body::from(vec![b'b'; PROMOTE_BODY_BYTES + 1]);
+        let req_too_large = Request::builder()
+            .version(Version::HTTP_11)
+            .method(Method::POST)
+            .uri("/promote/apply-diff")
+            .body(too_large)
+            .unwrap();
+        let err = prepare_body(req_too_large, true, Some(&limits))
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn promote_apply_diff_returns_request_timeout_when_idle() {
+        let pending_body = Body::from_stream(stream::pending::<Result<Bytes, io::Error>>());
+        let req = Request::builder()
+            .version(Version::HTTP_11)
+            .method(Method::POST)
+            .uri("/promote/apply-diff")
+            .body(pending_body)
+            .unwrap();
+        let limits = TransferLimits::fixture();
+        let err = prepare_body(req, true, Some(&limits)).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::REQUEST_TIMEOUT);
+    }
+}

@@ -36,6 +36,7 @@ EXPECTED_TOOLS = {
     "sandbox_status",
     "sandbox_branch_speculate",
     "sandbox_promote",
+    "verinest_promote",
 }
 
 

@@ -23,7 +23,22 @@ const PROMOTE_RECORDS_SQL: &str = "CREATE TABLE IF NOT EXISTS promote_records(
     mode1_durable INTEGER NOT NULL CHECK(mode1_durable IN (0,1))
 );";
 
+const PROMOTE_METADATA_SQL: &str = "CREATE TABLE IF NOT EXISTS promote_metadata(
+    promote_key TEXT PRIMARY KEY NOT NULL CHECK(length(promote_key)>0 AND length(promote_key)<=256),
+    diff_digest BLOB NOT NULL CHECK(length(diff_digest)=32),
+    diff_bytes INTEGER NOT NULL CHECK(diff_bytes>=0),
+    diff_applied INTEGER NOT NULL CHECK(diff_applied IN (0,1))
+);";
+
 const MAX_PROMOTE_KEY_BYTES: usize = 256;
+
+/// Verified diff binding metadata persisted alongside a [`PromoteRecord`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromoteBindingMetadata {
+    pub diff_digest: [u8; 32],
+    pub diff_bytes: u64,
+    pub diff_applied: bool,
+}
 
 /// Combined storage and pure promotion transition errors.
 #[derive(Debug)]
@@ -88,12 +103,24 @@ fn from_sql_bool(value: i64) -> Result<bool, JournalError> {
     }
 }
 
-fn table_exists(connection: &Connection) -> Result<bool, JournalError> {
+fn from_sql_digest(bytes: Vec<u8>) -> Result<[u8; 32], JournalError> {
+    bytes.try_into().map_err(|_| JournalError::CorruptStore)
+}
+
+fn table_exists(connection: &Connection, table_name: &str) -> Result<bool, JournalError> {
     Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='promote_records')",
-        [],
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [table_name],
         |row| row.get(0),
     )?)
+}
+
+fn ensure_promote_tables_tx(tx: &WorldTransaction<'_>) -> Result<(), JournalError> {
+    tx.execute_batch(PROMOTE_RECORDS_SQL)
+        .map_err(JournalError::from)?;
+    tx.execute_batch(PROMOTE_METADATA_SQL)
+        .map_err(JournalError::from)?;
+    Ok(())
 }
 
 fn load_record_conn(
@@ -101,7 +128,7 @@ fn load_record_conn(
     promote_key: &str,
 ) -> Result<PromoteRecord, JournalError> {
     validate_promote_key(promote_key)?;
-    if !table_exists(connection)? {
+    if !table_exists(connection, "promote_records")? {
         return Ok(promote_record_idle());
     }
     let row: Option<(String, i64, i64, i64, i64, i64)> = connection
@@ -168,6 +195,67 @@ fn save_record_tx(
     Ok(())
 }
 
+fn load_metadata_conn(
+    connection: &Connection,
+    promote_key: &str,
+) -> Result<Option<PromoteBindingMetadata>, JournalError> {
+    validate_promote_key(promote_key)?;
+    if !table_exists(connection, "promote_metadata")? {
+        return Ok(None);
+    }
+    let row: Option<(Vec<u8>, i64, i64)> = connection
+        .query_row(
+            "SELECT diff_digest,diff_bytes,diff_applied FROM promote_metadata WHERE promote_key=?1",
+            [promote_key],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?;
+    let Some((digest_blob, diff_bytes, diff_applied)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(PromoteBindingMetadata {
+        diff_digest: from_sql_digest(digest_blob)?,
+        diff_bytes: from_sql_u64(diff_bytes)?,
+        diff_applied: from_sql_bool(diff_applied)?,
+    }))
+}
+
+fn save_metadata_tx(
+    tx: &WorldTransaction<'_>,
+    promote_key: &str,
+    meta: PromoteBindingMetadata,
+) -> Result<(), JournalError> {
+    tx.execute(
+        "INSERT INTO promote_metadata(promote_key,diff_digest,diff_bytes,diff_applied)
+         VALUES (?1,?2,?3,?4)
+         ON CONFLICT(promote_key) DO UPDATE SET
+            diff_digest=excluded.diff_digest,
+            diff_bytes=excluded.diff_bytes,
+            diff_applied=excluded.diff_applied",
+        params![
+            promote_key,
+            meta.diff_digest.as_slice(),
+            as_sql_u64(meta.diff_bytes)?,
+            i64::from(meta.diff_applied),
+        ],
+    )?;
+    Ok(())
+}
+
+fn require_matching_metadata(
+    meta: Option<PromoteBindingMetadata>,
+    expected_digest: [u8; 32],
+    expected_bytes: u64,
+) -> Result<PromoteBindingMetadata, PromoteJournalError> {
+    let Some(existing_meta) = meta else {
+        return Err(PromoteError::ConflictingWinner.into());
+    };
+    if existing_meta.diff_digest != expected_digest || existing_meta.diff_bytes != expected_bytes {
+        return Err(PromoteError::ConflictingWinner.into());
+    }
+    Ok(existing_meta)
+}
+
 fn transition_promote_record(
     journal: &mut ControllerJournal,
     promote_key: &str,
@@ -176,8 +264,7 @@ fn transition_promote_record(
 ) -> Result<PromoteRecord, PromoteJournalError> {
     validate_promote_key(promote_key)?;
     let tx = WorldTransaction::begin(&mut journal.journal.connection, &journal.committed_world)?;
-    tx.execute_batch(PROMOTE_RECORDS_SQL)
-        .map_err(JournalError::from)?;
+    ensure_promote_tables_tx(&tx)?;
     let current = load_record_conn(&tx, promote_key)?;
     let next = step(current)?;
     save_record_tx(&tx, promote_key, next)?;
@@ -289,6 +376,162 @@ impl ControllerJournal {
         transition_promote_record(self, promote_key, crashes, |rec| {
             commit_promote_mode1(rec, mode1_version)
         })
+    }
+
+    /// Load the durable `PromoteRecord` and optional diff binding metadata for
+    /// `promote_key`.
+    ///
+    /// # Errors
+    /// Rejects invalid keys, store identity mismatches, or corrupt persisted rows.
+    pub fn promote_load_with_metadata(
+        &self,
+        promote_key: &str,
+    ) -> Result<(PromoteRecord, Option<PromoteBindingMetadata>), JournalError> {
+        self.committed_world
+            .ensure_ready(&self.journal.connection)?;
+        let record = load_record_conn(&self.journal.connection, promote_key)?;
+        let meta = load_metadata_conn(&self.journal.connection, promote_key)?;
+        Ok((record, meta))
+    }
+
+    /// Pin a Mode 2 winner `(branch_id, snapshot_id)` together with verified diff
+    /// binding metadata `(diff_digest, diff_bytes)` atomically in `SQLite`.
+    ///
+    /// # Errors
+    /// Propagates storage errors and ordered `PromoteError` rejections.
+    pub fn promote_pin_winner_with_digest(
+        &mut self,
+        promote_key: &str,
+        branch_id: u64,
+        snapshot_id: u64,
+        diff_digest: [u8; 32],
+        diff_bytes: u64,
+    ) -> Result<(PromoteRecord, PromoteBindingMetadata), PromoteJournalError> {
+        validate_promote_key(promote_key)?;
+        if branch_id == 0 || snapshot_id == 0 {
+            return Err(PromoteError::InvalidWinner.into());
+        }
+        let _ = as_sql_u64(diff_bytes)?;
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        ensure_promote_tables_tx(&tx)?;
+        let current = load_record_conn(&tx, promote_key)?;
+        let meta = load_metadata_conn(&tx, promote_key)?;
+        match current.state {
+            PromoteState::Idle => {
+                if meta.is_some() {
+                    return Err(JournalError::CorruptStore.into());
+                }
+                let next = begin_promote_pin_winner(current, branch_id, snapshot_id)?;
+                let next_meta = PromoteBindingMetadata {
+                    diff_digest,
+                    diff_bytes,
+                    diff_applied: false,
+                };
+                save_record_tx(&tx, promote_key, next)?;
+                save_metadata_tx(&tx, promote_key, next_meta)?;
+                tx.commit()?;
+                Ok((next, next_meta))
+            }
+            PromoteState::WinnerPinned | PromoteState::Mode1Applying => {
+                let Some(existing_meta) = meta else {
+                    return Err(PromoteError::ConflictingWinner.into());
+                };
+                if current.winner_branch_id == branch_id
+                    && current.winner_snapshot_id == snapshot_id
+                    && current.winner_pinned_mode2
+                    && !current.mode1_durable
+                    && existing_meta.diff_digest == diff_digest
+                    && existing_meta.diff_bytes == diff_bytes
+                {
+                    tx.commit()?;
+                    Ok((current, existing_meta))
+                } else {
+                    Err(PromoteError::ConflictingWinner.into())
+                }
+            }
+            PromoteState::Mode1Committed | PromoteState::Settled => {
+                Err(PromoteError::InvalidState.into())
+            }
+        }
+    }
+
+    /// Transition `WinnerPinned` -> `Mode1Applying` after verifying persisted
+    /// metadata matches `(expected_digest, expected_bytes)`.
+    ///
+    /// # Errors
+    /// Propagates storage errors and ordered `PromoteError` rejections.
+    pub fn promote_begin_mode1_apply_checked(
+        &mut self,
+        promote_key: &str,
+        expected_digest: [u8; 32],
+        expected_bytes: u64,
+    ) -> Result<(PromoteRecord, PromoteBindingMetadata), PromoteJournalError> {
+        validate_promote_key(promote_key)?;
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        ensure_promote_tables_tx(&tx)?;
+        let current = load_record_conn(&tx, promote_key)?;
+        let meta = load_metadata_conn(&tx, promote_key)?;
+        let existing_meta = require_matching_metadata(meta, expected_digest, expected_bytes)?;
+        let next = begin_promote_mode1_apply(current)?;
+        save_record_tx(&tx, promote_key, next)?;
+        tx.commit()?;
+        Ok((next, existing_meta))
+    }
+
+    /// Atomically mark `diff_applied = true` while in `Mode1Applying` for the
+    /// matching `(expected_digest, expected_bytes)`.
+    ///
+    /// # Errors
+    /// Propagates storage errors and ordered `PromoteError` rejections.
+    pub fn promote_mark_diff_applied(
+        &mut self,
+        promote_key: &str,
+        expected_digest: [u8; 32],
+        expected_bytes: u64,
+    ) -> Result<(PromoteRecord, PromoteBindingMetadata), PromoteJournalError> {
+        validate_promote_key(promote_key)?;
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        ensure_promote_tables_tx(&tx)?;
+        let current = load_record_conn(&tx, promote_key)?;
+        let meta = load_metadata_conn(&tx, promote_key)?;
+        if current.state != PromoteState::Mode1Applying {
+            return Err(PromoteError::InvalidState.into());
+        }
+        let existing_meta = require_matching_metadata(meta, expected_digest, expected_bytes)?;
+        let next_meta = PromoteBindingMetadata {
+            diff_applied: true,
+            ..existing_meta
+        };
+        save_metadata_tx(&tx, promote_key, next_meta)?;
+        tx.commit()?;
+        Ok((current, next_meta))
+    }
+
+    /// Durably commit Mode 1 at `mode1_version` only after verifying metadata
+    /// matches `(expected_digest, expected_bytes)` and `diff_applied == true`.
+    ///
+    /// # Errors
+    /// Propagates storage errors and ordered `PromoteError` rejections.
+    pub fn promote_commit_verified_mode1(
+        &mut self,
+        promote_key: &str,
+        mode1_version: u64,
+        expected_digest: [u8; 32],
+        expected_bytes: u64,
+    ) -> Result<(PromoteRecord, PromoteBindingMetadata), PromoteJournalError> {
+        validate_promote_key(promote_key)?;
+        let tx = WorldTransaction::begin(&mut self.journal.connection, &self.committed_world)?;
+        ensure_promote_tables_tx(&tx)?;
+        let current = load_record_conn(&tx, promote_key)?;
+        let meta = load_metadata_conn(&tx, promote_key)?;
+        let existing_meta = require_matching_metadata(meta, expected_digest, expected_bytes)?;
+        if !existing_meta.diff_applied {
+            return Err(PromoteError::InvalidState.into());
+        }
+        let next = commit_promote_mode1(current, mode1_version)?;
+        save_record_tx(&tx, promote_key, next)?;
+        tx.commit()?;
+        Ok((next, existing_meta))
     }
 
     /// Settle promotion after deleting the Mode 2 winner, or replay `Settled` idempotently.

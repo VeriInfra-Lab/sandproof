@@ -62,6 +62,8 @@ pub mod guest_http;
 mod http;
 #[cfg(target_os = "linux")]
 mod metadata;
+#[cfg(target_os = "linux")]
+pub mod promote_apply;
 mod session;
 #[cfg(target_os = "linux")]
 pub use execution::{

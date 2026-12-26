@@ -8,16 +8,20 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsStr;
 use std::fs::File;
+use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rustix::fd::{AsFd, OwnedFd};
+#[cfg(target_os = "linux")]
+use rustix::fs::syncfs;
 use rustix::fs::{
-    AtFlags, CWD, Dir, Mode, OFlags, Stat, fcntl_getfl, fcntl_setfl, fstat, ftruncate, mkdirat,
-    open, openat, readlinkat_raw, statat, unlinkat,
+    AtFlags, CWD, Dir, Mode, OFlags, Stat, fchmod, fcntl_getfl, fcntl_setfl, fstat, fsync,
+    ftruncate, mkdirat, open, openat, readlinkat_raw, renameat, statat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::process::{
@@ -33,6 +37,40 @@ const MAX_REMOVE_VISITED: usize = 16_384;
 const MAX_TRAVERSAL_DEPTH: usize = 64;
 const MAX_LIST_DEPTH: u32 = 64;
 const MAX_LINUX_PID: u32 = 2_147_483_647;
+const PROMOTE_TEMP_RETRIES: u32 = 16;
+
+static PROMOTE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Live inode attributes observed with `AtFlags::SYMLINK_NOFOLLOW`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct RawLeafStat {
+    pub exists: bool,
+    pub is_dir: bool,
+    pub is_symlink: bool,
+    pub is_hardlink: bool,
+    pub is_special_device: bool,
+    pub mode: u32,
+    pub size: u64,
+}
+
+fn raw_leaf_stat_from_stat(st: &Stat) -> RawLeafStat {
+    let mode_type = st.st_mode & 0o170_000;
+    let is_dir = mode_type == 0o040_000;
+    let is_symlink = mode_type == 0o120_000;
+    let is_regular = mode_type == 0o100_000;
+    let is_hardlink = is_regular && st.st_nlink > 1;
+    let is_special_device = !is_dir && !is_symlink && !is_regular;
+    RawLeafStat {
+        exists: true,
+        is_dir,
+        is_symlink,
+        is_hardlink,
+        is_special_device,
+        mode: st.st_mode & 0o7777,
+        size: u64::try_from(st.st_size).unwrap_or(0),
+    }
+}
 
 /// Failure returned by branch-scoped path containment or command building.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +186,30 @@ impl ContainedRoot {
         }
         Ok(Self {
             canonical_root: canonical,
+            root_fd: Arc::new(root_fd),
+        })
+    }
+
+    /// Open `"/"` ONLY for Mode 1 guest daemon (`GuestHttp` `POST /promote/apply-diff`).
+    ///
+    /// NEVER use this in Mode 2 (`sandproof-branchd`), where every operation
+    /// must remain strictly confined to a branch's root directory via `ContainedRoot::open`.
+    ///
+    /// # Errors
+    /// Returns `BranchPathError::InvalidRoot` if `"/"` cannot be opened as a directory.
+    pub fn open_vm_root_for_promote() -> Result<Self, BranchPathError> {
+        let root_fd = open(
+            "/",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| BranchPathError::InvalidRoot)?;
+        let st = fstat(&root_fd).map_err(|_| BranchPathError::InvalidRoot)?;
+        if (st.st_mode & 0o170_000) != 0o040_000 {
+            return Err(BranchPathError::InvalidRoot);
+        }
+        Ok(Self {
+            canonical_root: PathBuf::from("/"),
             root_fd: Arc::new(root_fd),
         })
     }
@@ -406,6 +468,301 @@ impl ContainedRoot {
         Ok((host_path, canonical_guest))
     }
 
+    /// Stat a strict relative path without following symlinks on any component.
+    ///
+    /// # Errors
+    /// Rejects malformed/escaping paths, symlink ancestors, or non-directory ancestors.
+    /// Missing paths return `Ok(RawLeafStat { exists: false, ..Default::default() })`.
+    pub fn stat_relative_nofollow(&self, rel_path: &str) -> Result<RawLeafStat, BranchPathError> {
+        let (parents, leaf) = split_strict_relative_path(rel_path)?;
+        let Some(parent_fd) = self.traverse_relative_parents(&parents, false)? else {
+            return Ok(RawLeafStat::default());
+        };
+        match statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => Ok(raw_leaf_stat_from_stat(&st)),
+            Err(Errno::NOENT) => Ok(RawLeafStat::default()),
+            Err(errno) => Err(BranchPathError::from_errno(errno)),
+        }
+    }
+
+    /// Open a strict relative regular file for reading without following symlinks,
+    /// rejecting directories, symlinks, hardlinks (`st_nlink > 1`), and special files.
+    ///
+    /// # Errors
+    /// Returns `BranchPathError` on invalid paths, traversal, symlinks/hardlinks,
+    /// special files, directories, or missing targets.
+    pub fn open_relative_file_nofollow_read(
+        &self,
+        rel_path: &str,
+    ) -> Result<(File, RawLeafStat), BranchPathError> {
+        let (parents, leaf) = split_strict_relative_path(rel_path)?;
+        let parent_fd = self
+            .traverse_relative_parents(&parents, false)?
+            .ok_or(BranchPathError::NotFound)?;
+        let fd = openat(
+            &parent_fd,
+            leaf,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(BranchPathError::from_errno)?;
+        let st = fstat(&fd).map_err(BranchPathError::from_errno)?;
+        let leaf_stat = raw_leaf_stat_from_stat(&st);
+        if leaf_stat.is_dir {
+            return Err(BranchPathError::IsDirectory);
+        }
+        if leaf_stat.is_symlink || leaf_stat.is_hardlink {
+            return Err(BranchPathError::SymlinkLoop);
+        }
+        if leaf_stat.is_special_device {
+            return Err(BranchPathError::InvalidPath);
+        }
+        Ok((File::from(fd), leaf_stat))
+    }
+
+    /// Walk a strict relative directory subtree iteratively with `OFlags::NOFOLLOW`,
+    /// failing closed on non-UTF-8 entry names, depth overflow, or entry count overflow.
+    ///
+    /// # Errors
+    /// Returns `BranchPathError` if the target is missing, not a directory, a symlink,
+    /// contains non-UTF-8 names, or exceeds `max_depth` / `max_entries`.
+    pub fn scan_relative_subtree_nofollow(
+        &self,
+        rel_path: &str,
+        max_depth: usize,
+        max_entries: usize,
+    ) -> Result<Vec<(String, RawLeafStat)>, BranchPathError> {
+        let (parents, leaf) = split_strict_relative_path(rel_path)?;
+        let parent_fd = self
+            .traverse_relative_parents(&parents, false)?
+            .ok_or(BranchPathError::NotFound)?;
+        let dir_fd = openat(
+            &parent_fd,
+            leaf,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(BranchPathError::from_errno)?;
+        scan_dir_fd_subtree_nofollow(dir_fd, rel_path, max_depth, max_entries)
+    }
+
+    /// Walk the entire contained root subtree iteratively with `OFlags::NOFOLLOW`.
+    ///
+    /// # Errors
+    /// Fails closed on non-UTF-8 names, depth overflow, or entry count overflow.
+    pub fn scan_root_subtree_nofollow(
+        &self,
+        max_depth: usize,
+        max_entries: usize,
+    ) -> Result<Vec<(String, RawLeafStat)>, BranchPathError> {
+        let root_fd = self.clone_root_fd()?;
+        scan_dir_fd_subtree_nofollow(root_fd, "", max_depth, max_entries)
+    }
+
+    /// Create a directory at a strict relative path with `NOFOLLOW` traversal,
+    /// apply `mode & 0o777` via `fchmod`, and `fsync` directory and parent.
+    ///
+    /// # Errors
+    /// Rejects symlink ancestors/targets, non-directory collisions, or mode > `0o777`.
+    pub fn apply_promote_create_dir(
+        &self,
+        rel_path: &str,
+        mode: u32,
+    ) -> Result<(), BranchPathError> {
+        if mode > 0o777 {
+            return Err(BranchPathError::InvalidPath);
+        }
+        let (parents, leaf) = split_strict_relative_path(rel_path)?;
+        let parent_fd = self
+            .traverse_relative_parents(&parents, true)?
+            .ok_or(BranchPathError::InvalidPath)?;
+        let target_mode = Mode::from_raw_mode(mode & 0o777);
+        match statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => verify_existing_dir_stat(&st)?,
+            Err(Errno::NOENT) => match mkdirat(&parent_fd, leaf, target_mode) {
+                Ok(()) => {}
+                Err(Errno::EXIST) => {
+                    let st = statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW)
+                        .map_err(BranchPathError::from_errno)?;
+                    verify_existing_dir_stat(&st)?;
+                }
+                Err(errno) => return Err(BranchPathError::from_errno(errno)),
+            },
+            Err(errno) => return Err(BranchPathError::from_errno(errno)),
+        }
+        let st = statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(BranchPathError::from_errno)?;
+        verify_existing_dir_stat(&st)?;
+        let dir_fd = openat(
+            &parent_fd,
+            leaf,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(BranchPathError::from_errno)?;
+        fchmod(&dir_fd, target_mode).map_err(BranchPathError::from_errno)?;
+        fsync(&dir_fd).map_err(BranchPathError::from_errno)?;
+        fsync(&parent_fd).map_err(BranchPathError::from_errno)?;
+        Ok(())
+    }
+
+    /// Atomically upsert a regular file at a strict relative path using temp-file
+    /// creation (`OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW`), `fchmod`,
+    /// `fsync`, live target re-check (`SYMLINK_NOFOLLOW`), and `renameat`.
+    ///
+    /// # Errors
+    /// Refuses symlinks, hardlinks (`st_nlink > 1`), directories, special devices,
+    /// or modes > `0o777`, and unlinks any temporary file on error.
+    pub fn apply_promote_upsert_file(
+        &self,
+        rel_path: &str,
+        mode: u32,
+        bytes: &[u8],
+    ) -> Result<(), BranchPathError> {
+        if mode > 0o777 {
+            return Err(BranchPathError::InvalidPath);
+        }
+        let (parents, leaf) = split_strict_relative_path(rel_path)?;
+        let parent_fd = self
+            .traverse_relative_parents(&parents, true)?
+            .ok_or(BranchPathError::InvalidPath)?;
+        verify_upsert_target_safe(&parent_fd, leaf)?;
+        let target_mode = Mode::from_raw_mode(mode & 0o777);
+        let (tmp_name, mut tmp_file) = create_promote_temp_file(&parent_fd, target_mode)?;
+        let write_res = (|| -> Result<(), BranchPathError> {
+            tmp_file
+                .write_all(bytes)
+                .map_err(|e| BranchPathError::Io(e.kind()))?;
+            fchmod(&tmp_file, target_mode).map_err(BranchPathError::from_errno)?;
+            fsync(&tmp_file).map_err(BranchPathError::from_errno)?;
+            drop(tmp_file);
+            verify_upsert_target_safe(&parent_fd, leaf)?;
+            renameat(&parent_fd, tmp_name.as_str(), &parent_fd, leaf)
+                .map_err(BranchPathError::from_errno)?;
+            fsync(&parent_fd).map_err(BranchPathError::from_errno)?;
+            Ok(())
+        })();
+        if write_res.is_err() {
+            let _ = unlinkat(&parent_fd, tmp_name.as_str(), AtFlags::empty());
+        }
+        write_res
+    }
+
+    /// Delete a file or directory at a strict relative path after validating the
+    /// full target subtree with `SYMLINK_NOFOLLOW` before unlinking any entry.
+    ///
+    /// # Errors
+    /// Refuses symlinks, hardlinks, special devices, non-UTF-8 entries, or depth/entry
+    /// overflow. Missing paths succeed idempotently.
+    pub fn apply_promote_delete_path(&self, rel_path: &str) -> Result<(), BranchPathError> {
+        let (parents, leaf) = split_strict_relative_path(rel_path)?;
+        let Some(parent_fd) = self.traverse_relative_parents(&parents, false)? else {
+            return Ok(());
+        };
+        let st = match statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(errno) => return Err(BranchPathError::from_errno(errno)),
+        };
+        let leaf_stat = raw_leaf_stat_from_stat(&st);
+        verify_delete_stat_safe(leaf_stat)?;
+        if leaf_stat.is_dir {
+            let scanned = self.scan_relative_subtree_nofollow(
+                rel_path,
+                MAX_TRAVERSAL_DEPTH,
+                MAX_REMOVE_VISITED,
+            )?;
+            for (_, child_stat) in &scanned {
+                verify_delete_stat_safe(*child_stat)?;
+            }
+            for (child_rel, child_stat) in scanned.iter().rev() {
+                self.unlink_relative_entry_nofollow(child_rel, child_stat.is_dir)?;
+            }
+            unlinkat(&parent_fd, leaf, AtFlags::REMOVEDIR).map_err(BranchPathError::from_errno)?;
+        } else {
+            unlinkat(&parent_fd, leaf, AtFlags::empty()).map_err(BranchPathError::from_errno)?;
+        }
+        fsync(&parent_fd).map_err(BranchPathError::from_errno)?;
+        Ok(())
+    }
+
+    /// Flush the pinned root filesystem (`fsync` + Linux `syncfs`).
+    ///
+    /// # Errors
+    /// Returns `BranchPathError::Io` on sync failure.
+    pub fn sync_filesystem(&self) -> Result<(), BranchPathError> {
+        fsync(&self.root_fd).map_err(BranchPathError::from_errno)?;
+        #[cfg(target_os = "linux")]
+        match syncfs(&self.root_fd) {
+            Ok(()) | Err(Errno::NOSYS | Errno::OPNOTSUPP) => {}
+            Err(errno) => return Err(BranchPathError::from_errno(errno)),
+        }
+        Ok(())
+    }
+
+    fn traverse_relative_parents(
+        &self,
+        parents: &[&str],
+        create_missing: bool,
+    ) -> Result<Option<OwnedFd>, BranchPathError> {
+        let mut cur_fd = self.clone_root_fd()?;
+        for seg in parents {
+            match openat(
+                &cur_fd,
+                *seg,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(next_fd) => cur_fd = next_fd,
+                Err(Errno::NOENT) if create_missing => {
+                    match mkdirat(&cur_fd, *seg, Mode::from_raw_mode(0o755)) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(errno) => return Err(BranchPathError::from_errno(errno)),
+                    }
+                    cur_fd = openat(
+                        &cur_fd,
+                        *seg,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(BranchPathError::from_errno)?;
+                }
+                Err(Errno::NOENT) => return Ok(None),
+                Err(Errno::LOOP) => return Err(BranchPathError::SymlinkLoop),
+                Err(Errno::NOTDIR) => return Err(map_non_dir_ancestor(&cur_fd, seg)),
+                Err(errno) => return Err(BranchPathError::from_errno(errno)),
+            }
+        }
+        Ok(Some(cur_fd))
+    }
+
+    fn unlink_relative_entry_nofollow(
+        &self,
+        rel_path: &str,
+        expected_is_dir: bool,
+    ) -> Result<(), BranchPathError> {
+        let (parents, leaf) = split_strict_relative_path(rel_path)?;
+        let Some(parent_fd) = self.traverse_relative_parents(&parents, false)? else {
+            return Ok(());
+        };
+        let st = match statat(&parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => st,
+            Err(Errno::NOENT) => return Ok(()),
+            Err(errno) => return Err(BranchPathError::from_errno(errno)),
+        };
+        let leaf_stat = raw_leaf_stat_from_stat(&st);
+        verify_delete_stat_safe(leaf_stat)?;
+        if leaf_stat.is_dir != expected_is_dir {
+            return Err(BranchPathError::InvalidPath);
+        }
+        let flags = if expected_is_dir {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        unlinkat(&parent_fd, leaf, flags).map_err(BranchPathError::from_errno)
+    }
+
     fn resolve_parent(
         &self,
         guest_path: &str,
@@ -494,6 +851,217 @@ impl ContainedRoot {
         let dir_fd = stack.pop().map_or(root_fd, |(fd, _)| fd);
         Ok((dir_fd, None, guest))
     }
+}
+
+fn split_strict_relative_path(rel_path: &str) -> Result<(Vec<&str>, &str), BranchPathError> {
+    if rel_path.len() > MAX_PATH_BYTES {
+        return Err(BranchPathError::ResourceExhausted);
+    }
+    if rel_path.is_empty()
+        || rel_path.contains('\0')
+        || rel_path.contains('\\')
+        || rel_path.starts_with('/')
+        || rel_path.ends_with('/')
+    {
+        return Err(BranchPathError::InvalidPath);
+    }
+    let mut segs: Vec<&str> = Vec::new();
+    for seg in rel_path.split('/') {
+        if seg == ".." {
+            return Err(BranchPathError::Traversal);
+        }
+        if seg.is_empty() || seg == "." {
+            return Err(BranchPathError::InvalidPath);
+        }
+        segs.push(seg);
+    }
+    if segs.len() > MAX_TRAVERSAL_DEPTH {
+        return Err(BranchPathError::ResourceExhausted);
+    }
+    let leaf = segs.pop().ok_or(BranchPathError::InvalidPath)?;
+    Ok((segs, leaf))
+}
+
+fn map_non_dir_ancestor(cur_fd: impl AsFd, seg: &str) -> BranchPathError {
+    match statat(cur_fd, seg, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            let st_info = raw_leaf_stat_from_stat(&st);
+            if st_info.is_symlink || st_info.is_hardlink {
+                BranchPathError::SymlinkLoop
+            } else if st_info.is_special_device {
+                BranchPathError::InvalidPath
+            } else {
+                BranchPathError::NotDirectory
+            }
+        }
+        Err(errno) => BranchPathError::from_errno(errno),
+    }
+}
+
+fn verify_existing_dir_stat(st: &Stat) -> Result<(), BranchPathError> {
+    let st_info = raw_leaf_stat_from_stat(st);
+    if st_info.is_symlink || st_info.is_hardlink {
+        return Err(BranchPathError::SymlinkLoop);
+    }
+    if !st_info.is_dir {
+        return Err(BranchPathError::AlreadyExists);
+    }
+    Ok(())
+}
+
+fn verify_upsert_target_safe(parent_fd: impl AsFd, leaf: &str) -> Result<(), BranchPathError> {
+    match statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => {
+            let st_info = raw_leaf_stat_from_stat(&st);
+            if st_info.is_dir {
+                return Err(BranchPathError::IsDirectory);
+            }
+            if st_info.is_symlink || st_info.is_hardlink {
+                return Err(BranchPathError::SymlinkLoop);
+            }
+            if st_info.is_special_device {
+                return Err(BranchPathError::InvalidPath);
+            }
+            Ok(())
+        }
+        Err(Errno::NOENT) => Ok(()),
+        Err(errno) => Err(BranchPathError::from_errno(errno)),
+    }
+}
+
+fn verify_delete_stat_safe(leaf_stat: RawLeafStat) -> Result<(), BranchPathError> {
+    if leaf_stat.is_symlink || leaf_stat.is_hardlink {
+        return Err(BranchPathError::SymlinkLoop);
+    }
+    if leaf_stat.is_special_device {
+        return Err(BranchPathError::InvalidPath);
+    }
+    Ok(())
+}
+
+fn create_promote_temp_file(
+    parent_fd: impl AsFd,
+    mode: Mode,
+) -> Result<(String, File), BranchPathError> {
+    let pid = std::process::id();
+    for _ in 0..PROMOTE_TEMP_RETRIES {
+        let seq = PROMOTE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!(".verinest-promote-{pid}-{seq}.tmp");
+        match openat(
+            &parent_fd,
+            name.as_str(),
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            mode,
+        ) {
+            Ok(fd) => return Ok((name, File::from(fd))),
+            Err(Errno::EXIST) => {}
+            Err(errno) => return Err(BranchPathError::from_errno(errno)),
+        }
+    }
+    Err(BranchPathError::AlreadyExists)
+}
+
+struct SubtreeScanFrame {
+    dir_fd: OwnedFd,
+    dir_rel: String,
+    pending_subdirs: Vec<String>,
+}
+
+fn open_subtree_scan_frame(
+    dir_fd: OwnedFd,
+    dir_rel: String,
+    max_entries: usize,
+    out: &mut Vec<(String, RawLeafStat)>,
+) -> Result<SubtreeScanFrame, BranchPathError> {
+    let dup_fd = openat(
+        &dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(BranchPathError::from_errno)?;
+    let dir = Dir::new(dup_fd).map_err(BranchPathError::from_errno)?;
+    let mut pending_subdirs = Vec::new();
+    for item in dir {
+        let item = item.map_err(BranchPathError::from_errno)?;
+        let name_bytes = item.file_name().to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let name = std::str::from_utf8(name_bytes).map_err(|_| BranchPathError::InvalidPath)?;
+        if name.contains('\\') || name.contains('\0') {
+            return Err(BranchPathError::InvalidPath);
+        }
+        if out.len() >= max_entries {
+            return Err(BranchPathError::ResourceExhausted);
+        }
+        let st = statat(&dir_fd, name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(BranchPathError::from_errno)?;
+        let leaf_stat = raw_leaf_stat_from_stat(&st);
+        let child_rel = if dir_rel.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{dir_rel}/{name}")
+        };
+        if leaf_stat.is_dir {
+            pending_subdirs.push(name.to_owned());
+        }
+        out.push((child_rel, leaf_stat));
+    }
+    pending_subdirs.reverse();
+    Ok(SubtreeScanFrame {
+        dir_fd,
+        dir_rel,
+        pending_subdirs,
+    })
+}
+
+fn scan_dir_fd_subtree_nofollow(
+    root_dir_fd: OwnedFd,
+    base_rel: &str,
+    max_depth: usize,
+    max_entries: usize,
+) -> Result<Vec<(String, RawLeafStat)>, BranchPathError> {
+    if max_depth == 0 {
+        return Err(BranchPathError::ResourceExhausted);
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![open_subtree_scan_frame(
+        root_dir_fd,
+        base_rel.to_owned(),
+        max_entries,
+        &mut out,
+    )?];
+    while !stack.is_empty() {
+        let next = stack
+            .last_mut()
+            .and_then(|top| top.pending_subdirs.pop().map(|s| (s, top.dir_rel.clone())));
+        if let Some((sub_name, parent_rel)) = next {
+            if stack.len() >= max_depth {
+                return Err(BranchPathError::ResourceExhausted);
+            }
+            let sub_fd = {
+                let parent = stack.last().ok_or(BranchPathError::InvalidPath)?;
+                openat(
+                    &parent.dir_fd,
+                    sub_name.as_str(),
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(BranchPathError::from_errno)?
+            };
+            let sub_rel = if parent_rel.is_empty() {
+                sub_name
+            } else {
+                format!("{parent_rel}/{sub_name}")
+            };
+            let frame = open_subtree_scan_frame(sub_fd, sub_rel, max_entries, &mut out)?;
+            stack.push(frame);
+        } else {
+            let _ = stack.pop();
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1798,5 +2366,107 @@ mod tests {
         .unwrap();
         assert_eq!(state, 'S');
         assert_eq!(ticks, 987_654);
+    }
+
+    #[test]
+    fn promote_nofollow_helpers_enforce_invariants() {
+        use std::os::unix::ffi::OsStringExt as _;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root_dir = tmp.path().join("root");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), b"keep").unwrap();
+
+        let root = ContainedRoot::open(&root_dir).unwrap();
+
+        // Missing path returns exists=false; invalid/traversal paths rejected.
+        assert!(!root.stat_relative_nofollow("app/file.txt").unwrap().exists);
+        assert_eq!(
+            root.stat_relative_nofollow("/abs").unwrap_err(),
+            BranchPathError::InvalidPath
+        );
+        assert_eq!(
+            root.stat_relative_nofollow("a/../b").unwrap_err(),
+            BranchPathError::Traversal
+        );
+        assert_eq!(
+            root.stat_relative_nofollow("a/").unwrap_err(),
+            BranchPathError::InvalidPath
+        );
+
+        // Create dir + upsert file preserve exact modes.
+        root.apply_promote_create_dir("app/bin", 0o750).unwrap();
+        root.apply_promote_upsert_file("app/bin/run.sh", 0o640, b"echo ok\n")
+            .unwrap();
+        let dir_st = root.stat_relative_nofollow("app/bin").unwrap();
+        assert!(dir_st.exists && dir_st.is_dir);
+        assert_eq!(dir_st.mode & 0o777, 0o750);
+        let file_st = root.stat_relative_nofollow("app/bin/run.sh").unwrap();
+        assert!(file_st.exists && !file_st.is_dir && !file_st.is_hardlink);
+        assert_eq!(file_st.mode & 0o777, 0o640);
+        assert_eq!(file_st.size, 8);
+
+        let (mut f, open_st) = root
+            .open_relative_file_nofollow_read("app/bin/run.sh")
+            .unwrap();
+        assert_eq!(open_st, file_st);
+        let mut content = Vec::new();
+        f.read_to_end(&mut content).unwrap();
+        assert_eq!(content, b"echo ok\n");
+
+        // Rejects hardlink without modifying outside target.
+        std::fs::hard_link(outside.join("secret.txt"), root_dir.join("hard.txt")).unwrap();
+        assert_eq!(
+            root.apply_promote_upsert_file("hard.txt", 0o644, b"pwn")
+                .unwrap_err(),
+            BranchPathError::SymlinkLoop
+        );
+        assert_eq!(std::fs::read(outside.join("secret.txt")).unwrap(), b"keep");
+        assert_eq!(
+            root.open_relative_file_nofollow_read("hard.txt")
+                .unwrap_err(),
+            BranchPathError::SymlinkLoop
+        );
+
+        // Rejects symlink parent escape.
+        symlink(&outside, root_dir.join("dir_link")).unwrap();
+        assert_eq!(
+            root.stat_relative_nofollow("dir_link/secret.txt")
+                .unwrap_err(),
+            BranchPathError::SymlinkLoop
+        );
+
+        // Delete pre-scans entire subtree BEFORE unlinking any file.
+        std::fs::create_dir_all(root_dir.join("tree/sub")).unwrap();
+        std::fs::write(root_dir.join("tree/keep.txt"), b"stay").unwrap();
+        symlink(outside.join("secret.txt"), root_dir.join("tree/sub/bad")).unwrap();
+        assert_eq!(
+            root.apply_promote_delete_path("tree").unwrap_err(),
+            BranchPathError::SymlinkLoop
+        );
+        assert!(root_dir.join("tree/keep.txt").exists());
+
+        // Non-UTF-8 entry in scan_relative_subtree_nofollow fails closed (never silently skipped).
+        std::fs::create_dir_all(root_dir.join("nonutf8")).unwrap();
+        let bad_name = std::ffi::OsString::from_vec(vec![0xFF, 0xFE]);
+        std::fs::write(root_dir.join("nonutf8").join(bad_name), b"x").unwrap();
+        assert_eq!(
+            root.scan_relative_subtree_nofollow("nonutf8", 8, 64)
+                .unwrap_err(),
+            BranchPathError::InvalidPath
+        );
+
+        // Clean delete removes regular subtree and syncs cleanly.
+        let root_mode_before = std::fs::metadata(&root_dir).unwrap().permissions().mode() & 0o777;
+        root.apply_promote_delete_path("app").unwrap();
+        assert!(!root_dir.join("app").exists());
+        assert_eq!(
+            std::fs::metadata(&root_dir).unwrap().permissions().mode() & 0o777,
+            root_mode_before
+        );
+        root.sync_filesystem().unwrap();
     }
 }

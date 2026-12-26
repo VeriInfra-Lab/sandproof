@@ -209,7 +209,7 @@ theorem v9_deltabox_and_cleanup_safety_ok : V9DeltaBoxAndCleanupSafety :=
    decide_bounded_save_exit_kernel_mode_noop_ok,
    decide_bounded_save_exit_active_backing_no_bypass_ok⟩
 
-/-- V3 `sandproof-protocol` lifecycle wire/authority/observation/manifest invariants
+/-- V3 `sandproof-protocol` lifecycle wire/authority/observation/manifest/promote invariants
 (`L3:KernelProved`, 0 external axioms). -/
 @[qedup.property id := "v9_protocol_lifecycle_safety",
   uses := [
@@ -226,7 +226,11 @@ theorem v9_deltabox_and_cleanup_safety_ok : V9DeltaBoxAndCleanupSafety :=
     "unit:protocol::lifecycle#resume_observation_guards",
     "unit:protocol::lifecycle#is_sdk_renewal_guards",
     "unit:protocol::lifecycle#create_observation_guards",
-    "unit:protocol::lifecycle#manifest_file_and_drive_bounds_spec"
+    "unit:protocol::lifecycle#manifest_file_and_drive_bounds_spec",
+    "unit:protocol::lifecycle#validate_public_promote_request_exhaustive",
+    "unit:protocol::lifecycle#promote_diff_entry_exhaustive",
+    "unit:protocol::lifecycle#promote_diff_forbids_symlink_escape",
+    "unit:protocol::lifecycle#promote_diff_quota_monotone"
   ],
   stack := "pure_lean"]
 def V9ProtocolLifecycleSafety : Prop :=
@@ -243,7 +247,11 @@ def V9ProtocolLifecycleSafety : Prop :=
   ResumeObservationGuards ∧
   IsSdkRenewalGuards ∧
   CreateObservationGuards ∧
-  ManifestFileAndDriveBoundsSpec
+  ManifestFileAndDriveBoundsSpec ∧
+  ValidatePublicPromoteRequestExhaustive ∧
+  PromoteDiffEntryExhaustive ∧
+  PromoteDiffForbidsSymlinkEscape ∧
+  PromoteDiffQuotaMonotone
 
 @[qedup.proof of := V9ProtocolLifecycleSafety]
 theorem v9_protocol_lifecycle_safety_ok : V9ProtocolLifecycleSafety :=
@@ -260,7 +268,11 @@ theorem v9_protocol_lifecycle_safety_ok : V9ProtocolLifecycleSafety :=
    resume_observation_guards_ok,
    is_sdk_renewal_guards_ok,
    create_observation_guards_ok,
-   manifest_file_and_drive_bounds_spec_ok⟩
+   manifest_file_and_drive_bounds_spec_ok,
+   validate_public_promote_request_exhaustive_ok,
+   promote_diff_entry_exhaustive_ok,
+   promote_diff_forbids_symlink_escape_ok,
+   promote_diff_quota_monotone_ok⟩
 
 /-- Center orchestration (`sandproof-center-service`) lifecycle dispatch, retry, reconcile,
 and wait-loop routing invariants (`L3:KernelProved`, 0 external axioms). -/

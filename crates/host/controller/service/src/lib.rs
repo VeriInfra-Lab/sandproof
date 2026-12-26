@@ -57,8 +57,8 @@ pub use controller::{
     InternalRetentionLane, InternalTemplate, InternalWorkState, LifecycleAudit,
     LifecycleAuditOperation, LifecycleCreateObservation, LifecycleInboxConfig, LifecycleReadyBasis,
     LifecycleReadyObservation, LifecycleRetentionLane, LifecycleWorkState, Lifetime,
-    MaintenanceConfig, MaterialRetirementQuestion, NativeCreateSnapshot, RetirementCandidate,
-    SourceWork, SourceWorkRecord,
+    MaintenanceConfig, MaterialRetirementQuestion, NativeCreateSnapshot, PromoteBindingMetadata,
+    RetirementCandidate, SourceWork, SourceWorkRecord,
 };
 
 #[cfg(all(feature = "durable", unix))]

@@ -17,6 +17,7 @@ mod client;
 pub mod diagnostic;
 pub mod frozen_lifecycle;
 pub mod lifecycle;
+pub mod promote;
 #[cfg(unix)]
 mod protected_files;
 mod protected_server;

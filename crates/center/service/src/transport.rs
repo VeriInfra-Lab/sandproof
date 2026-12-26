@@ -269,6 +269,37 @@ impl HostPort for RegisteredHosts {
                 .map_err(|_| PortError::OutcomeUnknown)
         })
     }
+
+    fn promote_lifecycle(
+        &self,
+        call: &sandproof_internal::promote::HostPromoteCall,
+        deadline: Duration,
+    ) -> Result<sandproof_internal::promote::HostPromoteReply, PortError> {
+        let client = self.client(&call.node)?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(deadline, client.promote_lifecycle(call))
+                .await
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .map_err(|error| match error {
+                    sandproof_internal::TransportError::Overloaded => PortError::Busy,
+                    _ => PortError::OutcomeUnknown,
+                })
+        })
+    }
+
+    fn query_promote(
+        &self,
+        query: &sandproof_internal::promote::HostPromoteQuery,
+        deadline: Duration,
+    ) -> Result<sandproof_internal::promote::HostPromoteReply, PortError> {
+        let client = self.client(&query.node)?;
+        self.runtime.block_on(async {
+            tokio::time::timeout(deadline, client.query_promote(query))
+                .await
+                .map_err(|_| PortError::Busy)?
+                .map_err(|_| PortError::Busy)
+        })
+    }
 }
 
 impl crate::CheckpointSaveHost for RegisteredHosts {

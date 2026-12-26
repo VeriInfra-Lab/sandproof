@@ -35,6 +35,8 @@ pub(super) enum Call {
     FrozenLifecycle,
     BranchResumeCleanup,
     CheckpointPreparation,
+    Promote,
+    PromoteQuery,
 }
 
 impl Call {
@@ -50,6 +52,8 @@ impl Call {
             Self::FrozenLifecycle => FROZEN_BYTES,
             Self::BranchResumeCleanup => crate::branch_resume_cleanup::BODY_BYTES,
             Self::CheckpointPreparation => PREPARATION_BODY_BYTES,
+            Self::Promote => sandproof_protocol::lifecycle::PROMOTE_BODY_BYTES,
+            Self::PromoteQuery => sandproof_protocol::lifecycle::PROMOTE_QUERY_BODY_BYTES,
             Self::Validation => crate::template::VALIDATION_REQUEST_BODY_BYTES,
             Self::RenewalConfirm => sandproof_protocol::lifecycle::RENEWAL_CONFIRMATION_BODY_BYTES,
             Self::Confirm | Self::Close => {
@@ -106,6 +110,12 @@ pub(super) async fn respond<H: LifecycleReceiver + ValidationReceiver>(
     }
     if matches!(call, Call::CheckpointPreparation) {
         return checkpoint_preparation(&body.to_bytes(), context, handler).await;
+    }
+    if matches!(call, Call::Promote) {
+        return promote_command(&body.to_bytes(), context, handler).await;
+    }
+    if matches!(call, Call::PromoteQuery) {
+        return promote_query(&body.to_bytes(), context, handler).await;
     }
     if matches!(call, Call::Validation) {
         return super::validation_evidence(&body.to_bytes(), context, handler).await;
@@ -586,6 +596,54 @@ async fn checkpoint_command<H: LifecycleReceiver>(
     match handler.checkpoint_save_outcome(call, context).await {
         Ok(reply) if reply.as_ref().is_none_or(|r| r.matches(&intent)) => {
             json_response(&reply, SAVE_BODY_BYTES)
+        }
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn promote_command<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    use crate::promote::{HostPromoteCall, HostPromoteReply};
+    use sandproof_protocol::lifecycle::PROMOTE_QUERY_BODY_BYTES;
+    let Ok(call) = serde_json::from_slice::<HostPromoteCall>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !call.valid_for(&context) {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler.promote_lifecycle(call.clone(), context).await {
+        Ok(reply @ HostPromoteReply { .. }) if reply.matches_call(&call) => {
+            json_response(&reply, PROMOTE_QUERY_BODY_BYTES)
+        }
+        Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
+        Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
+            response(StatusCode::SERVICE_UNAVAILABLE, Bytes::new())
+        }
+    }
+}
+
+async fn promote_query<H: LifecycleReceiver>(
+    body: &[u8],
+    context: sandproof_protocol::lifecycle::AuthenticatedCenterContext,
+    handler: &H,
+) -> Response<Full<Bytes>> {
+    use crate::promote::{HostPromoteQuery, HostPromoteReply};
+    use sandproof_protocol::lifecycle::PROMOTE_QUERY_BODY_BYTES;
+    let Ok(query) = serde_json::from_slice::<HostPromoteQuery>(body) else {
+        return response(StatusCode::BAD_REQUEST, Bytes::new());
+    };
+    if !query.valid_for(&context) {
+        return response(StatusCode::CONFLICT, Bytes::new());
+    }
+    match handler.query_promote(query.clone(), context).await {
+        Ok(reply @ HostPromoteReply { .. }) if reply.matches_query(&query) => {
+            json_response(&reply, PROMOTE_QUERY_BODY_BYTES)
         }
         Err(ReceiveError::Conflict) => response(StatusCode::CONFLICT, Bytes::new()),
         Ok(_) | Err(ReceiveError::Capacity | ReceiveError::Unavailable) => {
