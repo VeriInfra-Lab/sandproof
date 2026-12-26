@@ -153,76 +153,128 @@ theorem cache_epoch_permits_install_blocks_stale_ok : CacheEpochPermitsInstallBl
   · intro f
     simp [cache_epoch_permits_install]
 
+private theorem merkle_chunk_bytes_eq : CHUNK_BYTES_U64 = ok 4194304#u64 := by
+  unfold CHUNK_BYTES_U64
+  have h1 : (4#u64 : Std.U64).val * (1024#u64 : Std.U64).val ≤ UScalar.max .U64 := by scalar_tac
+  have hSpec1 := UScalar.mul_bv_spec (x := (4#u64 : Std.U64)) (y := (1024#u64 : Std.U64)) h1
+  cases hm1 : (4#u64 * 1024#u64 : Result Std.U64) using Result.cases with
+  | ret a =>
+    rw [hm1] at hSpec1
+    simp at hSpec1
+    have ha_eq : a = 4096#u64 := by scalar_tac
+    subst ha_eq
+    simp only [bind_tc_ok]
+    have h2 : (4096#u64 : Std.U64).val * (1024#u64 : Std.U64).val ≤ UScalar.max .U64 := by scalar_tac
+    have hSpec2 := UScalar.mul_bv_spec (x := (4096#u64 : Std.U64)) (y := (1024#u64 : Std.U64)) h2
+    cases hm2 : (4096#u64 * 1024#u64 : Result Std.U64) using Result.cases with
+    | ret c =>
+      rw [hm2] at hSpec2
+      simp at hSpec2
+      have hc_eq : c = 4194304#u64 := by scalar_tac
+      subst hc_eq
+      rfl
+    | vis i k => rw [hm2] at hSpec2; simp at hSpec2
+    | div => rw [hm2] at hSpec2; simp at hSpec2
+  | vis i k => rw [hm1] at hSpec1; simp at hSpec1
+  | div => rw [hm1] at hSpec1; simp at hSpec1
+
 @[qedup.proof of := MerkleChunkSpanInBounds]
 theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
-  intro file_len index offset len hres
-  unfold merkle_chunk_span at hres
-  have hchunk : CHUNK_BYTES_U64 = ok 4194304#u64 := by
-    unfold CHUNK_BYTES_U64
-    have h1 : (4#u64 : Std.U64).val * (1024#u64 : Std.U64).val ≤ UScalar.max .U64 := by scalar_tac
-    have hSpec1 := UScalar.mul_bv_spec (x := (4#u64 : Std.U64)) (y := (1024#u64 : Std.U64)) h1
-    cases hm1 : (4#u64 * 1024#u64 : Result Std.U64) using Result.cases with
-    | ret a =>
-      rw [hm1] at hSpec1
-      simp at hSpec1
-      have ha_eq : a = 4096#u64 := by scalar_tac
-      subst ha_eq
-      simp only [bind_tc_ok]
-      have h2 : (4096#u64 : Std.U64).val * (1024#u64 : Std.U64).val ≤ UScalar.max .U64 := by scalar_tac
-      have hSpec2 := UScalar.mul_bv_spec (x := (4096#u64 : Std.U64)) (y := (1024#u64 : Std.U64)) h2
-      cases hm2 : (4096#u64 * 1024#u64 : Result Std.U64) using Result.cases with
-      | ret c =>
-        rw [hm2] at hSpec2
-        simp at hSpec2
-        have hc_eq : c = 4194304#u64 := by scalar_tac
-        subst hc_eq
-        rfl
-      | vis i k => rw [hm2] at hSpec2; simp at hSpec2
-      | div => rw [hm2] at hSpec2; simp at hSpec2
-    | vis i k => rw [hm1] at hSpec1; simp at hSpec1
-    | div => rw [hm1] at hSpec1; simp at hSpec1
-  rw [hchunk, bind_tc_ok] at hres
-  simp only [lift, bind_tc_ok] at hres
-  have hmul := U64.checked_mul_bv_spec index 4194304#u64
-  cases hchk : U64.checked_mul index 4194304#u64
-  · simp [hchk] at hres
-  · rename_i off
-    rw [hchk] at hmul hres
-    dsimp only at hmul hres
-    obtain ⟨_, hval, _⟩ := hmul
-    by_cases hge : off ≥ file_len
-    · simp [hge] at hres
-    · simp only [hge, ↓reduceIte] at hres
-      have hlt : off.val < file_len.val := by scalar_tac
-      have hsub_le : off.val ≤ file_len.val := by scalar_tac
-      have hSubSpec := U64.sub_spec hsub_le
-      cases hsub : (file_len - off : Result Std.U64) using Result.cases with
-      | vis i k => rw [hsub] at hSubSpec; simp at hSubSpec
-      | div => rw [hsub] at hSubSpec; simp at hSubSpec
-      | ret rem =>
-        rw [hsub] at hSubSpec
-        simp at hSubSpec
-        obtain ⟨hrem_val, _⟩ := hSubSpec
-        rw [hsub, bind_tc_ok] at hres
-        by_cases hrem : rem < 4194304#u64
-        · simp only [hrem, ↓reduceIte, ok.injEq, Option.some.injEq, Prod.mk.injEq] at hres
-          obtain ⟨hoff, hlen⟩ := hres
-          subst hoff hlen
-          have hrem_lt : rem.val < 4194304 := by scalar_tac
-          refine ⟨?_, hlt, ?_, ?_, ?_⟩
-          · simpa using hval
-          · omega
-          · omega
-          · omega
-        · simp only [hrem, ↓reduceIte, ok.injEq, Option.some.injEq, Prod.mk.injEq] at hres
-          obtain ⟨hoff, hlen⟩ := hres
-          subst hoff hlen
-          have hrem_ge : 4194304 ≤ rem.val := by scalar_tac
-          refine ⟨?_, hlt, ?_, ?_, ?_⟩
-          · simpa using hval
-          · scalar_tac
-          · scalar_tac
-          · have : (4194304#u64).val = 4194304 := by scalar_tac
-            omega
+  constructor
+  · intro file_len index offset len
+    unfold merkle_chunk_span
+    rw [merkle_chunk_bytes_eq, bind_tc_ok]
+    simp only [lift, bind_tc_ok]
+    have hmul := U64.checked_mul_bv_spec index 4194304#u64
+    cases hchk : U64.checked_mul index 4194304#u64 with
+    | none =>
+      rw [hchk] at hmul
+      simp only [ok.injEq, reduceCtorEq, false_iff, not_and]
+      intro hoff _
+      have hoffMax : offset.val ≤ Std.U64.max := by
+        have hb := offset.hBounds
+        scalar_tac
+      have h4M : (4194304#u64 : Std.U64).val = 4194304 := by decide
+      rw [h4M] at hmul
+      omega
+    | some off =>
+      rw [hchk] at hmul
+      dsimp only at hmul
+      obtain ⟨_, hval, _⟩ := hmul
+      have hoff4 : off.val = index.val * 4194304 := by simpa using hval
+      by_cases hge : off ≥ file_len
+      · simp only [hge, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff, not_and]
+        intro hoff hlt
+        scalar_tac
+      · simp only [hge, ↓reduceIte]
+        have hlt : off.val < file_len.val := by scalar_tac
+        have hsub_le : off.val ≤ file_len.val := by scalar_tac
+        have hSubSpec := U64.sub_spec hsub_le
+        cases hsub : (file_len - off : Result Std.U64) using Result.cases with
+        | vis i k => rw [hsub] at hSubSpec; simp at hSubSpec
+        | div => rw [hsub] at hSubSpec; simp at hSubSpec
+        | ret rem =>
+          rw [hsub] at hSubSpec
+          simp at hSubSpec
+          obtain ⟨hrem_val, _⟩ := hSubSpec
+          simp only [bind_tc_ok]
+          by_cases hrem : rem < 4194304#u64
+          · simp only [hrem, ↓reduceIte, ok.injEq, Option.some.injEq, Prod.mk.injEq]
+            have hrem_lt : rem.val < 4194304 := by scalar_tac
+            constructor
+            · rintro ⟨hoff, hlen⟩
+              subst hoff hlen
+              refine ⟨hoff4, hlt, ?_, ?_, ?_, ?_⟩
+              · omega
+              · omega
+              · omega
+              · omega
+            · rintro ⟨hoff, _, hlen, _, _, _⟩
+              constructor
+              · apply UScalar.eq_of_val_eq; omega
+              · apply UScalar.eq_of_val_eq; omega
+          · simp only [hrem, ↓reduceIte, ok.injEq, Option.some.injEq, Prod.mk.injEq]
+            have hrem_ge : 4194304 ≤ rem.val := by scalar_tac
+            have h4M : (4194304#u64 : Std.U64).val = 4194304 := by decide
+            constructor
+            · rintro ⟨hoff, hlen⟩
+              subst hoff hlen
+              refine ⟨hoff4, hlt, ?_, ?_, ?_, ?_⟩
+              · omega
+              · omega
+              · omega
+              · omega
+            · rintro ⟨hoff, _, hlen, _, _, _⟩
+              constructor
+              · apply UScalar.eq_of_val_eq; omega
+              · apply UScalar.eq_of_val_eq; omega
+  · intro file_len index
+    unfold merkle_chunk_span
+    rw [merkle_chunk_bytes_eq, bind_tc_ok]
+    simp only [lift, bind_tc_ok]
+    have hmul := U64.checked_mul_bv_spec index 4194304#u64
+    cases hchk : U64.checked_mul index 4194304#u64 with
+    | none =>
+      rw [hchk] at hmul
+      exact iff_of_true rfl (Or.inl (by simpa using hmul))
+    | some off =>
+      rw [hchk] at hmul
+      dsimp only at hmul
+      obtain ⟨hmax, hval, _⟩ := hmul
+      have hoff4 : off.val = index.val * 4194304 := by simpa using hval
+      have hnotOv : ¬(Std.U64.max < index.val * 4194304) := by simpa using hmax
+      by_cases hge : off ≥ file_len
+      · simp only [hge, ↓reduceIte]
+        exact iff_of_true trivial (Or.inr (by scalar_tac))
+      · simp only [hge, ↓reduceIte]
+        have hlt : off.val < file_len.val := by scalar_tac
+        have hsub_le : off.val ≤ file_len.val := by scalar_tac
+        have hSubSpec := U64.sub_spec hsub_le
+        cases hsub : (file_len - off : Result Std.U64) using Result.cases with
+        | vis i k => rw [hsub] at hSubSpec; simp at hSubSpec
+        | div => rw [hsub] at hSubSpec; simp at hSubSpec
+        | ret rem =>
+          simp only [bind_tc_ok]
+          split_ifs <;> simp only [ok.injEq, reduceCtorEq, false_iff] <;> scalar_tac
 
 end Proofs.Units.SandboxRuntime.BundleIntegrity

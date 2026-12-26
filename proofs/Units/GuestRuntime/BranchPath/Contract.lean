@@ -16,17 +16,21 @@ def StepContainmentDepthRejectsRootEscape : Prop :=
   step_containment_depth 0#usize SegmentKind.ParentDotDot =
     ok PathStepOutcome.RejectTraversal
 
-/-- Exact depth transitions: `.`/empty preserves depth, `..` at `d > 0` decrements by 1,
-and normal segment increments by 1 without `usize` overflow. -/
+/-- Exact depth transitions across all 3 `SegmentKind` arms, including underflow (`d = 0` on
+`ParentDotDot` → `RejectTraversal`) and `usize` overflow (`d + 1 > Usize.max` on `Normal` →
+`RejectResourceExhausted`). -/
 @[qedup.spec id := "step_containment_depth_transitions", root := "sandproof_guest_runtime::branch_ns::step_containment_depth"]
 def StepContainmentDepthTransitions : Prop :=
   ∀ (d : Std.Usize),
-    step_containment_depth d SegmentKind.EmptyOrDot = ok (PathStepOutcome.Continue d) ∧
-    (0 < d.val →
-      ∃ d', step_containment_depth d SegmentKind.ParentDotDot = ok (PathStepOutcome.Continue d') ∧
-            d'.val + 1 = d.val) ∧
-    (∀ d', step_containment_depth d SegmentKind.Normal = ok (PathStepOutcome.Continue d') →
-      d'.val = d.val + 1)
+    (step_containment_depth d SegmentKind.EmptyOrDot = ok (PathStepOutcome.Continue d)) ∧
+    (step_containment_depth d SegmentKind.ParentDotDot = ok PathStepOutcome.RejectTraversal ↔
+      d.val = 0) ∧
+    (∀ d', step_containment_depth d SegmentKind.ParentDotDot = ok (PathStepOutcome.Continue d') ↔
+      (0 < d.val ∧ d'.val + 1 = d.val)) ∧
+    (∀ d', step_containment_depth d SegmentKind.Normal = ok (PathStepOutcome.Continue d') ↔
+      (d.val + 1 ≤ Usize.max ∧ d'.val = d.val + 1)) ∧
+    (step_containment_depth d SegmentKind.Normal = ok PathStepOutcome.RejectResourceExhausted ↔
+      Usize.max < d.val + 1)
 
 /-- **Symlink containment & loop bound**: following `≥ 40` symlinks rejects with
 `RejectSymlinkLoop`, empty/NUL target rejects with `RejectInvalidPath`, and any accepted

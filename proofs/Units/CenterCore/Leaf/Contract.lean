@@ -69,6 +69,73 @@ def SandboxPhaseUnloadVariants : Prop :=
     (op.unloaded = none →
       sandbox_phase_of (some op) released = ok SessionPhase.Unloading)
 
+/-- Exact exhaustive characterization of `sandbox_phase_of` across `none`, `resume_state_lost`,
+and all 5 `LifecycleOperation` variants (`Create`, `Renew`, `Resume`, `Unload`, `Destroy`). -/
+@[qedup.spec id := "sandbox_phase_of_exhaustive", root := "sandproof_center_core::lifecycle::sandbox_phase_of"]
+def SandboxPhaseOfExhaustive : Prop :=
+  (∀ released : Bool,
+    sandbox_phase_of none released = ok SessionPhase.Creating) ∧
+  (∀ (op : LifecycleOperationRecord) (released : Bool),
+    op.resume_state_lost = true →
+    sandbox_phase_of (some op) released = ok SessionPhase.StateLost) ∧
+  (∀ (op : LifecycleOperationRecord) (released : Bool),
+    op.resume_state_lost = false →
+    (∀ cb inc facts,
+      op.intent.request.operation =
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Create cb inc →
+      op.running = some facts →
+      sandbox_phase_of (some op) released = ok SessionPhase.Running) ∧
+    (∀ cb inc,
+      op.intent.request.operation =
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Create cb inc →
+      op.running = none →
+      sandbox_phase_of (some op) released = ok SessionPhase.Creating) ∧
+    (∀ inc delta flag facts,
+      op.intent.request.operation =
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Renew inc delta flag →
+      op.running = some facts →
+      sandbox_phase_of (some op) released = ok SessionPhase.Running) ∧
+    (∀ inc delta flag,
+      op.intent.request.operation =
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Renew inc delta flag →
+      op.running = none →
+      sandbox_phase_of (some op) released = ok SessionPhase.Renewing) ∧
+    (∀ src cap target digest facts,
+      op.intent.request.operation =
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Resume src cap target digest →
+      op.running = some facts →
+      sandbox_phase_of (some op) released = ok SessionPhase.Running) ∧
+    (∀ src cap target digest,
+      op.intent.request.operation =
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Resume src cap target digest →
+      op.running = none →
+      sandbox_phase_of (some op) released = ok SessionPhase.Resuming) ∧
+    (op.intent.request.operation =
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Destroy →
+      released = true →
+      sandbox_phase_of (some op) released = ok SessionPhase.Cleaned) ∧
+    (op.intent.request.operation =
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Destroy →
+      released = false →
+      sandbox_phase_of (some op) released = ok SessionPhase.Terminating) ∧
+    (∀ src cap,
+      op.intent.request.operation =
+        sandproof_protocol.lifecycle.request.LifecycleOperation.Unload src cap →
+      ((∀ facts, op.running = some facts →
+          sandbox_phase_of (some op) released = ok SessionPhase.Running) ∧
+       (op.running = none →
+        (∀ req facts,
+          op.unloaded = some ⟨req, sandproof_protocol.lifecycle.unload.UnloadOutcome.OriginalContinued facts⟩ →
+          sandbox_phase_of (some op) released = ok SessionPhase.Running) ∧
+        (∀ req facts,
+          op.unloaded = some ⟨req, sandproof_protocol.lifecycle.unload.UnloadOutcome.Unloaded facts⟩ →
+          sandbox_phase_of (some op) released = ok SessionPhase.Unloaded) ∧
+        (∀ req,
+          op.unloaded = some ⟨req, sandproof_protocol.lifecycle.unload.UnloadOutcome.Pending⟩ →
+          sandbox_phase_of (some op) released = ok SessionPhase.Unloading) ∧
+        (op.unloaded = none →
+          sandbox_phase_of (some op) released = ok SessionPhase.Unloading)))))
+
 /-- `normalized_renewal_end` never panics and always equals
 `min (now_ms + seconds * 1000) maximum_ms` (without 64-bit overflow or wrap). -/
 @[qedup.spec id := "normalized_renewal_end_clamped", root := "sandproof_center_core::lifecycle::normalized_renewal_end"]

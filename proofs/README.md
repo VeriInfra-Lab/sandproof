@@ -1,6 +1,6 @@
 # VeriNest 形式化验证工作区（`qedup` v1.0 四空间）
 
-本目录承载 VeriNest 跨 11 个生产 Rust crate 的机器检查形式化证明（当前 `integration` + Route B Phase 0 为 **400/400 `own_L3`**，**398/400 `eff_L3`**，仅 `EndToEndTcbEnvelope` 的 2 条端到端包络/可达性见证定理显式继承 12 条纯外部边界；0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom` / 0 死绑定 `have _h`），涵盖 Mode 1 崩溃安全暂停/卸载/恢复、冷启动盘点完备性、12 指令崩溃续跑路由、跨服务容量/观察一致性、调度器静止无空转、`TemplateSnapshotCreate` 与全新空壳预热池隔离（M2+B2）、跨层 `Promote` 与防 SyncJack 安全 Diff（M1），以及 Mode 2 `branchd` 多分支隔离。使用根 [qedup.toml](../qedup.toml)（`schema_version = 2`，`rust_lean` + `pure_lean` 双栈）与独立 [lakefile.toml](lakefile.toml)，不破坏既有的 [SandboxModel/](../SandboxModel) 与历史 `verification/` 归档。
+本目录承载 VeriNest 跨 11 个生产 Rust crate 的机器检查形式化证明（当前 `integration` + Route B Phase 1 为 **408/408 `own_L3`**，**406/408 `eff_L3`**，仅 `EndToEndTcbEnvelope` 的 2 条端到端包络/可达性见证定理显式继承 12 条纯外部边界；0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom` / 0 死绑定 `have _h`），涵盖 Mode 1 崩溃安全暂停/卸载/恢复、冷启动盘点完备性、12 指令崩溃续跑路由、跨服务容量/观察一致性、调度器静止无空转、`TemplateSnapshotCreate` 与全新空壳预热池隔离（M2+B2）、跨层 `Promote` 与防 SyncJack 安全 Diff（M1）、`External` 透明桥接等价（`ExternalBridgeEquiv`，5 条定理 + `tools/check_external_tcb.py` 门禁，其中 `CaptureHandoff::commit` 与 `UnloadOutcome::continued` 按 Rust 源码逐字段/逐构造器证明等价），以及 Mode 2 `branchd` 多分支隔离。使用根 [qedup.toml](../qedup.toml)（`schema_version = 2`，`rust_lean` + `pure_lean` 双栈）与独立 [lakefile.toml](lakefile.toml)，不破坏既有的 [SandboxModel/](../SandboxModel) 与历史 `verification/` 归档。
 
 > [!NOTE]
 > Route B 审计整改进度、各里程碑最新钉住清单 SHA-256 与实机 KVM 证据以 [docs/proof-coverage.md](../docs/proof-coverage.md) 为单一权威台账。

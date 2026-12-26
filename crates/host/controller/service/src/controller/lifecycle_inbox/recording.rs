@@ -2,8 +2,7 @@
 //! Native facts and local termination remain the original controller's work.
 use super::super::checkpoint::{MaintenanceConfig, ReadConfigEffects, StandardConfigRead};
 use super::super::deltabox_guard::{
-    RecordingUnloadBranchAction, RecordingUnloadHookDecision, RecordingUnloadMaterialAction,
-    decide_recording_unload_hooks,
+    RecordingUnloadBranchAction, RecordingUnloadMaterialAction, decide_recording_unload_hooks,
 };
 use super::super::transaction::WorldTransaction;
 use super::codec::{self, InboxLoadEffects, InboxSaveEffects, StandardInboxSave};
@@ -292,28 +291,32 @@ impl<D: RecordCodec> RecordTransaction for StandardRecord<'_, '_, D> {
     ) -> Result<(), JournalError> {
         // The original write is still tentative under the same world transaction.
         // Rejection drops the transaction before any new intent can be observed.
-        let Some((binding, source)) = unload_branch_scope(intent) else {
-            let decision =
-                decide_recording_unload_hooks(false, self.roster.is_some(), false, false);
-            debug_assert_eq!(
-                decision,
-                RecordingUnloadHookDecision {
-                    branch: RecordingUnloadBranchAction::NoOp,
-                    material: RecordingUnloadMaterialAction::NoOp,
-                }
-            );
+        let scope = unload_branch_scope(intent);
+        let is_unload = scope.is_some();
+        let has_roster = self.roster.is_some();
+        let branching_registered =
+            is_unload && !has_roster && any_sqlite_table_present(&self.tx, BRANCHING_TABLES)?;
+        #[cfg(unix)]
+        let checkpoint_registered =
+            is_unload && any_sqlite_table_present(&self.tx, CHECKPOINT_MATERIAL_TABLES)?;
+        #[cfg(not(unix))]
+        let checkpoint_registered = false;
+        let decision = decide_recording_unload_hooks(
+            is_unload,
+            has_roster,
+            branching_registered,
+            checkpoint_registered,
+        );
+        if matches!(decision.branch, RecordingUnloadBranchAction::NoOp)
+            && matches!(decision.material, RecordingUnloadMaterialAction::NoOp)
+        {
+            return Ok(());
+        }
+        let Some((binding, source)) = scope else {
             return Ok(());
         };
-        let has_roster = self.roster.is_some();
-        let branching_registered = if has_roster {
-            false
-        } else {
-            any_sqlite_table_present(&self.tx, BRANCHING_TABLES)?
-        };
-        let branch_decision =
-            decide_recording_unload_hooks(true, has_roster, branching_registered, false);
         unload_guards::branch_then_material(
-            || match branch_decision.branch {
+            || match decision.branch {
                 RecordingUnloadBranchAction::NoOp => Ok(()),
                 RecordingUnloadBranchAction::SaveFrozenBranchRoster => {
                     let Some(roster) = self.roster else {
@@ -325,31 +328,18 @@ impl<D: RecordCodec> RecordTransaction for StandardRecord<'_, '_, D> {
                     super::super::branching::check_parent_unload(&self.tx, binding, source)
                 }
             },
-            || {
-                #[cfg(unix)]
-                let checkpoint_registered =
-                    any_sqlite_table_present(&self.tx, CHECKPOINT_MATERIAL_TABLES)?;
-                #[cfg(not(unix))]
-                let checkpoint_registered = false;
-                let material_decision = decide_recording_unload_hooks(
-                    true,
-                    has_roster,
-                    branching_registered,
-                    checkpoint_registered,
-                );
-                match material_decision.material {
-                    RecordingUnloadMaterialAction::NoOp => Ok(()),
-                    RecordingUnloadMaterialAction::CheckParentUnload => {
-                        #[cfg(unix)]
-                        {
-                            super::super::checkpoint_material::check_parent_unload(
-                                &self.tx, binding, source,
-                            )
-                        }
-                        #[cfg(not(unix))]
-                        {
-                            Ok(())
-                        }
+            || match decision.material {
+                RecordingUnloadMaterialAction::NoOp => Ok(()),
+                RecordingUnloadMaterialAction::CheckParentUnload => {
+                    #[cfg(unix)]
+                    {
+                        super::super::checkpoint_material::check_parent_unload(
+                            &self.tx, binding, source,
+                        )
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Ok(())
                     }
                 }
             },

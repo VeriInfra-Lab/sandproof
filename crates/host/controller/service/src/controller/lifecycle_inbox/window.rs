@@ -1,8 +1,7 @@
 //! Original bounded per-position confirmation and retirement, on the same SQL
 //! connection. No native work or host effects are performed by these methods.
 use super::super::deltabox_guard::{
-    WindowBranchAction, WindowFencedExitAction, WindowTerminalHookDecision,
-    decide_window_terminal_hooks,
+    WindowBranchAction, WindowFencedExitAction, decide_window_terminal_hooks,
 };
 use super::{ControllerJournal, LifecycleRetentionLane, access, authenticated, codec};
 use crate::controller::transaction::WorldTransaction;
@@ -377,105 +376,94 @@ fn run_window_terminal_hooks(
     session: &super::model::Session,
     terminal: &TerminalLifecycleObservation,
 ) -> Result<(), JournalError> {
-    let Some(local) = session.local else {
-        let decision =
-            decide_window_terminal_hooks(false, false, false, false, false, false, false);
-        debug_assert_eq!(
-            decision,
-            WindowTerminalHookDecision {
-                fenced_exit: WindowFencedExitAction::NoOp,
-                branch: WindowBranchAction::NoOp,
-            }
-        );
-        return Ok(());
+    let has_local = session.local.is_some();
+    let native_retired = if has_local {
+        super::native_retirement::cleaned(session, world)?
+    } else {
+        false
     };
-    let native_retired = super::native_retirement::cleaned(session, world)?;
-    let (has_incarnation, has_release_witness, has_matching_fence, has_fenced_exit_schema) =
-        if native_retired {
-            #[cfg(unix)]
-            let has_fenced_exit_schema = super::recording::any_sqlite_table_present(
-                tx,
-                &["host_checkpoint_restore_fenced_exit"],
-            )?;
-            #[cfg(not(unix))]
-            let has_fenced_exit_schema = false;
-            (false, false, false, has_fenced_exit_schema)
-        } else {
-            sandbox_controller_core::maintenance::retirement::validate_terminal_cleanup(
-                world,
-                local.sandbox,
-            )
-            .map_err(|_| JournalError::UnresolvedAction)?;
-            #[cfg(unix)]
-            {
-                let incarnation_opt = session.incarnation;
-                let release_opt = if incarnation_opt.is_some() {
-                    super::super::checkpoint::release_witnesses(tx, world)?
-                        .into_iter()
-                        .find(|witness| witness.context.binding.sandbox == local.sandbox)
-                } else {
-                    None
-                };
-                let has_matching_fence =
-                    if let (Some(incarnation), Some(release)) = (incarnation_opt, release_opt) {
-                        super::super::checkpoint_material::fenced_exit::needs_native_retirement(
-                            tx,
-                            &terminal.request,
-                            local,
-                            incarnation,
-                            release,
-                        )?
-                    } else {
-                        false
-                    };
-                (
-                    incarnation_opt.is_some(),
-                    release_opt.is_some(),
-                    has_matching_fence,
-                    false,
-                )
-            }
-            #[cfg(not(unix))]
-            {
-                (false, false, false, false)
-            }
-        };
-
-    let fenced_decision = decide_window_terminal_hooks(
-        true,
-        native_retired,
-        has_incarnation,
-        has_release_witness,
-        has_matching_fence,
-        has_fenced_exit_schema,
-        false,
-    );
-    match fenced_decision.fenced_exit {
-        WindowFencedExitAction::NoOp => {}
-        WindowFencedExitAction::RejectUnresolvedAction => {
-            return Err(JournalError::UnresolvedAction);
-        }
-        WindowFencedExitAction::PreserveTerminal => {
-            #[cfg(unix)]
-            super::super::checkpoint_material::fenced_exit::preserve_terminal(tx, local, terminal)?;
-        }
+    if let Some(local) = session.local
+        && !native_retired
+    {
+        sandbox_controller_core::maintenance::retirement::validate_terminal_cleanup(
+            world,
+            local.sandbox,
+        )
+        .map_err(|_| JournalError::UnresolvedAction)?;
     }
+    #[cfg(unix)]
+    let has_fenced_exit_schema = if has_local {
+        super::recording::any_sqlite_table_present(tx, &["host_checkpoint_restore_fenced_exit"])?
+    } else {
+        false
+    };
+    #[cfg(not(unix))]
+    let has_fenced_exit_schema = false;
 
-    let branching_registered =
-        super::recording::any_sqlite_table_present(tx, super::recording::BRANCHING_TABLES)?;
+    let has_incarnation = has_local && session.incarnation.is_some();
+    #[cfg(unix)]
+    let release_opt = if let (Some(local), false, true, true) = (
+        session.local,
+        native_retired,
+        has_incarnation,
+        has_fenced_exit_schema,
+    ) {
+        super::super::checkpoint::release_witnesses(tx, world)?
+            .into_iter()
+            .find(|witness| witness.context.binding.sandbox == local.sandbox)
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let release_opt: Option<crate::HostReleaseWitness> = None;
+    let has_release_witness = release_opt.is_some();
+    let branching_registered = if has_local {
+        super::recording::any_sqlite_table_present(tx, super::recording::BRANCHING_TABLES)?
+    } else {
+        false
+    };
+
     let decision = decide_window_terminal_hooks(
-        true,
+        has_local,
         native_retired,
         has_incarnation,
         has_release_witness,
-        has_matching_fence,
         has_fenced_exit_schema,
         branching_registered,
     );
+    match decision.fenced_exit {
+        WindowFencedExitAction::NoOp => {}
+        WindowFencedExitAction::CheckUnresolvedFence => {
+            #[cfg(unix)]
+            if let (Some(local), Some(incarnation), Some(release)) =
+                (session.local, session.incarnation, release_opt)
+                && super::super::checkpoint_material::fenced_exit::needs_native_retirement(
+                    tx,
+                    &terminal.request,
+                    local,
+                    incarnation,
+                    release,
+                )?
+            {
+                return Err(JournalError::UnresolvedAction);
+            }
+        }
+        WindowFencedExitAction::PreserveTerminal =>
+        {
+            #[cfg(unix)]
+            if let Some(local) = session.local {
+                super::super::checkpoint_material::fenced_exit::preserve_terminal(
+                    tx, local, terminal,
+                )?;
+            }
+        }
+    }
     match decision.branch {
         WindowBranchAction::NoOp => {}
         WindowBranchAction::RetireClosedParent => {
-            super::super::branching::retire_closed_parent(tx, local, &terminal.request)?;
+            if let Some(local) = session.local {
+                super::super::branching::retire_closed_parent(tx, local, &terminal.request)?;
+            }
         }
     }
     Ok(())

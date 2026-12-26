@@ -5,6 +5,24 @@
 //! allows Charon/Aeneas extraction and `L3:KernelProved` verification in Lean 4
 //! that Mode 1 kernel mode deterministically takes `NoOp` while active `DeltaBox`
 //! protections are never bypassed.
+//!
+//! ## Exact Granularity (Per-Sandbox vs Store-Wide Per-Table Registration)
+//! - **Store-wide per-table registration** (`branching_registered`,
+//!   `checkpoint_registered`, `has_fenced_exit_schema`): checked via
+//!   `sqlite_master` table existence across the controller `SQLite` store. In
+//!   Mode 1 kernel mode no `DeltaBox` tables are ever created, so all table flags
+//!   are `false` store-wide; once a `DeltaBox` feature table is registered in
+//!   the store, its table-registration flag is `true` for all sessions in that
+//!   store.
+//! - **Per-sandbox / per-session** (`is_unload`, `has_roster`, `has_local`,
+//!   `native_retired`, `has_incarnation`, `has_release_witness`, `has_release`,
+//!   `confirmed`, `has_backing`, and the inside-arm `needs_native_retirement`
+//!   fence lookup): scoped to the individual sandbox/session/operation.
+//! - **Short-circuit ordering**: unverified `DeltaBox` helpers such as
+//!   `checkpoint_material::fenced_exit::needs_native_retirement` NEVER run
+//!   before `decide_window_terminal_hooks` or `decide_native_retirement_hook`;
+//!   Mode 1 kernel mode (`has_fenced_exit_schema = false`) or missing local/release/
+//!   incarnation prerequisites deterministically short-circuit to `NoOp` first.
 
 /// Branch-leg decision at `StandardRecord::check_before_commit` on `Unload`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,7 +80,7 @@ pub(crate) fn decide_recording_unload_hooks(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WindowFencedExitAction {
     NoOp,
-    RejectUnresolvedAction,
+    CheckUnresolvedFence,
     PreserveTerminal,
 }
 
@@ -81,6 +99,12 @@ pub(crate) struct WindowTerminalHookDecision {
 }
 
 /// Decide which fenced-exit and parent-branch hooks run when closing a lifecycle window.
+///
+/// `has_fenced_exit_schema` and `branching_registered` are store-wide per-table
+/// registration flags; `has_local`, `native_retired`, `has_incarnation`, and
+/// `has_release_witness` are per-sandbox/session flags. Unverified
+/// `needs_native_retirement` only runs inside the `CheckUnresolvedFence` arm
+/// after this verified decision permits it.
 #[must_use]
 #[allow(clippy::fn_params_excessive_bools)]
 pub(crate) fn decide_window_terminal_hooks(
@@ -88,7 +112,6 @@ pub(crate) fn decide_window_terminal_hooks(
     native_retired: bool,
     has_incarnation: bool,
     has_release_witness: bool,
-    has_matching_fence: bool,
     has_fenced_exit_schema: bool,
     branching_registered: bool,
 ) -> WindowTerminalHookDecision {
@@ -98,20 +121,19 @@ pub(crate) fn decide_window_terminal_hooks(
             branch: WindowBranchAction::NoOp,
         };
     }
+    let branch = if branching_registered {
+        WindowBranchAction::RetireClosedParent
+    } else {
+        WindowBranchAction::NoOp
+    };
     if !native_retired {
-        if has_incarnation && has_release_witness && has_matching_fence {
-            return WindowTerminalHookDecision {
-                fenced_exit: WindowFencedExitAction::RejectUnresolvedAction,
-                branch: WindowBranchAction::NoOp,
-            };
-        }
         return WindowTerminalHookDecision {
-            fenced_exit: WindowFencedExitAction::NoOp,
-            branch: if branching_registered {
-                WindowBranchAction::RetireClosedParent
+            fenced_exit: if has_incarnation && has_release_witness && has_fenced_exit_schema {
+                WindowFencedExitAction::CheckUnresolvedFence
             } else {
-                WindowBranchAction::NoOp
+                WindowFencedExitAction::NoOp
             },
+            branch,
         };
     }
     WindowTerminalHookDecision {
@@ -120,11 +142,7 @@ pub(crate) fn decide_window_terminal_hooks(
         } else {
             WindowFencedExitAction::NoOp
         },
-        branch: if branching_registered {
-            WindowBranchAction::RetireClosedParent
-        } else {
-            WindowBranchAction::NoOp
-        },
+        branch,
     }
 }
 
@@ -135,14 +153,19 @@ pub(crate) enum NativeRetirementHookDecision {
     RecordRetirement,
 }
 
-/// Decide whether `native_retirement::record` must record a fenced-exit retirement.
+/// Decide whether `native_retirement::record` may inspect/record a fenced-exit retirement.
+///
+/// `has_fenced_exit_schema` is store-wide per-table registration; `has_release`
+/// and `has_incarnation` are per-sandbox/session flags. Unverified
+/// `needs_native_retirement` / `record_retirement` only run inside the
+/// `RecordRetirement` arm after this gate returns `RecordRetirement`.
 #[must_use]
 pub(crate) fn decide_native_retirement_hook(
     has_release: bool,
     has_incarnation: bool,
-    has_matching_fence: bool,
+    has_fenced_exit_schema: bool,
 ) -> NativeRetirementHookDecision {
-    if has_release && has_incarnation && has_matching_fence {
+    if has_release && has_incarnation && has_fenced_exit_schema {
         NativeRetirementHookDecision::RecordRetirement
     } else {
         NativeRetirementHookDecision::NoOp
@@ -207,6 +230,13 @@ mod tests {
 
     #[test]
     fn window_terminal_kernel_mode_is_noop_and_active_fences_are_enforced() {
+        assert_eq!(
+            decide_window_terminal_hooks(false, true, true, true, true, true),
+            WindowTerminalHookDecision {
+                fenced_exit: WindowFencedExitAction::NoOp,
+                branch: WindowBranchAction::NoOp,
+            }
+        );
         for native_retired in [false, true] {
             for has_incarnation in [false, true] {
                 for has_release_witness in [false, true] {
@@ -216,7 +246,6 @@ mod tests {
                             native_retired,
                             has_incarnation,
                             has_release_witness,
-                            false,
                             false,
                             false,
                         ),
@@ -229,14 +258,21 @@ mod tests {
             }
         }
         assert_eq!(
-            decide_window_terminal_hooks(true, false, true, true, true, true, true),
+            decide_window_terminal_hooks(true, false, true, true, true, true),
             WindowTerminalHookDecision {
-                fenced_exit: WindowFencedExitAction::RejectUnresolvedAction,
+                fenced_exit: WindowFencedExitAction::CheckUnresolvedFence,
+                branch: WindowBranchAction::RetireClosedParent,
+            }
+        );
+        assert_eq!(
+            decide_window_terminal_hooks(true, false, false, true, true, false),
+            WindowTerminalHookDecision {
+                fenced_exit: WindowFencedExitAction::NoOp,
                 branch: WindowBranchAction::NoOp,
             }
         );
         assert_eq!(
-            decide_window_terminal_hooks(true, true, false, false, false, true, true),
+            decide_window_terminal_hooks(true, true, false, false, true, true),
             WindowTerminalHookDecision {
                 fenced_exit: WindowFencedExitAction::PreserveTerminal,
                 branch: WindowBranchAction::RetireClosedParent,

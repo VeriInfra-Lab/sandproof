@@ -45,7 +45,11 @@ def PermitsCaptureAfterEndBlocksFreezeAndSeal : Prop :=
 
 /-- Full bidirectional characterization of `row_ready_for_unloaded`: checks `!row.terminal`,
 `row.phase = .Paused`, `row.current_vm = none`, `row.current_operation` matches `op`,
-`row.durable_snapshot = plan.target_snapshot`, and `plan.capture` permits `may_stop_original`. -/
+`row.durable_snapshot` is `some _` and matches `plan.target_snapshot` (rejecting `(none, none)`),
+and `plan.capture` permits `may_stop_original`.
+(The `Option.map Sum.inl = match ...` encoding enforces `row.durable_snapshot.isSome = true`
+and `row.durable_snapshot = plan.target_snapshot` while remaining `rfl`-reducible on concrete
+`some` witnesses in downstream property proofs.) -/
 @[qedup.spec id := "row_ready_for_unloaded_iff", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::full::unloaded::row_ready_for_unloaded"]
 def RowReadyForUnloadedIff : Prop :=
   ∀ (row : SandboxRecord) (op : OperationId) (plan : OperationPlan),
@@ -54,18 +58,22 @@ def RowReadyForUnloadedIff : Prop :=
        row.phase = Phase.Paused ∧
        row.current_vm = none ∧
        (∃ cur, row.current_operation = some cur ∧ cur.id = op) ∧
-       row.durable_snapshot = plan.target_snapshot ∧
+       row.durable_snapshot.map (Sum.inl : RestoreSource → RestoreSource ⊕ Unit) =
+         (match plan.target_snapshot with
+          | some p => some (Sum.inl p)
+          | none => some (Sum.inr Unit.unit)) ∧
        (∃ cap, plan.capture = some cap ∧
          cap.commit_val = CaptureHandoffCommitTag.registered ∧
          cap.eligibility_val = CaptureHandoffEligibilityTag.recoverable ∧
          cap.unload_source = true))
 
 /-- A sandbox row is not ready for `lifecycle_unloaded` if it is terminal, not `Paused`, still
-retains a live VM, or has no capture handoff. -/
+retains a live VM, lacks a `durable_snapshot`, or has no capture handoff. -/
 @[qedup.spec id := "row_ready_for_unloaded_requires_paused_stopped_and_capture", root := "sandproof_controller_service::controller::lifecycle_inbox::source_work::full::unloaded::row_ready_for_unloaded"]
 def RowReadyForUnloadedRequiresPausedStoppedAndCapture : Prop :=
   ∀ (row : SandboxRecord) (op : OperationId) (plan : OperationPlan),
-    (row.terminal = true ∨ row.phase ≠ Phase.Paused ∨ row.current_vm ≠ none ∨ plan.capture = none) →
+    (row.terminal = true ∨ row.phase ≠ Phase.Paused ∨ row.current_vm ≠ none ∨
+     row.durable_snapshot = none ∨ plan.capture = none) →
     row_ready_for_unloaded row op plan = ok false
 
 end Proofs.Units.ControllerService.FullCapture

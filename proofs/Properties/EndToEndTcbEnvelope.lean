@@ -1298,10 +1298,10 @@ private theorem store_get_list_hit_at {K V : Type}
 /-! ### Concrete World & Value Definitions for the End-to-End Trace -/
 
 private def wDigest : sandproof_protocol.lifecycle.digest.ContentDigest :=
-  { val := "sha256:witness-01" }
+  { val := Aeneas.Std.Array.repeat 32#usize 1#u8 }
 
 private def wCenterDigest : sandproof_protocol.lifecycle.digest.ContentDigest :=
-  { val := "sha256:witness-01" }
+  { val := Aeneas.Std.Array.repeat 32#usize 2#u8 }
 
 private def wCapSrc : CoreRestoreSource :=
   { snapshot := 101#u64, manifest := { digest := 101#u64 } }

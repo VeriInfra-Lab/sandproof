@@ -102,16 +102,22 @@ def CacheEpochPermitsInstallBlocksStale : Prop :=
     (∀ (f : Std.U64),
       cache_epoch_permits_install none (some f) = ok false)
 
-/-- `merkle_chunk_span` returns strictly in-bounds, non-empty 4 MiB spans `(offset, len)` with
-`offset + len ≤ file_len`, `0 < len ≤ 4194304`, and no `u64` multiplication overflow. -/
+/-- `merkle_chunk_span` returns strictly in-bounds, non-empty 4 MiB spans `(offset, len)` iff
+`offset = index * 4194304 < file_len` without `u64` multiplication overflow and
+`len = min 4194304 (file_len - offset)`, and returns `none` iff `index * 4194304` overflows `u64`
+or `file_len ≤ index * 4194304`. -/
 @[qedup.spec id := "merkle_chunk_span_in_bounds", root := "sandbox_runtime::snapshot_store::merkle::merkle_chunk_span"]
 def MerkleChunkSpanInBounds : Prop :=
-  ∀ (file_len index offset len : Std.U64),
-    merkle_chunk_span file_len index = ok (some (offset, len)) →
-      offset.val = index.val * 4194304 ∧
-      offset.val < file_len.val ∧
-      0 < len.val ∧
-      len.val ≤ 4194304 ∧
-      offset.val + len.val ≤ file_len.val
+  (∀ (file_len index offset len : Std.U64),
+    merkle_chunk_span file_len index = ok (some (offset, len)) ↔
+      (offset.val = index.val * 4194304 ∧
+       offset.val < file_len.val ∧
+       len.val = min 4194304 (file_len.val - offset.val) ∧
+       0 < len.val ∧
+       len.val ≤ 4194304 ∧
+       offset.val + len.val ≤ file_len.val)) ∧
+  (∀ (file_len index : Std.U64),
+    merkle_chunk_span file_len index = ok none ↔
+      (Std.U64.max < index.val * 4194304 ∨ file_len.val ≤ index.val * 4194304))
 
 end Proofs.Units.SandboxRuntime.BundleIntegrity

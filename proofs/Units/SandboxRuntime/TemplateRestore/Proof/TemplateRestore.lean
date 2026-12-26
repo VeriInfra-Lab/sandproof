@@ -80,9 +80,8 @@ theorem template_restore_forbids_activate_before_loaded_persisted_ok :
 @[qedup.proof of := PermitsTemplateActivateIff]
 theorem permits_template_activate_iff_ok :
     PermitsTemplateActivateIff := by
-  intro phase loaded_is_paused diff_parent_ok loaded_persisted want_resume
-  cases phase <;> cases loaded_is_paused <;> cases diff_parent_ok <;>
-    cases loaded_persisted <;> cases want_resume <;>
+  intro phase want_resume
+  cases phase <;> cases want_resume <;>
     simp [permits_template_activate]
 
 @[qedup.proof of := TemplateRestoreStrictlyMonotone]

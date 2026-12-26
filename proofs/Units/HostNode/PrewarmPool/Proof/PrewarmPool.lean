@@ -113,12 +113,16 @@ theorem prewarm_and_durable_inventory_disjoint_ok : PrewarmAndDurableInventoryDi
     · cases observed with
       | none =>
         simp [Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+          Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+          bind_tc_ok,
           Extracted.SandproofNode.linux.inventory.classify_physical_slot_record]
       | some pair =>
         rcases pair with ⟨obs, obs_phase⟩
         cases obs_phase
         · simp [Proofs.Units.HostNode.Inventory.mapHostSlotPhase,
             Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+            Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+            bind_tc_ok,
             Extracted.SandproofNode.linux.inventory.classify_physical_slot_record,
             Extracted.SandproofNode.linux.inventory.decide_inventory_launch_lookup]
         · have hrej :
@@ -133,6 +137,8 @@ theorem prewarm_and_durable_inventory_disjoint_ok : PrewarmAndDurableInventoryDi
           simp at hAdm
         · simp [Proofs.Units.HostNode.Inventory.mapHostSlotPhase,
             Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+            Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+            bind_tc_ok,
             Extracted.SandproofNode.linux.inventory.classify_physical_slot_record]
     · cases observed with
       | none =>
@@ -149,6 +155,8 @@ theorem prewarm_and_durable_inventory_disjoint_ok : PrewarmAndDurableInventoryDi
         cases obs_phase <;>
           simp [Proofs.Units.HostNode.Inventory.mapHostSlotPhase,
             Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+            Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+            bind_tc_ok,
             Extracted.SandproofNode.linux.inventory.classify_physical_slot_record,
             Extracted.SandproofNode.linux.inventory.decide_inventory_launch_lookup]
     · cases observed with
@@ -186,6 +194,8 @@ theorem prewarm_and_durable_inventory_disjoint_ok : PrewarmAndDurableInventoryDi
           simp at hAdm
         · simp [Proofs.Units.HostNode.Inventory.mapHostSlotPhase,
             Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+            Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+            bind_tc_ok,
             Extracted.SandproofNode.linux.inventory.classify_physical_slot_record]
 
 @[qedup.proof of := TemplateFastCreateEligibilityIff]

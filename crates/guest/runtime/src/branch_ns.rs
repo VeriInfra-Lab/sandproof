@@ -160,30 +160,31 @@ fn is_forbidden_proc_root_alias(path: &Path) -> bool {
 pub fn proc_root_pid(path: &Path) -> Option<u32> {
     use std::path::Component;
     let mut comps = path.components();
-    match (
-        comps.next(),
-        comps.next(),
-        comps.next(),
-        comps.next(),
-        comps.next(),
-    ) {
-        (
-            Some(Component::RootDir),
-            Some(Component::Normal(proc_seg)),
-            Some(Component::Normal(pid_seg)),
-            Some(Component::Normal(root_seg)),
-            None,
-        ) if proc_seg == "proc" && root_seg == "root" => {
-            let pid_str = pid_seg.to_str()?;
-            let digits_ok = !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit());
-            let parsed = pid_str.parse::<u32>().unwrap_or(0);
-            if !accepts_proc_pid_root_meta(true, true, digits_ok, parsed) {
-                return None;
-            }
-            Some(parsed)
-        }
-        _ => None,
+    let c0 = comps.next();
+    let c1 = comps.next();
+    let c2 = comps.next();
+    let c3 = comps.next();
+    let c4 = comps.next();
+    let exact_three_segments = matches!(c0, Some(Component::RootDir))
+        && c1.is_some()
+        && c2.is_some()
+        && c3.is_some()
+        && c4.is_none();
+    let is_proc_and_root = matches!(
+        (c1, c3),
+        (Some(Component::Normal(proc_seg)), Some(Component::Normal(root_seg)))
+            if proc_seg == "proc" && root_seg == "root"
+    );
+    let pid_str = match c2 {
+        Some(Component::Normal(pid_seg)) => pid_seg.to_str().unwrap_or(""),
+        _ => "",
+    };
+    let digits_ok = !pid_str.is_empty() && pid_str.bytes().all(|b| b.is_ascii_digit());
+    let parsed = pid_str.parse::<u32>().unwrap_or(0);
+    if !accepts_proc_pid_root_meta(exact_three_segments, is_proc_and_root, digits_ok, parsed) {
+        return None;
     }
+    Some(parsed)
 }
 
 impl ContainedRoot {
@@ -2680,5 +2681,18 @@ mod tests {
                 .unwrap_err(),
             BranchPathError::NotFound
         );
+    }
+
+    #[test]
+    fn proc_root_pid_gates_all_structural_and_numeric_bounds() {
+        assert_eq!(proc_root_pid(Path::new("/proc/42/root")), Some(42));
+        assert_eq!(proc_root_pid(Path::new("/proc/42/root/")), Some(42));
+        assert_eq!(proc_root_pid(Path::new("/etc/42/root")), None);
+        assert_eq!(proc_root_pid(Path::new("/proc/42/cwd")), None);
+        assert_eq!(proc_root_pid(Path::new("/proc/0/root")), None);
+        assert_eq!(proc_root_pid(Path::new("/proc/42/root/extra")), None);
+        assert_eq!(proc_root_pid(Path::new("proc/42/root")), None);
+        assert_eq!(proc_root_pid(Path::new("/proc/abc/root")), None);
+        assert_eq!(proc_root_pid(Path::new("/proc/2147483648/root")), None);
     }
 }

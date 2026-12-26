@@ -16,9 +16,10 @@ unfenced routes match or zero match while the checkpoint identity is fenced. -/
 @[qedup.spec id := "decide_renewal_checkpoint_route_exact", root := "sandproof_center_service::lifecycle_policy::decide_renewal_checkpoint_route"]
 def DecideRenewalCheckpointRouteExact : Prop :=
   ∀ (is_renew : Bool) (matching_unfenced_routes : Std.U64) (checkpoint_is_fenced : Bool),
-    (is_renew = false →
-      decide_renewal_checkpoint_route is_renew matching_unfenced_routes checkpoint_is_fenced =
-        ok RenewalCheckpointRouteDecision.UseOrdinaryListener) ∧
+    (decide_renewal_checkpoint_route is_renew matching_unfenced_routes checkpoint_is_fenced =
+        ok RenewalCheckpointRouteDecision.UseOrdinaryListener ↔
+      (is_renew = false ∨
+        (matching_unfenced_routes.val = 0 ∧ checkpoint_is_fenced = false))) ∧
     (decide_renewal_checkpoint_route is_renew matching_unfenced_routes checkpoint_is_fenced =
         ok RenewalCheckpointRouteDecision.UseSelectedRoute ↔
       (is_renew = true ∧ matching_unfenced_routes.val = 1)) ∧
@@ -69,7 +70,34 @@ def DecideCreateObservationReadinessFailClosed : Prop :=
       readiness = CreateReadinessKind.Observed) →
       decide_create_observation_readiness before_ms after_ms deadline_ok
         matches_request matches_current readiness ≠
-        ok CreateObservationReadinessDecision.AcceptRefused)
+        ok CreateObservationReadinessDecision.AcceptRefused) ∧
+    ((decide_create_observation_readiness before_ms after_ms deadline_ok
+        matches_request matches_current readiness =
+        ok CreateObservationReadinessDecision.FailClockRegression) ↔
+      after_ms.val < before_ms.val) ∧
+    ((decide_create_observation_readiness before_ms after_ms deadline_ok
+        matches_request matches_current readiness =
+        ok CreateObservationReadinessDecision.TimedOut) ↔
+      (before_ms.val ≤ after_ms.val ∧ deadline_ok = false)) ∧
+    ((decide_create_observation_readiness before_ms after_ms deadline_ok
+        matches_request matches_current readiness =
+        ok CreateObservationReadinessDecision.Superseded) ↔
+      (before_ms.val ≤ after_ms.val ∧ deadline_ok = true ∧
+       (matches_request = false ∨ matches_current = false))) ∧
+    ((decide_create_observation_readiness before_ms after_ms deadline_ok
+        matches_request matches_current readiness =
+        ok CreateObservationReadinessDecision.Pending) ↔
+      (before_ms.val ≤ after_ms.val ∧ deadline_ok = true ∧
+       matches_request = true ∧ matches_current = true ∧
+       readiness = CreateReadinessKind.Pending)) ∧
+    ((decide_create_observation_readiness before_ms after_ms deadline_ok
+        matches_request matches_current readiness =
+        ok CreateObservationReadinessDecision.HostBusy) ↔
+      (before_ms.val ≤ after_ms.val ∧ deadline_ok = true ∧
+       matches_request = true ∧ matches_current = true ∧
+       (readiness = CreateReadinessKind.NotCurrent ∨
+        readiness = CreateReadinessKind.NotRunning ∨
+        readiness = CreateReadinessKind.Expired)))
 
 /-- **Create Observation Finalize Exact Characterization (`lifecycle_dispatch.rs`)**:
 An `Observed` probe is accepted iff any required renewal checkpoint snapshot and route
@@ -93,7 +121,27 @@ def DecideCreateObservationFinalizeIff : Prop :=
       (checkpoint_snapshot_present = false ∨ checkpoint_route_matches = false) →
       decide_create_observation_finalize checkpoint_required checkpoint_snapshot_present
         checkpoint_route_matches checkpoint_deadline_ok policy_healthy after_ms end_at_ms =
-        ok CreateObservationFinalizeDecision.Superseded)
+        ok CreateObservationFinalizeDecision.Superseded) ∧
+    (decide_create_observation_finalize checkpoint_required checkpoint_snapshot_present
+        checkpoint_route_matches checkpoint_deadline_ok policy_healthy after_ms end_at_ms =
+        ok CreateObservationFinalizeDecision.Superseded ↔
+      (checkpoint_required = true ∧
+       (checkpoint_snapshot_present = false ∨ checkpoint_route_matches = false))) ∧
+    (decide_create_observation_finalize checkpoint_required checkpoint_snapshot_present
+        checkpoint_route_matches checkpoint_deadline_ok policy_healthy after_ms end_at_ms =
+        ok CreateObservationFinalizeDecision.TimedOut ↔
+      (checkpoint_required = true ∧
+       checkpoint_snapshot_present = true ∧
+       checkpoint_route_matches = true ∧
+       checkpoint_deadline_ok = false)) ∧
+    (decide_create_observation_finalize checkpoint_required checkpoint_snapshot_present
+        checkpoint_route_matches checkpoint_deadline_ok policy_healthy after_ms end_at_ms =
+        ok CreateObservationFinalizeDecision.HostBusy ↔
+      ((checkpoint_required = false ∨
+          (checkpoint_snapshot_present = true ∧
+           checkpoint_route_matches = true ∧
+           checkpoint_deadline_ok = true)) ∧
+       (policy_healthy = false ∨ end_at_ms.val ≤ after_ms.val)))
 
 /-- **Unload Admission Guards (`lifecycle.rs`)**:
 Public unload rejects any phase other than `Creating` or `Running` with `RejectConflict`,
@@ -195,7 +243,11 @@ def DecideReconcileUnloadObservationIff : Prop :=
     (decide_reconcile_unload_observation host_ok matches_request has_unloaded
         has_continued deadline_ok = ok UnloadObserveDecision.TimedOut ↔
       (host_ok = true ∧ matches_request = true ∧
-       (has_unloaded = true ∨ has_continued = true) ∧ deadline_ok = false))
+       (has_unloaded = true ∨ has_continued = true) ∧ deadline_ok = false)) ∧
+    (decide_reconcile_unload_observation host_ok matches_request has_unloaded
+        has_continued deadline_ok = ok UnloadObserveDecision.NotReady ↔
+      (host_ok = false ∨ matches_request = false ∨
+       (has_unloaded = false ∧ has_continued = false)))
 
 /-- **Reconcile Terminal Observation Guard (`lifecycle_dispatch.rs`)**:
 A host terminal observation is eligible for authority persistence iff the host call succeeded,
@@ -207,10 +259,20 @@ def DecideReconcileTerminalObservationIff : Prop :=
         ok TerminalObserveDecision.PersistTerminal ↔
       (host_ok = true ∧ matches_request = true ∧ is_cleaned = true)
 
+/-- **Reconcile Terminal Observation `NotReady` Guard (`lifecycle_dispatch.rs`)**:
+Any failed, mismatched, or non-`Cleaned` host terminal observation returns `NotReady`. -/
+@[qedup.spec id := "decide_reconcile_terminal_observation_not_ready_iff", root := "sandproof_center_service::lifecycle_policy::decide_reconcile_terminal_observation"]
+def DecideReconcileTerminalObservationNotReadyIff : Prop :=
+  ∀ (host_ok matches_request is_cleaned : Bool),
+    decide_reconcile_terminal_observation host_ok matches_request is_cleaned =
+        ok TerminalObserveDecision.NotReady ↔
+      (host_ok = false ∨ matches_request = false ∨ is_cleaned = false)
+
 /-- **Reconcile Terminal Persist-Before-Confirm (`lifecycle_dispatch.rs`)**:
 Zero forged terminal acknowledgements: `ConfirmedDone` is returned iff the authority first
 persisted the terminal observation, the host confirmation succeeded and matched, and the
-authority persisted the confirmation. -/
+authority persisted the confirmation; `FatalError` propagates `PropagateAuthorityError`, and
+conflicts or host non-readiness yield `NotReady`. -/
 @[qedup.spec id := "decide_reconcile_terminal_confirm_iff", root := "sandproof_center_service::lifecycle_policy::decide_reconcile_terminal_confirm"]
 def DecideReconcileTerminalConfirmIff : Prop :=
   ∀ (observe_saved : AuthoritySaveOutcome)
@@ -225,7 +287,21 @@ def DecideReconcileTerminalConfirmIff : Prop :=
     (observe_saved = AuthoritySaveOutcome.FatalError →
       decide_reconcile_terminal_confirm observe_saved host_confirm_ok
         host_confirm_matches confirm_saved =
-        ok TerminalConfirmDecision.PropagateAuthorityError)
+        ok TerminalConfirmDecision.PropagateAuthorityError) ∧
+    (decide_reconcile_terminal_confirm observe_saved host_confirm_ok
+        host_confirm_matches confirm_saved =
+        ok TerminalConfirmDecision.PropagateAuthorityError ↔
+      (observe_saved = AuthoritySaveOutcome.FatalError ∨
+       (observe_saved = AuthoritySaveOutcome.Ok ∧
+        host_confirm_ok = true ∧
+        host_confirm_matches = true ∧
+        confirm_saved = AuthoritySaveOutcome.FatalError))) ∧
+    (decide_reconcile_terminal_confirm observe_saved host_confirm_ok
+        host_confirm_matches confirm_saved = ok TerminalConfirmDecision.NotReady ↔
+      (observe_saved = AuthoritySaveOutcome.RecoverableConflict ∨
+       (observe_saved = AuthoritySaveOutcome.Ok ∧
+        (host_confirm_ok = false ∨ host_confirm_matches = false ∨
+         confirm_saved = AuthoritySaveOutcome.RecoverableConflict))))
 
 /-- **Wait Current Running Step Characterization (`lifecycle_dispatch.rs`)**:
 `wait_current_running` returns `RunningReady` iff the current intent matches, the session is
@@ -261,11 +337,20 @@ def DecideWaitRunningStepIff : Prop :=
        phase = LifecyclePhaseKind.Running ∧
        has_running_facts = true ∧
        now_ms.val < end_at_ms.val ∧
-       post_deadline_ok = false))
+       post_deadline_ok = false)) ∧
+    (decide_wait_running_step intent_matches is_terminating observed phase
+        has_running_facts now_ms end_at_ms post_deadline_ok =
+        ok WaitRunningDecision.RetryPoll ↔
+      (intent_matches = true ∧
+       is_terminating = false ∧
+       (observed = false ∨ phase ≠ LifecyclePhaseKind.Running ∨
+        (has_running_facts = true ∧ end_at_ms.val ≤ now_ms.val))))
 
 /-- **Wait Terminal Absent-Record Characterization (`lifecycle_dispatch.rs`)**:
 When the active session record has been retired, `wait_current_terminal_before` succeeds iff
-the deadline still holds and the retention lane holds a matching `Cleaned` stamp. -/
+the deadline still holds and the retention lane holds a matching `Cleaned` stamp; expired
+deadlines yield `TimedOut`, uncleaned/missing stamps yield `FailClosedUnknown`, and `RetryPoll`
+is never returned. -/
 @[qedup.spec id := "decide_wait_terminal_absent_iff", root := "sandproof_center_service::lifecycle_policy::decide_wait_terminal_absent"]
 def DecideWaitTerminalAbsentIff : Prop :=
   ∀ (last_retired_present last_retired_cleaned last_retired_matches deadline_ok : Bool),
@@ -277,12 +362,23 @@ def DecideWaitTerminalAbsentIff : Prop :=
        last_retired_matches = true)) ∧
     (deadline_ok = false →
       decide_wait_terminal_absent last_retired_present last_retired_cleaned
-        last_retired_matches deadline_ok = ok WaitTerminalDecision.TimedOut)
+        last_retired_matches deadline_ok = ok WaitTerminalDecision.TimedOut) ∧
+    (decide_wait_terminal_absent last_retired_present last_retired_cleaned
+        last_retired_matches deadline_ok = ok WaitTerminalDecision.TimedOut ↔
+      deadline_ok = false) ∧
+    (decide_wait_terminal_absent last_retired_present last_retired_cleaned
+        last_retired_matches deadline_ok = ok WaitTerminalDecision.FailClosedUnknown ↔
+      (deadline_ok = true ∧
+       (last_retired_present = false ∨ last_retired_cleaned = false ∨
+        last_retired_matches = false))) ∧
+    (decide_wait_terminal_absent last_retired_present last_retired_cleaned
+        last_retired_matches deadline_ok ≠ ok WaitTerminalDecision.RetryPoll)
 
 /-- **Wait Terminal Present-Record Characterization (`lifecycle_dispatch.rs`)**:
 While the session record is present, `wait_current_terminal_before` returns `CleanedReady` iff
 the current operation matches, a matching `Cleaned` terminal result is present, and the
-deadline has not expired; missing or mismatched intents fail closed. -/
+deadline has not expired; missing or mismatched intents fail closed (`FailClosedUnknown`),
+expired confirmed results yield `TimedOut`, and unconfirmed/non-`Cleaned` states yield `RetryPoll`. -/
 @[qedup.spec id := "decide_wait_terminal_present_iff", root := "sandproof_center_service::lifecycle_policy::decide_wait_terminal_present"]
 def DecideWaitTerminalPresentIff : Prop :=
   ∀ (has_current_op intent_matches has_terminal terminal_cleaned
@@ -298,6 +394,23 @@ def DecideWaitTerminalPresentIff : Prop :=
     ((has_current_op = false ∨ intent_matches = false) →
       decide_wait_terminal_present has_current_op intent_matches has_terminal
         terminal_cleaned terminal_matches deadline_ok =
-        ok WaitTerminalDecision.FailClosedUnknown)
+        ok WaitTerminalDecision.FailClosedUnknown) ∧
+    (decide_wait_terminal_present has_current_op intent_matches has_terminal
+        terminal_cleaned terminal_matches deadline_ok =
+        ok WaitTerminalDecision.FailClosedUnknown ↔
+      (has_current_op = false ∨ intent_matches = false)) ∧
+    (decide_wait_terminal_present has_current_op intent_matches has_terminal
+        terminal_cleaned terminal_matches deadline_ok = ok WaitTerminalDecision.TimedOut ↔
+      (has_current_op = true ∧
+       intent_matches = true ∧
+       has_terminal = true ∧
+       terminal_cleaned = true ∧
+       terminal_matches = true ∧
+       deadline_ok = false)) ∧
+    (decide_wait_terminal_present has_current_op intent_matches has_terminal
+        terminal_cleaned terminal_matches deadline_ok = ok WaitTerminalDecision.RetryPoll ↔
+      (has_current_op = true ∧
+       intent_matches = true ∧
+       (has_terminal = false ∨ terminal_cleaned = false ∨ terminal_matches = false)))
 
 end Proofs.Units.CenterService.LifecycleDispatch

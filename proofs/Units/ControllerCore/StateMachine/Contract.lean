@@ -128,10 +128,66 @@ accepted it atomically publishes `Phase.Running`, `terminal = false`, `Authority
 `desired` and `effective`, activates the net slot, and marks `current_operation` `Succeeded`. -/
 @[qedup.spec id := "handle_publish_running_contract", root := "sandbox_controller_core::publication::handle_publish_running"]
 def HandlePublishRunningContract : Prop :=
-  (∀ (world : World) (sandbox : SandboxId),
+  ((∀ (world : World) (sandbox : SandboxId),
     world.controller_up = false →
     handle_publish_running world sandbox =
       ok (core.result.Result.Err PublicationReject.ControllerDown)) ∧
+   (∀ (world : World) (sandbox : SandboxId) (decision : PublicationDecision),
+    handle_publish_running world sandbox = ok (core.result.Result.Ok decision) →
+    ∃ record vmId vm slotId slot op ledger updated activeSlot,
+      world.controller_up = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+        ok (some record) ∧
+      record.phase = Phase.Starting ∧
+      record.terminal = false ∧
+      record.current_vm = some vmId ∧
+      store.Store.get VmId.Insts.CoreCmpPartialEqVmId world.vms vmId = ok (some vm) ∧
+      vm.status = VmStatus.Executing ∧
+      record.net_slot = some slotId ∧
+      store.Store.get NetSlotId.Insts.CoreCmpPartialEqNetSlotId world.net_slots slotId =
+        ok (some slot) ∧
+      indexed_slots_closed world sandbox = ok true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.applied_file_policies sandbox =
+        ok (some {
+          sandbox := sandbox,
+          generation := record.generation,
+          workspace := record.workspace,
+          policy := record.file_policy
+        }) ∧
+      effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch false) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.PrepareVm sandbox record.epoch record.generation vmId slotId record.restore_from) =
+        ok true ∧
+      effect.effect_succeeded_check world
+        (Command.ConfigureNetwork sandbox record.epoch record.generation vmId slotId record.policy) =
+        ok true ∧
+      effect.effect_succeeded_check world
+        (Command.ActivateVm sandbox record.epoch record.generation vmId) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.ApplyFilePolicy sandbox record.epoch record.generation record.workspace record.file_policy) =
+        ok true ∧
+      record.current_operation = some op ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operations { sandbox := sandbox, operation := op.id } = ok (some ledger) ∧
+      ledger.sandbox = sandbox ∧
+      ledger.operation = op ∧
+      ledger.result = none ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+        ok (some { epoch := record.epoch, terminal := false }) ∧
+      activeSlot = { slot with active := true } ∧
+      updated.phase = Phase.Running ∧
+      updated.terminal = false ∧
+      updated.restore_from = none ∧
+      updated.desired = Authority.Running sandbox record.generation slot.vm
+        record.workspace record.workspace_access slotId record.policy ∧
+      updated.effective = Authority.Running sandbox record.generation slot.vm
+        record.workspace record.workspace_access slotId record.policy ∧
+      updated.current_operation = some { op with status := OperationStatus.Succeeded } ∧
+      decision.event = PublicationEvent.PublishRunning sandbox ∧
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
+        ok decision.next.sandboxes ∧
+      store.Store.put NetSlotId.Insts.CoreCmpPartialEqNetSlotId world.net_slots slotId activeSlot =
+        ok decision.next.net_slots)) ∧
   (∀ (world : World) (sandbox : SandboxId),
     world.controller_up = true →
     store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox = ok none →
@@ -264,10 +320,63 @@ and whenever accepted it atomically transitions to `Phase.Paused`, clears `curre
 `current_operation` `Succeeded`. -/
 @[qedup.spec id := "handle_publish_paused_contract", root := "sandbox_controller_core::publication::handle_publish_paused"]
 def HandlePublishPausedContract : Prop :=
-  (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource),
+  ((∀ (world : World) (sandbox : SandboxId) (source : RestoreSource),
     world.controller_up = false →
     handle_publish_paused world sandbox source =
       ok (core.result.Result.Err PublicationReject.ControllerDown)) ∧
+   (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource)
+    (decision : PublicationDecision),
+    handle_publish_paused world sandbox source = ok (core.result.Result.Ok decision) →
+    ∃ record snap vmId op ledger plan handoff updated,
+      world.controller_up = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+        ok (some record) ∧
+      record.phase = Phase.Pausing ∧
+      record.terminal = false ∧
+      store.Store.get SnapshotId.Insts.CoreCmpPartialEqSnapshotId world.snapshots source.snapshot =
+        ok (some snap) ∧
+      snap.stage = SnapshotStage.Durable ∧
+      snap.immutable = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+        ok (some { epoch := record.epoch, terminal := false }) ∧
+      record.current_vm = some vmId ∧
+      effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch false) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.FreezeVm sandbox record.epoch record.generation vmId) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.SealSnapshot sandbox record.epoch record.generation vmId
+          record.workspace source.snapshot source.manifest) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.CommitSnapshot sandbox record.epoch record.generation
+          source.snapshot source.manifest) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.StopVm sandbox record.epoch record.generation vmId) = ok true ∧
+      indexed_vms_closed world sandbox = ok true ∧
+      indexed_slots_closed world sandbox = ok true ∧
+      record.current_operation = some op ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operations { sandbox := sandbox, operation := op.id } = ok (some ledger) ∧
+      ledger.sandbox = sandbox ∧
+      ledger.operation = op ∧
+      ledger.result = none ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operation_plans { sandbox := sandbox, operation := op.id } = ok (some plan) ∧
+      plan.target_snapshot = some source ∧
+      plan.vm = some vmId ∧
+      transition.current_capture world sandbox record = ok (some handoff) ∧
+      capture.CaptureHandoff.may_stop_original handoff = ok true ∧
+      updated.phase = Phase.Paused ∧
+      updated.terminal = false ∧
+      updated.current_vm = none ∧
+      updated.net_slot = none ∧
+      updated.durable_snapshot = some source ∧
+      updated.restore_from = none ∧
+      updated.desired = Authority.Paused sandbox source ∧
+      updated.effective = Authority.Paused sandbox source ∧
+      updated.current_operation = some { op with status := OperationStatus.Succeeded } ∧
+      decision.event = PublicationEvent.PublishPaused sandbox source.snapshot ∧
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
+        ok decision.next.sandboxes)) ∧
   (∀ (world : World) (sandbox : SandboxId) (source : RestoreSource),
     world.controller_up = true →
     store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox = ok none →
@@ -450,10 +559,45 @@ and whenever accepted it atomically transitions to `Phase.Destroyed` with `termi
 closed authority. -/
 @[qedup.spec id := "handle_publish_destroyed_contract", root := "sandbox_controller_core::publication::handle_publish_destroyed"]
 def HandlePublishDestroyedContract : Prop :=
-  (∀ (world : World) (sandbox : SandboxId),
+  ((∀ (world : World) (sandbox : SandboxId),
     world.controller_up = false →
     handle_publish_destroyed world sandbox =
       ok (core.result.Result.Err PublicationReject.ControllerDown)) ∧
+   (∀ (world : World) (sandbox : SandboxId) (decision : PublicationDecision),
+    handle_publish_destroyed world sandbox = ok (core.result.Result.Ok decision) →
+    ∃ record op ledger updated,
+      world.controller_up = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+        ok (some record) ∧
+      record.phase = Phase.Revoking ∧
+      record.terminal = true ∧
+      (maintenance.released_execution.terminal_closed world sandbox = ok true ∨
+        (maintenance.released_execution.terminal_closed world sandbox = ok false ∧
+          store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+            ok (some { epoch := record.epoch, terminal := true }) ∧
+          effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true)) ∧
+      indexed_vms_closed world sandbox = ok true ∧
+      indexed_stops_succeeded world sandbox = ok true ∧
+      indexed_slots_closed world sandbox = ok true ∧
+      no_unresolved_effects world sandbox = ok true ∧
+      record.current_operation = some op ∧
+      op.kind = OperationKind.Kill ∧
+      (op.status = OperationStatus.Pending ∨ op.status = OperationStatus.OutcomeUnknown) ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operations { sandbox := sandbox, operation := op.id } = ok (some ledger) ∧
+      ledger.sandbox = sandbox ∧
+      ledger.operation = op ∧
+      ledger.result = none ∧
+      updated.phase = Phase.Destroyed ∧
+      updated.terminal = true ∧
+      updated.current_vm = none ∧
+      updated.net_slot = none ∧
+      updated.desired = Authority.Closed ∧
+      updated.effective = Authority.Closed ∧
+      updated.current_operation = some { op with status := OperationStatus.Succeeded } ∧
+      decision.event = PublicationEvent.PublishDestroyed sandbox ∧
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
+        ok decision.next.sandboxes)) ∧
   (∀ (world : World) (sandbox : SandboxId),
     world.controller_up = true →
     store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox = ok none →
@@ -585,10 +729,46 @@ operation status, and `Kill` operations, and whenever accepted it marks the sand
 `OperationStatus.Failed failure` (never `Succeeded`). -/
 @[qedup.spec id := "handle_publish_failure_contract", root := "sandbox_controller_core::publication::handle_publish_failure"]
 def HandlePublishFailureContract : Prop :=
-  (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind),
+  ((∀ (world : World) (sandbox : SandboxId) (failure : FailureKind),
     world.controller_up = false →
     handle_publish_failure world sandbox failure =
       ok (core.result.Result.Err PublicationReject.ControllerDown)) ∧
+   (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind)
+    (decision : PublicationDecision),
+    handle_publish_failure world sandbox failure = ok (core.result.Result.Ok decision) →
+    ∃ record op plan ledger updated,
+      world.controller_up = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+        ok (some record) ∧
+      record.phase = Phase.Revoking ∧
+      record.terminal = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+        ok (some { epoch := record.epoch, terminal := true }) ∧
+      effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true ∧
+      indexed_vms_closed world sandbox = ok true ∧
+      indexed_stops_succeeded world sandbox = ok true ∧
+      indexed_slots_closed world sandbox = ok true ∧
+      record.current_operation = some op ∧
+      op.kind ≠ OperationKind.Kill ∧
+      op.status = OperationStatus.Compensating failure ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operation_plans { sandbox := sandbox, operation := op.id } = ok (some plan) ∧
+      planned_resources_closed world sandbox plan = ok true ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operations { sandbox := sandbox, operation := op.id } = ok (some ledger) ∧
+      ledger.sandbox = sandbox ∧
+      ledger.operation = op ∧
+      ledger.result = none ∧
+      updated.phase = Phase.Destroyed ∧
+      updated.terminal = true ∧
+      updated.current_vm = none ∧
+      updated.net_slot = none ∧
+      updated.desired = Authority.Closed ∧
+      updated.effective = Authority.Closed ∧
+      updated.current_operation = some { op with status := OperationStatus.Failed failure } ∧
+      decision.event = PublicationEvent.PublishFailure sandbox failure ∧
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
+        ok decision.next.sandboxes)) ∧
   (∀ (world : World) (sandbox : SandboxId) (failure : FailureKind),
     world.controller_up = true →
     store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox = ok none →

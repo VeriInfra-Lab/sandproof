@@ -240,3 +240,94 @@ fn reconcile_superseded_during_record_does_not_abort_round_or_mask_refusal() {
     release.send(()).unwrap();
     assert_eq!(creator.join().unwrap(), Err(PortError::QuotaExceeded));
 }
+
+#[test]
+fn observe_continued_create_and_dispatch_prioritize_clock_rollback_and_timeout_over_superseded() {
+    let mut f = fixture();
+    Arc::get_mut(&mut f.app).unwrap().config.reply_timeout = Duration::from_secs(2);
+    let session = f.app.create("1", command()).unwrap();
+    let state = f.app.snapshot().unwrap();
+    let origin = state.sandboxes()[0].operations()[0].intent().clone();
+    let mut superseded_intent = origin.clone();
+    superseded_intent.accepted_version += 1;
+    let mut superseded_obs = ready_observation(
+        &origin,
+        &superseded_intent,
+        f.clock.0.load(Ordering::SeqCst),
+    );
+    superseded_obs.readiness = CurrentCreateReadiness::Pending;
+
+    // 1. Clock rollback beats Superseded / Pending in both observe_continued_create_before and
+    //    current_create_observation_before.
+    let (entered, observed) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    *f.host.gate.lock().unwrap() = Some(NetworkGate {
+        entered,
+        release: resume,
+    });
+    *f.host.late_response.lock().unwrap() = Some(superseded_obs.clone());
+    let app = Arc::clone(&f.app);
+    let origin_c = origin.clone();
+    let intent_c = origin.clone();
+    let handle = std::thread::spawn(move || {
+        app.observe_continued_create_before(
+            &origin_c,
+            &intent_c,
+            std::time::Instant::now() + Duration::from_secs(2),
+        )
+    });
+    observed.recv_timeout(Duration::from_secs(2)).unwrap();
+    f.clock.0.store(999, Ordering::SeqCst);
+    release.send(()).unwrap();
+    assert_eq!(handle.join().unwrap(), Err(PortError::OutcomeUnknown));
+
+    f.clock.0.store(1000, Ordering::SeqCst);
+    let (entered, observed) = mpsc::sync_channel(1);
+    let (release, resume) = mpsc::sync_channel(1);
+    *f.host.gate.lock().unwrap() = Some(NetworkGate {
+        entered,
+        release: resume,
+    });
+    *f.host.late_response.lock().unwrap() = Some(superseded_obs.clone());
+    let app = Arc::clone(&f.app);
+    let origin_c = origin.clone();
+    let handle = std::thread::spawn(move || {
+        app.current_create_observation_before(
+            &origin_c,
+            std::time::Instant::now() + Duration::from_secs(2),
+        )
+        .map_err(crate::lifecycle_dispatch::CurrentObservationError::into_port)
+    });
+    observed.recv_timeout(Duration::from_secs(2)).unwrap();
+    f.clock.0.store(999, Ordering::SeqCst);
+    release.send(()).unwrap();
+    assert_eq!(handle.join().unwrap(), Err(PortError::OutcomeUnknown));
+
+    // 2. Expired deadline beats Superseded in observe_continued_create_before (maps to OutcomeUnknown).
+    f.clock.0.store(1000, Ordering::SeqCst);
+    f.host.consume_reply_budget.store(true, Ordering::SeqCst);
+    *f.host.late_response.lock().unwrap() = Some(superseded_obs.clone());
+    assert_eq!(
+        f.app.observe_continued_create_before(
+            &origin,
+            &origin,
+            std::time::Instant::now() + Duration::from_millis(20),
+        ),
+        Err(PortError::OutcomeUnknown)
+    );
+    f.host.consume_reply_budget.store(false, Ordering::SeqCst);
+
+    // 3. With monotonic clock and active budget, Superseded rejects as Busy.
+    let mut wrong_current = ready_observation(&origin, &superseded_intent, 1000);
+    wrong_current.current_request = superseded_intent;
+    *f.host.late_response.lock().unwrap() = Some(wrong_current);
+    assert_eq!(
+        f.app.observe_continued_create_before(
+            &origin,
+            &origin,
+            std::time::Instant::now() + Duration::from_secs(2),
+        ),
+        Err(PortError::Busy)
+    );
+    assert_eq!(session.sandbox_id, "sandbox-1");
+}

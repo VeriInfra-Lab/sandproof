@@ -55,36 +55,24 @@ private theorem row_ready_for_unloaded_total
         | some cur =>
           by_cases hid : cur.id = op
           · cases hds : row.durable_snapshot <;> cases hts : plan.target_snapshot
-            · cases hcap : plan.capture with
-              | none => exact ⟨false, by simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts, hcap,
-                  sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                  core.option.Option.is_none, core.option.Option.is_some_and,
-                  row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
-                  sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                  core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-                  bind_tc_ok]⟩
-              | some cap =>
-                exact ⟨decide (cap.commit_val = CaptureHandoffCommitTag.registered ∧
-                    cap.eligibility_val = CaptureHandoffEligibilityTag.recoverable ∧
-                    cap.unload_source = true),
-                  by simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts, hcap,
-                    sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                    core.option.Option.is_none, core.option.Option.is_some_and,
-                    row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
-                    sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                    core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-                    P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
-                    sandbox_controller_core.capture.CaptureHandoff.may_stop_original,
-                    bind_tc_ok]⟩
             · exact ⟨false, by simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts,
                 sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                core.option.Option.is_none, core.option.Option.is_some_and,
+                core.option.Option.is_none, core.option.Option.is_some,
+                core.option.Option.is_some_and,
                 row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
                 sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                core.option.Option.Insts.CoreCmpPartialEqOption.eq, bind_tc_ok]⟩
+                bind_tc_ok]⟩
             · exact ⟨false, by simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts,
                 sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                core.option.Option.is_none, core.option.Option.is_some_and,
+                core.option.Option.is_none, core.option.Option.is_some,
+                core.option.Option.is_some_and,
+                row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
+                sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
+                bind_tc_ok]⟩
+            · exact ⟨false, by simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts,
+                sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
+                core.option.Option.is_none, core.option.Option.is_some,
+                core.option.Option.is_some_and,
                 row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
                 sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
                 core.option.Option.Insts.CoreCmpPartialEqOption.eq, bind_tc_ok]⟩
@@ -93,7 +81,8 @@ private theorem row_ready_for_unloaded_total
               · cases hcap : plan.capture with
                 | none => exact ⟨false, by simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts, hsnap, hcap,
                     sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                    core.option.Option.is_none, core.option.Option.is_some_and,
+                    core.option.Option.is_none, core.option.Option.is_some,
+                    core.option.Option.is_some_and,
                     row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
                     sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
                     core.option.Option.Insts.CoreCmpPartialEqOption.eq,
@@ -105,7 +94,8 @@ private theorem row_ready_for_unloaded_total
                       cap.unload_source = true),
                     by simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts, hsnap, hcap,
                       sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                      core.option.Option.is_none, core.option.Option.is_some_and,
+                      core.option.Option.is_none, core.option.Option.is_some,
+                      core.option.Option.is_some_and,
                       row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
                       sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
                       core.option.Option.Insts.CoreCmpPartialEqOption.eq,
@@ -115,7 +105,8 @@ private theorem row_ready_for_unloaded_total
                       bind_tc_ok]⟩
               · exact ⟨false, by simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts, hsnap,
                   sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                  core.option.Option.is_none, core.option.Option.is_some_and,
+                  core.option.Option.is_none, core.option.Option.is_some,
+                  core.option.Option.is_some_and,
                   row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
                   sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
                   core.option.Option.Insts.CoreCmpPartialEqOption.eq,
@@ -150,34 +141,24 @@ theorem row_ready_for_unloaded_iff_ok : RowReadyForUnloadedIff := by
         | some cur =>
           by_cases hid : cur.id = op
           · cases hds : row.durable_snapshot <;> cases hts : plan.target_snapshot
-            · cases hcap : plan.capture with
-              | none =>
-                simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts, hcap,
-                  sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                  core.option.Option.is_none, core.option.Option.is_some_and,
-                  row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
-                  sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                  core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-                  bind_tc_ok]
-              | some cap =>
-                simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts, hcap,
-                  sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                  core.option.Option.is_none, core.option.Option.is_some_and,
-                  row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
-                  sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                  core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-                  P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once,
-                  sandbox_controller_core.capture.CaptureHandoff.may_stop_original,
-                  bind_tc_ok]
             · simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts,
                 sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                core.option.Option.is_none, core.option.Option.is_some_and,
+                core.option.Option.is_none, core.option.Option.is_some,
+                core.option.Option.is_some_and,
                 row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
                 sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
-                core.option.Option.Insts.CoreCmpPartialEqOption.eq, bind_tc_ok]
+                bind_tc_ok]
             · simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts,
                 sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                core.option.Option.is_none, core.option.Option.is_some_and,
+                core.option.Option.is_none, core.option.Option.is_some,
+                core.option.Option.is_some_and,
+                row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
+                sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
+                bind_tc_ok]
+            · simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts,
+                sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
+                core.option.Option.is_none, core.option.Option.is_some,
+                core.option.Option.is_some_and,
                 row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
                 sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
                 core.option.Option.Insts.CoreCmpPartialEqOption.eq, bind_tc_ok]
@@ -187,7 +168,8 @@ theorem row_ready_for_unloaded_iff_ok : RowReadyForUnloadedIff := by
                 | none =>
                   simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts, hsnap, hcap,
                     sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                    core.option.Option.is_none, core.option.Option.is_some_and,
+                    core.option.Option.is_none, core.option.Option.is_some,
+                    core.option.Option.is_some_and,
                     row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
                     sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
                     core.option.Option.Insts.CoreCmpPartialEqOption.eq,
@@ -196,7 +178,8 @@ theorem row_ready_for_unloaded_iff_ok : RowReadyForUnloadedIff := by
                 | some cap =>
                   simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts, hsnap, hcap,
                     sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                    core.option.Option.is_none, core.option.Option.is_some_and,
+                    core.option.Option.is_none, core.option.Option.is_some,
+                    core.option.Option.is_some_and,
                     row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
                     sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
                     core.option.Option.Insts.CoreCmpPartialEqOption.eq,
@@ -206,7 +189,8 @@ theorem row_ready_for_unloaded_iff_ok : RowReadyForUnloadedIff := by
                     bind_tc_ok]
               · simp [row_ready_for_unloaded, ht, hp, hvm, hop, hid, hds, hts, hsnap,
                   sandbox_controller_core.model.Phase.Insts.CoreCmpPartialEqPhase.eq,
-                  core.option.Option.is_none, core.option.Option.is_some_and,
+                  core.option.Option.is_none, core.option.Option.is_some,
+                  core.option.Option.is_some_and,
                   row_ready_for_unloaded.closure.Insts.CoreOpsFunctionFnOnceTupleOperationBool.call_once,
                   sandbox_controller_core.ids.OperationId.Insts.CoreCmpPartialEqOperationId.eq,
                   core.option.Option.Insts.CoreCmpPartialEqOption.eq,
@@ -230,11 +214,13 @@ theorem row_ready_for_unloaded_requires_paused_stopped_and_capture_ok :
   cases b
   · exact hb
   · have hReady := (row_ready_for_unloaded_iff_ok row op plan).mp hb
-    rcases hReady with ⟨ht, hp, hvm, _, _, ⟨cap, hcap, _⟩⟩
-    rcases hNotReady with hBad | hBad | hBad | hBad
+    rcases hReady with ⟨ht, hp, hvm, _, hds, ⟨cap, hcap, _⟩⟩
+    rcases hNotReady with hBad | hBad | hBad | hBad | hBad
     · exact absurd hBad (by simp [ht])
     · exact absurd hp hBad
     · exact absurd hvm hBad
+    · rw [hBad] at hds
+      cases hts : plan.target_snapshot <;> simp [hts] at hds
     · rw [hcap] at hBad; cases hBad
 
 end Proofs.Units.ControllerService.FullCapture

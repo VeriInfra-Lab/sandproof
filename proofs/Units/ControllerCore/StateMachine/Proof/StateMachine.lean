@@ -687,6 +687,55 @@ private theorem option_worker_fence_ne_of_ne (a b : Option WorkerFence) (h : a �
   · rfl
   · simp [worker_fence_eq_false_of_ne _ _ (fun hEq => h (congrArg some hEq))]
 
+private theorem option_worker_fence_eq_true_iff (a b : Option WorkerFence) :
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq
+      (core.cmp.PartialEqShared WorkerFence.Insts.CoreCmpPartialEqWorkerFence)
+      a b = ok true ↔ a = b := by
+  cases a <;> cases b <;>
+    simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      core.cmp.impls.PartialEqShared.eq, worker_fence_eq_true_iff]
+
+private theorem applied_file_policy_eq_true_iff (a b : AppliedFilePolicy) :
+    AppliedFilePolicy.Insts.CoreCmpPartialEqAppliedFilePolicy.eq a b = ok true ↔ a = b := by
+  cases a with | mk s1 g1 w1 p1 =>
+  cases b with | mk s2 g2 w2 p2 =>
+    unfold AppliedFilePolicy.Insts.CoreCmpPartialEqAppliedFilePolicy.eq
+    simp only [ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+      ids.FsId.Insts.CoreCmpPartialEqFsId.eq,
+      FilePolicyRef.Insts.CoreCmpPartialEqFilePolicyRef.eq,
+      ids.PolicyDigest.Insts.CoreCmpPartialEqPolicyDigest.eq, bind_tc_ok]
+    cases p1; cases p2
+    by_cases hs : s1 = s2 <;> by_cases hg : g1 = g2 <;> by_cases hw : w1 = w2 <;>
+      simp [hs, hg, hw]
+
+private theorem option_applied_file_policy_eq_true_iff (a b : Option AppliedFilePolicy) :
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq
+      AppliedFilePolicy.Insts.CoreCmpPartialEqAppliedFilePolicy a b = ok true ↔ a = b := by
+  cases a <;> cases b <;>
+    simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq, applied_file_policy_eq_true_iff]
+
+private theorem option_restore_source_eq_true_iff (a b : Option RestoreSource) :
+    core.option.Option.Insts.CoreCmpPartialEqOption.eq
+      RestoreSource.Insts.CoreCmpPartialEqRestoreSource a b = ok true ↔ a = b := by
+  cases a with
+  | none =>
+    cases b <;>
+      simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq]
+  | some v1 =>
+    cases b with
+    | none =>
+      simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq]
+    | some v2 =>
+      cases v1 with | mk s1 m1 =>
+      cases v2 with | mk s2 m2 =>
+      cases m1; cases m2
+      simp only [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+        RestoreSource.Insts.CoreCmpPartialEqRestoreSource.eq,
+        ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq,
+        SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
+        ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq, bind_tc_ok]
+      by_cases hs : s1 = s2 <;> simp [hs]
+
 private theorem option_worker_fence_ne_self (a : Option WorkerFence) :
     core.cmp.PartialEq.ne.trait_default
       (core.option.Option.Insts.CoreCmpPartialEqOption
@@ -792,6 +841,7 @@ private theorem publish_paused_spec
       store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
         ok next.sandboxes ∧
       updated.phase = Phase.Paused ∧
+      updated.terminal = record.terminal ∧
       updated.current_vm = none ∧
       updated.net_slot = none ∧
       updated.durable_snapshot = some source ∧
@@ -838,7 +888,7 @@ private theorem publish_paused_spec
       net_slot := none,
       desired := Authority.Paused sandbox source,
       effective := Authority.Paused sandbox source,
-      current_operation := o }, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hOpSpec⟩
+      current_operation := o }, ?_, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, hOpSpec⟩
   cases o with
   | none =>
     rw [← Result.ok_injective hPub6]
@@ -1062,11 +1112,210 @@ theorem handle_kill_rejects_destroyed_or_terminal_ok : HandleKillRejectsDestroye
   · cases hp : record.phase <;>
       simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, hTerm, bind_tc_ok]
 
+private theorem handle_publish_running_ok_postconditions
+    (world : World) (sandbox : SandboxId) (decision : PublicationDecision)
+    (hOk : handle_publish_running world sandbox = ok (core.result.Result.Ok decision)) :
+    ∃ record vmId vm slotId slot op ledger updated activeSlot,
+      world.controller_up = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+        ok (some record) ∧
+      record.phase = Phase.Starting ∧
+      record.terminal = false ∧
+      record.current_vm = some vmId ∧
+      store.Store.get VmId.Insts.CoreCmpPartialEqVmId world.vms vmId = ok (some vm) ∧
+      vm.status = VmStatus.Executing ∧
+      record.net_slot = some slotId ∧
+      store.Store.get NetSlotId.Insts.CoreCmpPartialEqNetSlotId world.net_slots slotId =
+        ok (some slot) ∧
+      indexed_slots_closed world sandbox = ok true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.applied_file_policies sandbox =
+        ok (some {
+          sandbox := sandbox,
+          generation := record.generation,
+          workspace := record.workspace,
+          policy := record.file_policy
+        }) ∧
+      effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch false) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.PrepareVm sandbox record.epoch record.generation vmId slotId record.restore_from) =
+        ok true ∧
+      effect.effect_succeeded_check world
+        (Command.ConfigureNetwork sandbox record.epoch record.generation vmId slotId record.policy) =
+        ok true ∧
+      effect.effect_succeeded_check world
+        (Command.ActivateVm sandbox record.epoch record.generation vmId) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.ApplyFilePolicy sandbox record.epoch record.generation record.workspace record.file_policy) =
+        ok true ∧
+      record.current_operation = some op ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operations { sandbox := sandbox, operation := op.id } = ok (some ledger) ∧
+      ledger.sandbox = sandbox ∧
+      ledger.operation = op ∧
+      ledger.result = none ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+        ok (some { epoch := record.epoch, terminal := false }) ∧
+      activeSlot = { slot with active := true } ∧
+      updated.phase = Phase.Running ∧
+      updated.terminal = false ∧
+      updated.restore_from = none ∧
+      updated.desired = Authority.Running sandbox record.generation slot.vm
+        record.workspace record.workspace_access slotId record.policy ∧
+      updated.effective = Authority.Running sandbox record.generation slot.vm
+        record.workspace record.workspace_access slotId record.policy ∧
+      updated.current_operation = some { op with status := OperationStatus.Succeeded } ∧
+      decision.event = PublicationEvent.PublishRunning sandbox ∧
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
+        ok decision.next.sandboxes ∧
+      store.Store.put NetSlotId.Insts.CoreCmpPartialEqNetSlotId world.net_slots slotId activeSlot =
+        ok decision.next.net_slots := by
+  unfold handle_publish_running at hOk
+  by_cases hUp : world.controller_up = true
+  · rw [if_pos hUp] at hOk
+    rcases bind_eq_ok hOk with ⟨oSb, hoSb, h1⟩
+    cases hRec : oSb with
+    | none => simp [hRec] at h1
+    | some record =>
+      rw [hRec] at h1 hoSb
+      dsimp only at h1
+      rcases bind_eq_ok h1 with ⟨bPhase, hbPhase, h3⟩
+      rcases if_err_eq_ok h3 with ⟨hbPhaseF, h4⟩
+      rw [hbPhaseF] at hbPhase
+      have hPhase : record.phase = Phase.Starting :=
+        partial_eq_ne_eq_false Phase.Insts.CoreCmpPartialEqPhase phase_eq_true_iff hbPhase
+      rcases if_err_eq_ok h4 with ⟨hTermF, h5⟩
+      cases hCurVm : record.current_vm with
+      | none => simp [hCurVm] at h5
+      | some vmId =>
+        rw [hCurVm] at h5
+        dsimp only at h5
+        rcases bind_eq_ok h5 with ⟨oVm, hoVm, h7⟩
+        cases hVmSome : oVm with
+        | none => simp [hVmSome] at h7
+        | some vm =>
+          rw [hVmSome] at h7 hoVm
+          dsimp only at h7
+          rcases bind_eq_ok h7 with ⟨bVm1, _, h9⟩
+          rcases if_err_eq_ok h9 with ⟨_, h10⟩
+          rcases bind_eq_ok h10 with ⟨bVm2, _, h11⟩
+          rcases if_err_eq_ok h11 with ⟨_, h12⟩
+          rcases if_err_eq_ok h12 with ⟨_, h13⟩
+          rcases bind_eq_ok h13 with ⟨bVmSt, hbVmSt, h14⟩
+          rcases if_err_eq_ok h14 with ⟨hbVmStF, h15⟩
+          rw [hbVmStF] at hbVmSt
+          have hVmExec : vm.status = VmStatus.Executing :=
+            partial_eq_ne_eq_false VmStatus.Insts.CoreCmpPartialEqVmStatus vm_status_eq_true_iff hbVmSt
+          cases hCurSlot : record.net_slot with
+          | none => simp [hCurSlot] at h15
+          | some slotId =>
+            rw [hCurSlot] at h15
+            dsimp only at h15
+            rcases bind_eq_ok h15 with ⟨oSlot, hoSlot, h17⟩
+            cases hSlotSome : oSlot with
+            | none => simp [hSlotSome] at h17
+            | some slot =>
+              rw [hSlotSome] at h17 hoSlot
+              dsimp only at h17
+              rcases bind_eq_ok h17 with ⟨_, _, h19⟩
+              rcases if_err_eq_ok h19 with ⟨_, h20⟩
+              rcases bind_eq_ok h20 with ⟨_, _, h21⟩
+              rcases if_err_eq_ok h21 with ⟨_, h22⟩
+              rcases if_err_eq_ok h22 with ⟨_, h23⟩
+              rcases bind_eq_ok h23 with ⟨_, _, h24⟩
+              rcases if_err_eq_ok h24 with ⟨_, h25⟩
+              rcases bind_eq_ok h25 with ⟨_, _, h26⟩
+              rcases if_err_eq_ok h26 with ⟨_, h27⟩
+              rcases if_not_err_eq_ok h27 with ⟨_, h28⟩
+              rcases if_err_eq_ok h28 with ⟨_, h29⟩
+              rcases bind_eq_ok h29 with ⟨bSlCl, hbSlCl, h30⟩
+              rcases if_not_err_eq_ok h30 with ⟨hbSlClT, h31⟩
+              rw [hbSlClT] at hbSlCl
+              rcases bind_eq_ok h31 with ⟨oPol, hoPol, h32⟩
+              rcases bind_eq_ok h32 with ⟨bPol, hbPol, h32b⟩
+              rcases if_err_eq_ok h32b with ⟨hbPolF, h33⟩
+              rw [hbPolF] at hbPol
+              have hPolEq := partial_eq_ne_eq_false
+                (core.option.Option.Insts.CoreCmpPartialEqOption
+                  AppliedFilePolicy.Insts.CoreCmpPartialEqAppliedFilePolicy)
+                option_applied_file_policy_eq_true_iff hbPol
+              rw [hPolEq] at hoPol
+              rcases bind_eq_ok h33 with ⟨bF, hbF, h34⟩
+              rcases if_not_err_eq_ok h34 with ⟨hbFT, h35⟩
+              rw [hbFT] at hbF
+              rcases bind_eq_ok h35 with ⟨bPr, hbPr, h36⟩
+              rcases if_not_err_eq_ok h36 with ⟨hbPrT, h37⟩
+              rw [hbPrT] at hbPr
+              rcases bind_eq_ok h37 with ⟨np, hnp, h37b⟩
+              rw [network_policy_clone_eq] at hnp
+              have hnpEq : np = record.policy := (Result.ok_injective hnp).symm
+              subst hnpEq
+              rcases bind_eq_ok h37b with ⟨bCf, hbCf, h38⟩
+              rcases if_not_err_eq_ok h38 with ⟨hbCfT, h39⟩
+              rw [hbCfT] at hbCf
+              rcases bind_eq_ok h39 with ⟨bAc, hbAc, h40⟩
+              rcases if_not_err_eq_ok h40 with ⟨hbAcT, h41⟩
+              rw [hbAcT] at hbAc
+              rcases bind_eq_ok h41 with ⟨bAp, hbAp, h42⟩
+              rcases if_not_err_eq_ok h42 with ⟨hbApT, h43⟩
+              rw [hbApT] at hbAp
+              cases hCurOp : record.current_operation with
+              | none => simp [hCurOp] at h43
+              | some op =>
+                rw [hCurOp] at h43
+                dsimp only at h43
+                rcases bind_eq_ok h43 with ⟨key, hKey, h45⟩
+                unfold transition.operation_key at hKey
+                have hKeyEq : key = { sandbox := sandbox, operation := op.id } :=
+                  (Result.ok_injective hKey).symm
+                rcases bind_eq_ok h45 with ⟨oLed, hoLed, h46⟩
+                cases hLed : oLed with
+                | none => simp [hLed] at h46
+                | some ledger =>
+                  rw [hLed] at h46 hoLed
+                  rw [hKeyEq] at hoLed
+                  dsimp only at h46
+                  rcases bind_eq_ok h46 with ⟨bLs, hbLs, h48⟩
+                  rcases if_err_eq_ok h48 with ⟨hbLsF, h49⟩
+                  rw [hbLsF] at hbLs
+                  have hLedSb : ledger.sandbox = sandbox :=
+                    partial_eq_ne_eq_false ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+                      sandbox_id_eq_true_iff hbLs
+                  rcases bind_eq_ok h49 with ⟨bLo, hbLo, h50⟩
+                  rcases if_err_eq_ok h50 with ⟨hbLoF, h51⟩
+                  rw [hbLoF] at hbLo
+                  have hLedOp : ledger.operation = op :=
+                    partial_eq_ne_eq_false Operation.Insts.CoreCmpPartialEqOperation
+                      operation_eq_true_iff hbLo
+                  rcases if_err_eq_ok h51 with ⟨hResF, h52⟩
+                  have hLedRes : ledger.result = none := by
+                    cases hr : ledger.result <;> simp [hr, core.option.Option.is_some] at hResF ⊢
+                  rcases bind_eq_ok h52 with ⟨oFence, hoFence, h53⟩
+                  rcases bind_eq_ok h53 with ⟨bFence, hbFence, h54⟩
+                  rcases if_err_eq_ok h54 with ⟨hbFenceF, h55⟩
+                  rw [hbFenceF] at hbFence
+                  have hFenceEq := partial_eq_ne_eq_false
+                    (core.option.Option.Insts.CoreCmpPartialEqOption
+                      (core.cmp.PartialEqShared WorkerFence.Insts.CoreCmpPartialEqWorkerFence))
+                    option_worker_fence_eq_true_iff hbFence
+                  rw [hFenceEq] at hoFence
+                  rcases bind_eq_ok h55 with ⟨wNext, hwNext, h56⟩
+                  have hDecEq := core.result.Result.Ok.inj (Result.ok_injective h56)
+                  cases hDecEq
+                  rcases publish_running_spec world wNext sandbox record slotId slot hwNext with
+                    ⟨updated, activeSlot, hAct, hUpdPh, hUpdTerm, hUpdRf, hUpdDes, hUpdEff, hUpdOp, hPutSb, hPutSl⟩
+                  exact ⟨record, vmId, vm, slotId, slot, op, ledger, updated, activeSlot,
+                    hUp, hoSb, hPhase, hTermF, hCurVm, hoVm, hVmExec, hCurSlot, hoSlot,
+                    hbSlCl, hoPol, hbF, hbPr, hbCf, hbAc, hbAp, hCurOp, hoLed, hLedSb, hLedOp,
+                    hLedRes, hoFence, hAct, hUpdPh, hUpdTerm, hUpdRf, hUpdDes, hUpdEff,
+                    hUpdOp op hCurOp, rfl, hPutSb, hPutSl⟩
+  · simp [hUp] at hOk
+
 @[qedup.proof of := HandlePublishRunningContract]
 theorem handle_publish_running_contract_ok : HandlePublishRunningContract := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨⟨?_, ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro world sandbox hDown
     simp [handle_publish_running, hDown]
+  · exact handle_publish_running_ok_postconditions
   · intro world sandbox hUp hNone
     unfold handle_publish_running
     rw [hUp, if_pos rfl, hNone, bind_tc_ok]
@@ -1271,11 +1520,220 @@ theorem handle_publish_running_contract_ok : HandlePublishRunningContract := by
                       hConf, hActiveF, hAct, hUpdPh, hUpdTerm, hUpdRf, hUpdDes, hUpdEff, hUpdOp, rfl, hPutSb, hPutSl⟩
     · simp [hUp] at hOk
 
+private theorem handle_publish_paused_ok_postconditions
+    (world : World) (sandbox : SandboxId) (source : RestoreSource)
+    (decision : PublicationDecision)
+    (hOk : handle_publish_paused world sandbox source = ok (core.result.Result.Ok decision)) :
+    ∃ record snap vmId op ledger plan handoff updated,
+      world.controller_up = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+        ok (some record) ∧
+      record.phase = Phase.Pausing ∧
+      record.terminal = false ∧
+      store.Store.get SnapshotId.Insts.CoreCmpPartialEqSnapshotId world.snapshots source.snapshot =
+        ok (some snap) ∧
+      snap.stage = SnapshotStage.Durable ∧
+      snap.immutable = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+        ok (some { epoch := record.epoch, terminal := false }) ∧
+      record.current_vm = some vmId ∧
+      effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch false) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.FreezeVm sandbox record.epoch record.generation vmId) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.SealSnapshot sandbox record.epoch record.generation vmId
+          record.workspace source.snapshot source.manifest) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.CommitSnapshot sandbox record.epoch record.generation
+          source.snapshot source.manifest) = ok true ∧
+      effect.effect_succeeded_check world
+        (Command.StopVm sandbox record.epoch record.generation vmId) = ok true ∧
+      indexed_vms_closed world sandbox = ok true ∧
+      indexed_slots_closed world sandbox = ok true ∧
+      record.current_operation = some op ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operations { sandbox := sandbox, operation := op.id } = ok (some ledger) ∧
+      ledger.sandbox = sandbox ∧
+      ledger.operation = op ∧
+      ledger.result = none ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operation_plans { sandbox := sandbox, operation := op.id } = ok (some plan) ∧
+      plan.target_snapshot = some source ∧
+      plan.vm = some vmId ∧
+      transition.current_capture world sandbox record = ok (some handoff) ∧
+      capture.CaptureHandoff.may_stop_original handoff = ok true ∧
+      updated.phase = Phase.Paused ∧
+      updated.terminal = false ∧
+      updated.current_vm = none ∧
+      updated.net_slot = none ∧
+      updated.durable_snapshot = some source ∧
+      updated.restore_from = none ∧
+      updated.desired = Authority.Paused sandbox source ∧
+      updated.effective = Authority.Paused sandbox source ∧
+      updated.current_operation = some { op with status := OperationStatus.Succeeded } ∧
+      decision.event = PublicationEvent.PublishPaused sandbox source.snapshot ∧
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
+        ok decision.next.sandboxes := by
+  unfold handle_publish_paused at hOk
+  by_cases hUp : world.controller_up = true
+  · rw [if_pos hUp] at hOk
+    rcases bind_eq_ok hOk with ⟨oSb, hoSb, h1⟩
+    cases hRec : oSb with
+    | none => simp [hRec] at h1
+    | some record =>
+      rw [hRec] at h1 hoSb
+      dsimp only at h1
+      rcases bind_eq_ok h1 with ⟨bPhase, hbPhase, h3⟩
+      rcases if_err_eq_ok h3 with ⟨hbPhaseF, h4⟩
+      rw [hbPhaseF] at hbPhase
+      have hPhase : record.phase = Phase.Pausing :=
+        partial_eq_ne_eq_false Phase.Insts.CoreCmpPartialEqPhase phase_eq_true_iff hbPhase
+      rcases if_err_eq_ok h4 with ⟨hTermF, h5⟩
+      rcases bind_eq_ok h5 with ⟨oSnap, hoSnap, h6⟩
+      cases hSnapSome : oSnap with
+      | none => simp [hSnapSome] at h6
+      | some snap =>
+        rw [hSnapSome] at h6 hoSnap
+        dsimp only at h6
+        rcases bind_eq_ok h6 with ⟨_, _, h8⟩
+        rcases if_err_eq_ok h8 with ⟨_, h9⟩
+        rcases bind_eq_ok h9 with ⟨_, _, h10⟩
+        rcases if_err_eq_ok h10 with ⟨_, h11⟩
+        rcases if_err_eq_ok h11 with ⟨_, h12⟩
+        rcases bind_eq_ok h12 with ⟨_, _, h13⟩
+        rcases if_err_eq_ok h13 with ⟨_, h14⟩
+        rcases bind_eq_ok h14 with ⟨_, _, h15⟩
+        rcases if_err_eq_ok h15 with ⟨_, h16⟩
+        rcases bind_eq_ok h16 with ⟨bStage, hbStage, h17⟩
+        rcases if_err_eq_ok h17 with ⟨hbStageF, h18⟩
+        rw [hbStageF] at hbStage
+        have hStage : snap.stage = SnapshotStage.Durable :=
+          partial_eq_ne_eq_false SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage
+            snapshot_stage_eq_true_iff hbStage
+        rcases if_not_err_eq_ok h18 with ⟨hImm, h19⟩
+        rcases bind_eq_ok h19 with ⟨oFence, hoFence, h20⟩
+        rcases bind_eq_ok h20 with ⟨bFence, hbFence, h21⟩
+        rcases if_err_eq_ok h21 with ⟨hbFenceF, h22⟩
+        rw [hbFenceF] at hbFence
+        have hFenceEq := partial_eq_ne_eq_false
+          (core.option.Option.Insts.CoreCmpPartialEqOption
+            (core.cmp.PartialEqShared WorkerFence.Insts.CoreCmpPartialEqWorkerFence))
+          option_worker_fence_eq_true_iff hbFence
+        rw [hFenceEq] at hoFence
+        cases hCurVm : record.current_vm with
+        | none => simp [hCurVm] at h22
+        | some vmId =>
+          rw [hCurVm] at h22
+          dsimp only at h22
+          rcases bind_eq_ok h22 with ⟨bF, hbF, h24⟩
+          rcases if_not_err_eq_ok h24 with ⟨hbFT, h25⟩
+          rw [hbFT] at hbF
+          rcases bind_eq_ok h25 with ⟨bFr, hbFr, h26⟩
+          rcases if_not_err_eq_ok h26 with ⟨hbFrT, h27⟩
+          rw [hbFrT] at hbFr
+          rcases bind_eq_ok h27 with ⟨bSe, hbSe, h28⟩
+          rcases if_not_err_eq_ok h28 with ⟨hbSeT, h29⟩
+          rw [hbSeT] at hbSe
+          rcases bind_eq_ok h29 with ⟨bCo, hbCo, h30⟩
+          rcases if_not_err_eq_ok h30 with ⟨hbCoT, h31⟩
+          rw [hbCoT] at hbCo
+          rcases bind_eq_ok h31 with ⟨bSt, hbSt, h32⟩
+          rcases if_not_err_eq_ok h32 with ⟨hbStT, h33⟩
+          rw [hbStT] at hbSt
+          rcases bind_eq_ok h33 with ⟨bVms, hbVms, h34⟩
+          rcases if_not_err_eq_ok h34 with ⟨hbVmsT, h35⟩
+          rw [hbVmsT] at hbVms
+          rcases bind_eq_ok h35 with ⟨bSlots, hbSlots, h36⟩
+          rcases if_not_err_eq_ok h36 with ⟨hbSlotsT, h37⟩
+          rw [hbSlotsT] at hbSlots
+          cases hCurOp : record.current_operation with
+          | none => simp [hCurOp] at h37
+          | some op =>
+            rw [hCurOp] at h37
+            dsimp only at h37
+            rcases bind_eq_ok h37 with ⟨key, hKey, h39⟩
+            unfold transition.operation_key at hKey
+            have hKeyEq : key = { sandbox := sandbox, operation := op.id } :=
+              (Result.ok_injective hKey).symm
+            rcases bind_eq_ok h39 with ⟨oLed, hoLed, h40⟩
+            cases hLed : oLed with
+            | none => simp [hLed] at h40
+            | some ledger =>
+              rw [hLed] at h40 hoLed
+              rw [hKeyEq] at hoLed
+              dsimp only at h40
+              rcases bind_eq_ok h40 with ⟨bLs, hbLs, h42⟩
+              rcases if_err_eq_ok h42 with ⟨hbLsF, h43⟩
+              rw [hbLsF] at hbLs
+              have hLedSb : ledger.sandbox = sandbox :=
+                partial_eq_ne_eq_false ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+                  sandbox_id_eq_true_iff hbLs
+              rcases bind_eq_ok h43 with ⟨bLo, hbLo, h44⟩
+              rcases if_err_eq_ok h44 with ⟨hbLoF, h45⟩
+              rw [hbLoF] at hbLo
+              have hLedOp : ledger.operation = op :=
+                partial_eq_ne_eq_false Operation.Insts.CoreCmpPartialEqOperation
+                  operation_eq_true_iff hbLo
+              rcases if_err_eq_ok h45 with ⟨hResF, h46⟩
+              have hLedRes : ledger.result = none := by
+                cases hr : ledger.result <;> simp [hr, core.option.Option.is_some] at hResF ⊢
+              rcases bind_eq_ok h46 with ⟨oPlan, hoPlan, h47⟩
+              cases hPlan : oPlan with
+              | none => simp [hPlan] at h47
+              | some plan =>
+                rw [hPlan] at h47 hoPlan
+                rw [hKeyEq] at hoPlan
+                dsimp only at h47
+                rcases bind_eq_ok h47 with ⟨bTgt, hbTgt, h49⟩
+                rcases if_err_eq_ok h49 with ⟨hbTgtF, h50⟩
+                rw [hbTgtF] at hbTgt
+                have hPlanTgt : plan.target_snapshot = some source :=
+                  partial_eq_ne_eq_false
+                    (core.option.Option.Insts.CoreCmpPartialEqOption
+                      RestoreSource.Insts.CoreCmpPartialEqRestoreSource)
+                    option_restore_source_eq_true_iff hbTgt
+                rcases bind_eq_ok h50 with ⟨bPvm, hbPvm, h51⟩
+                rcases if_err_eq_ok h51 with ⟨hbPvmF, h52⟩
+                rw [hbPvmF] at hbPvm
+                have hPlanVm : plan.vm = some vmId :=
+                  partial_eq_ne_eq_false
+                    (core.option.Option.Insts.CoreCmpPartialEqOption
+                      ids.VmId.Insts.CoreCmpPartialEqVmId)
+                    option_vm_eq_true_iff hbPvm
+                rcases bind_eq_ok h52 with ⟨oCap, hoCap, h53⟩
+                rcases bind_eq_ok h53 with ⟨bCap, hbCap, h54⟩
+                rcases if_not_err_eq_ok h54 with ⟨hbCapT, h55⟩
+                rw [hbCapT] at hbCap
+                have hCapOk : ∃ handoff,
+                    transition.current_capture world sandbox record = ok (some handoff) ∧
+                    capture.CaptureHandoff.may_stop_original handoff = ok true := by
+                  cases oCap with
+                  | none => simp [core.option.Option.is_some_and] at hbCap
+                  | some handoff =>
+                    simp only [core.option.Option.is_some_and,
+                      P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once] at hbCap
+                    exact ⟨handoff, hoCap, hbCap⟩
+                rcases hCapOk with ⟨handoff, hCurCap, hMayStop⟩
+                rcases bind_eq_ok h55 with ⟨wNext, hwNext, h56⟩
+                have hDecEq := core.result.Result.Ok.inj (Result.ok_injective h56)
+                cases hDecEq
+                rcases publish_paused_spec world wNext sandbox record source hwNext with
+                  ⟨updated, hPutSb, hUpdPh, hUpdTerm', hUpdVm, hUpdSl, hUpdDs, hUpdRf, hUpdDes, hUpdEff, hUpdOp⟩
+                have hUpdTerm : updated.terminal = false := hUpdTerm'.trans hTermF
+                exact ⟨record, snap, vmId, op, ledger, plan, handoff, updated,
+                  hUp, hoSb, hPhase, hTermF, hoSnap, hStage, hImm, hoFence, hCurVm,
+                  hbF, hbFr, hbSe, hbCo, hbSt, hbVms, hbSlots, hCurOp, hoLed,
+                  hLedSb, hLedOp, hLedRes, hoPlan, hPlanTgt, hPlanVm, hCurCap, hMayStop,
+                  hUpdPh, hUpdTerm, hUpdVm, hUpdSl, hUpdDs, hUpdRf, hUpdDes, hUpdEff,
+                  hUpdOp op hCurOp, rfl, hPutSb⟩
+  · simp [hUp] at hOk
+
 @[qedup.proof of := HandlePublishPausedContract]
 theorem handle_publish_paused_contract_ok : HandlePublishPausedContract := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨⟨?_, ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro world sandbox source hDown
     simp [handle_publish_paused, hDown]
+  · exact handle_publish_paused_ok_postconditions
   · intro world sandbox source hUp hNone
     unfold handle_publish_paused
     rw [hUp, if_pos rfl, hNone, bind_tc_ok]
@@ -1498,7 +1956,7 @@ theorem handle_publish_paused_contract_ok : HandlePublishPausedContract := by
                   have hDecEq := core.result.Result.Ok.inj (Result.ok_injective h56)
                   cases hDecEq
                   rcases publish_paused_spec world wNext sandbox record source hwNext with
-                    ⟨updated, hPutSb, hUpdPh, hUpdVm, hUpdSl, hUpdDs, hUpdRf, hUpdDes, hUpdEff, hUpdOp⟩
+                    ⟨updated, hPutSb, hUpdPh, _, hUpdVm, hUpdSl, hUpdDs, hUpdRf, hUpdDes, hUpdEff, hUpdOp⟩
                   refine ⟨record, snap, updated,
                     hoSb, hPhase, hTermF, hoSnap, hStage, hImm, hUpdPh, hUpdVm, hUpdSl,
                     hUpdDs, hUpdRf, hUpdDes, hUpdEff, hUpdOp, rfl, hPutSb⟩
@@ -1628,11 +2086,125 @@ theorem publish_destroyed_marks_destroyed_terminal_and_closed_ok :
     rw [hUpd.1]
     exact hsSandboxes
 
+private theorem handle_publish_destroyed_ok_postconditions
+    (world : World) (sandbox : SandboxId) (decision : PublicationDecision)
+    (hOk : handle_publish_destroyed world sandbox = ok (core.result.Result.Ok decision)) :
+    ∃ record op ledger updated,
+      world.controller_up = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+        ok (some record) ∧
+      record.phase = Phase.Revoking ∧
+      record.terminal = true ∧
+      (maintenance.released_execution.terminal_closed world sandbox = ok true ∨
+        (maintenance.released_execution.terminal_closed world sandbox = ok false ∧
+          store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+            ok (some { epoch := record.epoch, terminal := true }) ∧
+          effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true)) ∧
+      indexed_vms_closed world sandbox = ok true ∧
+      indexed_stops_succeeded world sandbox = ok true ∧
+      indexed_slots_closed world sandbox = ok true ∧
+      no_unresolved_effects world sandbox = ok true ∧
+      record.current_operation = some op ∧
+      op.kind = OperationKind.Kill ∧
+      (op.status = OperationStatus.Pending ∨ op.status = OperationStatus.OutcomeUnknown) ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operations { sandbox := sandbox, operation := op.id } = ok (some ledger) ∧
+      ledger.sandbox = sandbox ∧
+      ledger.operation = op ∧
+      ledger.result = none ∧
+      updated.phase = Phase.Destroyed ∧
+      updated.terminal = true ∧
+      updated.current_vm = none ∧
+      updated.net_slot = none ∧
+      updated.desired = Authority.Closed ∧
+      updated.effective = Authority.Closed ∧
+      updated.current_operation = some { op with status := OperationStatus.Succeeded } ∧
+      decision.event = PublicationEvent.PublishDestroyed sandbox ∧
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
+        ok decision.next.sandboxes := by
+  unfold handle_publish_destroyed at hOk
+  by_cases hUp : world.controller_up = true
+  · rw [if_pos hUp] at hOk
+    rcases bind_eq_ok hOk with ⟨oSb, hoSb, h1⟩
+    cases hRec : oSb with
+    | none => simp [hRec] at h1
+    | some record =>
+      rw [hRec] at h1 hoSb
+      dsimp only at h1
+      rcases bind_eq_ok h1 with ⟨bPhase, hbPhase, h3⟩
+      rcases if_err_eq_ok h3 with ⟨hbPhaseF, h4⟩
+      rw [hbPhaseF] at hbPhase
+      have hPhase : record.phase = Phase.Revoking :=
+        partial_eq_ne_eq_false Phase.Insts.CoreCmpPartialEqPhase phase_eq_true_iff hbPhase
+      rcases if_not_err_eq_ok h4 with ⟨hTermT, h5⟩
+      rcases bind_eq_ok h5 with ⟨bTc, hbTc, h6⟩
+      have hGuard :
+          (maintenance.released_execution.terminal_closed world sandbox = ok true ∨
+            (maintenance.released_execution.terminal_closed world sandbox = ok false ∧
+              store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+                ok (some { epoch := record.epoch, terminal := true }) ∧
+              effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true)) ∧
+          publish_destroyed_closure_guard world sandbox record =
+            ok (core.result.Result.Ok PUnit.unit) ∧
+          (∃ wNext, publish_destroyed world sandbox record = ok wNext ∧
+            decision = { event := PublicationEvent.PublishDestroyed sandbox, next := wNext }) := by
+        cases bTc
+        · simp only [Bool.false_eq_true, ↓reduceIte] at h6
+          rcases bind_eq_ok h6 with ⟨oFence, hoFence, h7⟩
+          rcases bind_eq_ok h7 with ⟨bFence, hbFence, h8⟩
+          rcases if_err_eq_ok h8 with ⟨hbFenceF, h9⟩
+          rw [hbFenceF] at hbFence
+          have hFenceEq := partial_eq_ne_eq_false
+            (core.option.Option.Insts.CoreCmpPartialEqOption
+              (core.cmp.PartialEqShared WorkerFence.Insts.CoreCmpPartialEqWorkerFence))
+            option_worker_fence_eq_true_iff hbFence
+          rw [hFenceEq] at hoFence
+          rcases bind_eq_ok h9 with ⟨bEff, hbEff, h10⟩
+          rcases if_not_err_eq_ok h10 with ⟨hbEffT, h11⟩
+          rw [hbEffT] at hbEff
+          rcases bind_eq_ok h11 with ⟨rG, hrG, h12⟩
+          cases rG with
+          | Ok u =>
+            rcases u with ⟨⟩
+            simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h12
+            rcases bind_eq_ok h12 with ⟨wNext, hwNext, h13⟩
+            have hDecEq := core.result.Result.Ok.inj (Result.ok_injective h13)
+            exact ⟨Or.inr ⟨hbTc, hoFence, hbEff⟩, hrG, wNext, hwNext, hDecEq.symm⟩
+          | Err e =>
+            simp [core.result.Result.Insts.CoreOpsTry.branch,
+              core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+              core.convert.FromSame.from] at h12
+        · simp only [↓reduceIte] at h6
+          rcases bind_eq_ok h6 with ⟨rG, hrG, h12⟩
+          cases rG with
+          | Ok u =>
+            rcases u with ⟨⟩
+            simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h12
+            rcases bind_eq_ok h12 with ⟨wNext, hwNext, h13⟩
+            have hDecEq := core.result.Result.Ok.inj (Result.ok_injective h13)
+            exact ⟨Or.inl hbTc, hrG, wNext, hwNext, hDecEq.symm⟩
+          | Err e =>
+            simp [core.result.Result.Insts.CoreOpsTry.branch,
+              core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+              core.convert.FromSame.from] at h12
+      rcases hGuard with ⟨hFenceGate, hClosure, wNext, hwNext, hDecEq⟩
+      rcases publish_destroyed_closure_guard_rejects_unclosed_ok.2.2.2.2 world sandbox record hClosure with
+        ⟨op, ledger, hVms, hStops, hSlots, hUnres, hCurOp, hKill, hPend, hLed, hLedSb, hLedOp, hLedRes⟩
+      rcases publish_destroyed_marks_destroyed_terminal_and_closed_ok world wNext sandbox record hwNext with
+        ⟨updated, hPut, hUpdPh, hUpdTerm, hUpdVm, hUpdSl, hUpdDes, hUpdEff, hUpdOp⟩
+      rw [hDecEq]
+      exact ⟨record, op, ledger, updated,
+        hUp, hoSb, hPhase, hTermT, hFenceGate, hVms, hStops, hSlots, hUnres, hCurOp, hKill, hPend,
+        hLed, hLedSb, hLedOp, hLedRes, hUpdPh, hUpdTerm, hUpdVm, hUpdSl, hUpdDes, hUpdEff,
+        hUpdOp op hCurOp, rfl, hPut⟩
+  · simp [hUp] at hOk
+
 @[qedup.proof of := HandlePublishDestroyedContract]
 theorem handle_publish_destroyed_contract_ok : HandlePublishDestroyedContract := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨⟨?_, ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro world sandbox hDown
     simp [handle_publish_destroyed, hDown]
+  · exact handle_publish_destroyed_ok_postconditions
   · intro world sandbox hUp hNone
     unfold handle_publish_destroyed
     rw [hUp, if_pos rfl, hNone, bind_tc_ok]
@@ -1803,11 +2375,149 @@ theorem handle_publish_destroyed_contract_ok : HandlePublishDestroyedContract :=
           hUpdOp op hCurOp, rfl, hPut⟩
     · simp [hUp] at hOk
 
+private theorem handle_publish_failure_ok_postconditions
+    (world : World) (sandbox : SandboxId) (failure : FailureKind)
+    (decision : PublicationDecision)
+    (hOk : handle_publish_failure world sandbox failure = ok (core.result.Result.Ok decision)) :
+    ∃ record op plan ledger updated,
+      world.controller_up = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox =
+        ok (some record) ∧
+      record.phase = Phase.Revoking ∧
+      record.terminal = true ∧
+      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.worker_fences sandbox =
+        ok (some { epoch := record.epoch, terminal := true }) ∧
+      effect.effect_succeeded_check world (Command.InstallFence sandbox record.epoch true) = ok true ∧
+      indexed_vms_closed world sandbox = ok true ∧
+      indexed_stops_succeeded world sandbox = ok true ∧
+      indexed_slots_closed world sandbox = ok true ∧
+      record.current_operation = some op ∧
+      op.kind ≠ OperationKind.Kill ∧
+      op.status = OperationStatus.Compensating failure ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operation_plans { sandbox := sandbox, operation := op.id } = ok (some plan) ∧
+      planned_resources_closed world sandbox plan = ok true ∧
+      store.Store.get model.OperationKey.Insts.CoreCmpPartialEqOperationKey
+        world.operations { sandbox := sandbox, operation := op.id } = ok (some ledger) ∧
+      ledger.sandbox = sandbox ∧
+      ledger.operation = op ∧
+      ledger.result = none ∧
+      updated.phase = Phase.Destroyed ∧
+      updated.terminal = true ∧
+      updated.current_vm = none ∧
+      updated.net_slot = none ∧
+      updated.desired = Authority.Closed ∧
+      updated.effective = Authority.Closed ∧
+      updated.current_operation = some { op with status := OperationStatus.Failed failure } ∧
+      decision.event = PublicationEvent.PublishFailure sandbox failure ∧
+      store.Store.put SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes sandbox updated =
+        ok decision.next.sandboxes := by
+  unfold handle_publish_failure at hOk
+  by_cases hUp : world.controller_up = true
+  · rw [if_pos hUp] at hOk
+    rcases bind_eq_ok hOk with ⟨oSb, hoSb, h1⟩
+    cases hRec : oSb with
+    | none => simp [hRec] at h1
+    | some record =>
+      rw [hRec] at h1 hoSb
+      dsimp only at h1
+      rcases bind_eq_ok h1 with ⟨bPhase, hbPhase, h3⟩
+      rcases if_err_eq_ok h3 with ⟨hbPhaseF, h4⟩
+      rw [hbPhaseF] at hbPhase
+      have hPhase : record.phase = Phase.Revoking :=
+        partial_eq_ne_eq_false Phase.Insts.CoreCmpPartialEqPhase phase_eq_true_iff hbPhase
+      rcases if_not_err_eq_ok h4 with ⟨hTermT, h5⟩
+      rcases bind_eq_ok h5 with ⟨oFence, hoFence, h6⟩
+      rcases bind_eq_ok h6 with ⟨bFence, hbFence, h7⟩
+      rcases if_err_eq_ok h7 with ⟨hbFenceF, h8⟩
+      rw [hbFenceF] at hbFence
+      have hFenceEq := partial_eq_ne_eq_false
+        (core.option.Option.Insts.CoreCmpPartialEqOption
+          (core.cmp.PartialEqShared WorkerFence.Insts.CoreCmpPartialEqWorkerFence))
+        option_worker_fence_eq_true_iff hbFence
+      rw [hFenceEq] at hoFence
+      rcases bind_eq_ok h8 with ⟨bEff, hbEff, h9⟩
+      rcases if_not_err_eq_ok h9 with ⟨hbEffT, h10⟩
+      rw [hbEffT] at hbEff
+      rcases bind_eq_ok h10 with ⟨bVms, hbVms, h11⟩
+      rcases if_not_err_eq_ok h11 with ⟨hbVmsT, h12⟩
+      rw [hbVmsT] at hbVms
+      rcases bind_eq_ok h12 with ⟨bStops, hbStops, h13⟩
+      rcases if_not_err_eq_ok h13 with ⟨hbStopsT, h14⟩
+      rw [hbStopsT] at hbStops
+      rcases bind_eq_ok h14 with ⟨bSlots, hbSlots, h15⟩
+      rcases if_not_err_eq_ok h15 with ⟨hbSlotsT, h16⟩
+      rw [hbSlotsT] at hbSlots
+      cases hCurOp : record.current_operation with
+      | none => simp [hCurOp] at h16
+      | some op =>
+        rw [hCurOp] at h16
+        dsimp only at h16
+        rcases bind_eq_ok h16 with ⟨bSt, hbSt, h18⟩
+        rcases if_err_eq_ok h18 with ⟨hbStF, h19⟩
+        rw [hbStF] at hbSt
+        have hOpSt : op.status = OperationStatus.Compensating failure :=
+          partial_eq_ne_eq_false OperationStatus.Insts.CoreCmpPartialEqOperationStatus
+            operation_status_eq_true_iff hbSt
+        rcases bind_eq_ok h19 with ⟨bRec, hbRec, h20⟩
+        rcases if_not_err_eq_ok h20 with ⟨hbRecT, h21⟩
+        rw [hbRecT] at hbRec
+        have hNotKill : op.kind ≠ OperationKind.Kill := by
+          unfold recoverable_operation_kind at hbRec
+          cases hk : op.kind <;> simp [hk] at hbRec ⊢
+        rcases bind_eq_ok h21 with ⟨key, hKey, h22⟩
+        unfold transition.operation_key at hKey
+        have hKeyEq : key = { sandbox := sandbox, operation := op.id } :=
+          (Result.ok_injective hKey).symm
+        rcases bind_eq_ok h22 with ⟨oPlan, hoPlan, h23⟩
+        cases hPlan : oPlan with
+        | none => simp [hPlan] at h23
+        | some plan =>
+          rw [hPlan] at h23 hoPlan
+          rw [hKeyEq] at hoPlan
+          dsimp only at h23
+          rcases bind_eq_ok h23 with ⟨bPl, hbPl, h25⟩
+          rcases if_not_err_eq_ok h25 with ⟨hbPlT, h26⟩
+          rw [hbPlT] at hbPl
+          rcases bind_eq_ok h26 with ⟨oLed, hoLed, h27⟩
+          cases hLed : oLed with
+          | none => simp [hLed] at h27
+          | some ledger =>
+            rw [hLed] at h27 hoLed
+            rw [hKeyEq] at hoLed
+            dsimp only at h27
+            rcases bind_eq_ok h27 with ⟨bLs, hbLs, h29⟩
+            rcases if_err_eq_ok h29 with ⟨hbLsF, h30⟩
+            rw [hbLsF] at hbLs
+            have hLedSb : ledger.sandbox = sandbox :=
+              partial_eq_ne_eq_false ids.SandboxId.Insts.CoreCmpPartialEqSandboxId
+                sandbox_id_eq_true_iff hbLs
+            rcases bind_eq_ok h30 with ⟨bLo, hbLo, h31⟩
+            rcases if_err_eq_ok h31 with ⟨hbLoF, h32⟩
+            rw [hbLoF] at hbLo
+            have hLedOp : ledger.operation = op :=
+              partial_eq_ne_eq_false Operation.Insts.CoreCmpPartialEqOperation
+                operation_eq_true_iff hbLo
+            rcases if_err_eq_ok h32 with ⟨hResF, h33⟩
+            have hLedRes : ledger.result = none := by
+              cases hr : ledger.result <;> simp [hr, core.option.Option.is_some] at hResF ⊢
+            rcases bind_eq_ok h33 with ⟨wNext, hwNext, h34⟩
+            have hDecEq := core.result.Result.Ok.inj (Result.ok_injective h34)
+            cases hDecEq
+            rcases publish_failure_spec world wNext sandbox record failure op hCurOp hwNext with
+              ⟨updated, hPutSb, hUpdPh, hUpdTerm, hUpdVm, hUpdSl, hUpdDes, hUpdEff, hUpdOp⟩
+            exact ⟨record, op, plan, ledger, updated,
+              hUp, hoSb, hPhase, hTermT, hoFence, hbEff, hbVms, hbStops, hbSlots,
+              hCurOp, hNotKill, hOpSt, hoPlan, hbPl, hoLed, hLedSb, hLedOp, hLedRes,
+              hUpdPh, hUpdTerm, hUpdVm, hUpdSl, hUpdDes, hUpdEff, hUpdOp, rfl, hPutSb⟩
+  · simp [hUp] at hOk
+
 @[qedup.proof of := HandlePublishFailureContract]
 theorem handle_publish_failure_contract_ok : HandlePublishFailureContract := by
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨⟨?_, ?_⟩, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro world sandbox failure hDown
     simp [handle_publish_failure, hDown]
+  · exact handle_publish_failure_ok_postconditions
   · intro world sandbox failure hUp hNone
     unfold handle_publish_failure
     rw [hUp, if_pos rfl, hNone, bind_tc_ok]

@@ -614,14 +614,7 @@ pub fn host_slot_requires_launch_options(
     durable_phase: core::maintenance::slots::HostSlotPhase,
     observed_phase: Option<core::maintenance::slots::HostSlotPhase>,
 ) -> bool {
-    matches!(
-        durable_phase,
-        core::maintenance::slots::HostSlotPhase::Occupied
-            | core::maintenance::slots::HostSlotPhase::Releasing
-    ) && matches!(
-        observed_phase,
-        Some(core::maintenance::slots::HostSlotPhase::Occupied)
-    )
+    crate::startup_inventory::host_slot_requires_launch_options(durable_phase, observed_phase)
 }
 
 /// Whether a committed physical position may acquire its missing host binding.

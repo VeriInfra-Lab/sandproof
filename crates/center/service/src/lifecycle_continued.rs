@@ -1,6 +1,10 @@
 //! Fresh original execution observation after an immutable failed Unload.
 use crate::application::authority_error;
-use crate::lifecycle_dispatch::{CurrentObservationError, time_left};
+use crate::lifecycle_dispatch::{CurrentObservationError, create_readiness_kind, time_left};
+use crate::lifecycle_policy::{
+    CreateObservationFinalizeDecision, CreateObservationReadinessDecision,
+    decide_create_observation_finalize, decide_create_observation_readiness,
+};
 use crate::{AuthorityPort, CenterApplication, HostPort, TemplateProvider};
 use sandproof_api::PortError;
 use sandproof_center_core::SessionPhase;
@@ -10,46 +14,64 @@ use sandproof_protocol::lifecycle::{
     UnloadObservation,
 };
 
-impl<H: HostPort, T: TemplateProvider>
-    CenterApplication<crate::business::SharedBusinessAuthority, H, T>
-{
-    fn observe_continued_create_before(
+impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H, T> {
+    pub(crate) fn observe_continued_create_before(
         &self,
         origin: &AcceptedLifecycleIntent,
         intent: &AcceptedLifecycleIntent,
         deadline: std::time::Instant,
     ) -> Result<CurrentReadyFacts, PortError> {
         let policy = self.lifecycle_observation_policy.ok_or(PortError::Busy)?;
+        if !matches!(origin.request.operation, LifecycleOperation::Create { .. }) {
+            return Err(PortError::Busy);
+        }
         let before = self.now()?;
         let budget = time_left(deadline)?;
         // The existing authenticated origin observation independently verifies
         // its retained failed Unload and the actual same candidate on the host.
-        let facts = match origin.request.operation {
-            LifecycleOperation::Create { .. } => {
-                let view = self.hosts.observe_lifecycle_create(origin, budget)?;
-                if !view.matches_request(origin) || view.current_request != *intent {
-                    return Err(PortError::Busy);
-                }
-                let CurrentCreateReadiness::Observed { facts } = view.readiness else {
-                    return Err(PortError::Busy);
-                };
-                facts
-            }
-            _ => return Err(PortError::Busy),
-        };
+        let view = self.hosts.observe_lifecycle_create(origin, budget)?;
         let after = self.now()?;
-        if after < before {
-            return Err(PortError::OutcomeUnknown);
+        let deadline_ok = time_left(deadline).is_ok();
+        match decide_create_observation_readiness(
+            before,
+            after,
+            deadline_ok,
+            view.matches_request(origin),
+            view.current_request == *intent,
+            create_readiness_kind(&view.readiness),
+        ) {
+            CreateObservationReadinessDecision::FailClockRegression
+            | CreateObservationReadinessDecision::TimedOut => {
+                return Err(PortError::OutcomeUnknown);
+            }
+            CreateObservationReadinessDecision::Superseded
+            | CreateObservationReadinessDecision::AcceptRefused
+            | CreateObservationReadinessDecision::Pending
+            | CreateObservationReadinessDecision::HostBusy => {
+                return Err(PortError::Busy);
+            }
+            CreateObservationReadinessDecision::ProceedToFinalize => {}
         }
-        time_left(deadline)?;
-        if policy
-            .healthy_until(before, after, facts.observed_at_ms)
-            .is_none()
-            || after >= facts.end_at_ms
-        {
+        let CurrentCreateReadiness::Observed { facts } = view.readiness else {
             return Err(PortError::Busy);
+        };
+        let policy_healthy = policy
+            .healthy_until(before, after, facts.observed_at_ms)
+            .is_some();
+        match decide_create_observation_finalize(
+            false,
+            false,
+            false,
+            false,
+            policy_healthy,
+            after,
+            facts.end_at_ms,
+        ) {
+            CreateObservationFinalizeDecision::AcceptObserved => Ok(facts),
+            CreateObservationFinalizeDecision::TimedOut => Err(PortError::OutcomeUnknown),
+            CreateObservationFinalizeDecision::Superseded
+            | CreateObservationFinalizeDecision::HostBusy => Err(PortError::Busy),
         }
-        Ok(facts)
     }
 }
 

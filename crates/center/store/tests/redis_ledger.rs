@@ -241,7 +241,7 @@ fn atomic_commit_conflict_and_reaffirm_keep_original_binding() {
     ));
     let observed = ledger.read().unwrap();
     assert_eq!(observed.state(), &state(2));
-    let recovered = ledger.reaffirm(&observed).unwrap();
+    let recovered = ledger.reaffirm_for_tests(&observed).unwrap();
     assert_eq!(recovered.revision().get(), 3);
     assert_eq!(recovered.state(), observed.state());
     let keys: Vec<String> = redis::cmd("KEYS")
@@ -456,7 +456,14 @@ fn engine_crash_recovers_same_state_and_requires_explicit_reaffirm() {
     .unwrap();
     assert_eq!(observed.state(), &state(2));
     assert_eq!(observed.revision().get(), 2);
-    assert_eq!(recovered.reaffirm(&observed).unwrap().revision().get(), 3);
+    assert_eq!(
+        recovered
+            .reaffirm_for_tests(&observed)
+            .unwrap()
+            .revision()
+            .get(),
+        3
+    );
 }
 
 #[test]
@@ -531,7 +538,7 @@ fn actual_commit_reply_loss_fences_until_original_state_is_durably_reaffirmed() 
         ledger.commit(&observed, &state(3)),
         Err(StoreError::WriteFenced)
     ));
-    let confirmed = ledger.reaffirm(&observed).unwrap();
+    let confirmed = ledger.reaffirm_for_tests(&observed).unwrap();
     assert_eq!(confirmed.revision().get(), 3);
     assert_eq!(confirmed.state(), &state(2));
     assert!(!ledger.writes_fenced());
@@ -568,7 +575,7 @@ fn actual_commit_reply_timeout_fences_until_original_state_is_durably_reaffirmed
         ledger.commit(&observed, &state(3)),
         Err(StoreError::WriteFenced)
     ));
-    let confirmed = ledger.reaffirm(&observed).unwrap();
+    let confirmed = ledger.reaffirm_for_tests(&observed).unwrap();
     assert_eq!(confirmed.revision().get(), 3);
     assert_eq!(confirmed.state(), &state(2));
     assert!(!ledger.writes_fenced());
@@ -602,7 +609,14 @@ fn actual_noeviction_write_refusal_keeps_original_record_and_requires_reconcilia
     ledger.reconnect().unwrap();
     let observed = ledger.read().unwrap();
     assert_eq!(observed.state(), &state(1));
-    assert_eq!(ledger.reaffirm(&observed).unwrap().revision().get(), 2);
+    assert_eq!(
+        ledger
+            .reaffirm_for_tests(&observed)
+            .unwrap()
+            .revision()
+            .get(),
+        2
+    );
     drop(ledger);
 }
 
@@ -679,7 +693,9 @@ fn health_check_is_cached_within_ttl_and_rechecked_after_ttl_or_error_or_reconne
     assert_eq!(ledger.health_check_count(), 2);
     let committed = ledger.commit(&observed, &state(2)).unwrap();
     assert_eq!(ledger.health_check_count(), 3);
-    let committed = ledger.reaffirm(&committed.into_observed()).unwrap();
+    let committed = ledger
+        .reaffirm_for_tests(&committed.into_observed())
+        .unwrap();
     assert_eq!(ledger.health_check_count(), 4);
 
     // Once TTL expires, the next operation performs a full check and detects
@@ -753,7 +769,7 @@ fn post_write_persistence_failure_within_default_ttl_fences_instead_of_committin
     let observed = ledger.read().unwrap();
     assert_eq!(observed.state(), &state(2));
     assert!(ledger.writes_fenced());
-    let reaffirmed = ledger.reaffirm(&observed).unwrap();
+    let reaffirmed = ledger.reaffirm_for_tests(&observed).unwrap();
     assert_eq!(reaffirmed.revision().get(), 3);
     assert!(!ledger.writes_fenced());
     drop(ledger);

@@ -58,12 +58,16 @@ theorem crash_startup_admission_completeness_ok :
     · cases observed with
       | none =>
         simp [Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+          Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+          bind_tc_ok,
           Extracted.SandproofNode.linux.inventory.classify_physical_slot_record]
       | some pair =>
         rcases pair with ⟨obs, obs_phase⟩
         cases obs_phase
         · simp [mapHostSlotPhase,
             Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+            Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+            bind_tc_ok,
             Extracted.SandproofNode.linux.inventory.classify_physical_slot_record,
             Extracted.SandproofNode.linux.inventory.decide_inventory_launch_lookup]
         · have hrej :
@@ -78,6 +82,8 @@ theorem crash_startup_admission_completeness_ok :
           simp at hAdm
         · simp [mapHostSlotPhase,
             Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+            Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+            bind_tc_ok,
             Extracted.SandproofNode.linux.inventory.classify_physical_slot_record]
     · cases observed with
       | none =>
@@ -94,6 +100,8 @@ theorem crash_startup_admission_completeness_ok :
         cases obs_phase <;>
           simp [mapHostSlotPhase,
             Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+            Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+            bind_tc_ok,
             Extracted.SandproofNode.linux.inventory.classify_physical_slot_record,
             Extracted.SandproofNode.linux.inventory.decide_inventory_launch_lookup]
     · cases observed with
@@ -131,6 +139,8 @@ theorem crash_startup_admission_completeness_ok :
           simp at hAdm
         · simp [mapHostSlotPhase,
             Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+            Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+            bind_tc_ok,
             Extracted.SandproofNode.linux.inventory.classify_physical_slot_record]
   · intro durable can_install
     have hEqSelf :
@@ -163,7 +173,9 @@ theorem crash_startup_admission_completeness_ok :
       rw [heval, hEqSelf]
       simp [bind_tc_ok]
     exact ⟨hrel,
-      by simp [Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action],
+      by simp [Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+        Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+        bind_tc_ok],
       by simp [Extracted.SandproofNode.linux.inventory.classify_physical_slot_record],
       by simp [Extracted.SandproofNode.linux.inventory.decide_inventory_launch_lookup,
         Extracted.SandproofNode.linux.inventory.classify_physical_slot_record]⟩
@@ -175,7 +187,9 @@ theorem crash_startup_admission_completeness_rejects_invalid_lag_ok :
   exact ⟨
     by simp [mapHostSlotPhase,
       Extracted.SandproofNode.linux.inventory.classify_physical_slot_record],
-    by simp [Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action],
+    by simp [Extracted.SandproofControllerService.startup_inventory.startup_slot_launch_action,
+      Extracted.SandproofControllerService.startup_inventory.host_slot_requires_launch_options,
+      bind_tc_ok],
     rfl⟩
 
 end Proofs.Units.HostNode.Inventory

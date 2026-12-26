@@ -88,16 +88,16 @@ def AcceptsBackingMemoryFactsIff : Prop :=
        gid = req_g ∧
        (mode &&& 4095#u32) = 256#u32)
 
-/-- Dirty capture request-end mode check forbids reinterpreting `Full` as `Diff` or accepting
-a `Diff` without a matching dirty attempt from the exact same source process. -/
+/-- Exact bidirectional characterization of `permits_capture_request_kind`:
+when `attempt_matches_key = true`, permits capture iff `same_src = true`, `ak` is `some`,
+and `ak = ret`; when `attempt_matches_key = false`, rejects `Diff` and permits `none` or `Full`. -/
 @[qedup.spec id := "permits_capture_request_kind_guards", root := "sandbox_runtime::linux::snapshot::diff::permits_capture_request_kind"]
 def PermitsCaptureRequestKindGuards : Prop :=
-  (∀ (same_src : Bool) (ak : Option CaptureKind),
-    permits_capture_request_kind false same_src ak (some CaptureKind.Diff) = ok false) ∧
-  (∀ (ak ret : Option CaptureKind),
-    permits_capture_request_kind true false ak ret = ok false) ∧
-  (∀ (same_src : Bool) (ak ret : Option CaptureKind),
-    permits_capture_request_kind true same_src ak ret = ok true →
-      same_src = true ∧ ak.isSome = true ∧ ak = ret)
+  ∀ (attempt_matches_key same_src : Bool) (ak ret : Option CaptureKind),
+    permits_capture_request_kind attempt_matches_key same_src ak ret = ok true ↔
+      if attempt_matches_key = true then
+        same_src = true ∧ ak.isSome = true ∧ ak = ret
+      else
+        ret ≠ some CaptureKind.Diff
 
 end Proofs.Units.SandboxRuntime.RestoreLineage

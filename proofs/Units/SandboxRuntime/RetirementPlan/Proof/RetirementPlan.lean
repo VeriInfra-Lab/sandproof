@@ -372,30 +372,47 @@ theorem permits_released_save_backing_iff_ok : PermitsReleasedSaveBackingIff := 
 
 @[qedup.proof of := CheckedRecordReadLimitBounds]
 theorem checked_record_read_limit_bounds_ok : CheckedRecordReadLimitBounds := by
-  intro max_bytes limit hres
-  unfold checked_record_read_limit at hres
-  have hspec := U64.checked_add_bv_spec max_bytes 1#u64
-  cases hchk : U64.checked_add max_bytes 1#u64 with
-  | none =>
-    simp [hchk] at hres
-  | some v =>
-    rw [hchk] at hspec hres
-    simp only [ok.injEq, Option.some.injEq] at hres
-    subst hres
-    dsimp only at hspec
-    obtain ⟨hmax, hval, _⟩ := hspec
+  constructor
+  · intro max_bytes limit
+    unfold checked_record_read_limit
+    have hspec := U64.checked_add_bv_spec max_bytes 1#u64
     have h1 : (1#u64 : Std.U64).val = 1 := rfl
-    rw [h1] at hmax hval
-    exact ⟨hmax, hval⟩
+    cases hchk : U64.checked_add max_bytes 1#u64 with
+    | none =>
+      rw [hchk] at hspec
+      simp only [ok.injEq, reduceCtorEq, false_iff]
+      intro ⟨hmax, _⟩
+      omega
+    | some v =>
+      rw [hchk] at hspec
+      simp only [ok.injEq, Option.some.injEq]
+      dsimp only at hspec
+      obtain ⟨hmax, hval, _⟩ := hspec
+      rw [h1] at hmax hval
+      constructor
+      · intro hEq; subst hEq; exact ⟨hmax, hval⟩
+      · intro ⟨_, hl⟩; apply UScalar.eq_of_val_eq; omega
+  · intro max_bytes
+    unfold checked_record_read_limit
+    have hspec := U64.checked_add_bv_spec max_bytes 1#u64
+    have h1 : (1#u64 : Std.U64).val = 1 := rfl
+    cases hchk : U64.checked_add max_bytes 1#u64 with
+    | none =>
+      rw [hchk] at hspec
+      simp only [ok.injEq, true_iff]
+      omega
+    | some v =>
+      rw [hchk] at hspec
+      simp only [ok.injEq, reduceCtorEq, false_iff]
+      dsimp only at hspec
+      obtain ⟨hmax, _, _⟩ := hspec
+      rw [h1] at hmax
+      omega
 
-@[qedup.proof of := CheckedU64FromUsizeBounds]
-theorem checked_u64_from_usize_bounds_ok : CheckedU64FromUsizeBounds := by
-  intro len out hres
-  unfold checked_u64_from_usize at hres
-  simp only [lift, bind_tc_ok] at hres
-  split_ifs at hres with hround
-  · simp only [ok.injEq, Option.some.injEq] at hres
-    subst hres
+private theorem roundtrip_u64_of_usize_iff (len : Std.Usize) :
+    UScalar.cast .Usize (UScalar.cast .U64 len) = len ↔ len.val ≤ Std.U64.max := by
+  constructor
+  · intro hround
     have h1 : (UScalar.cast .U64 len).val ≤ len.val := by
       rw [UScalar.cast_val_eq]
       exact Nat.mod_le _ _
@@ -407,8 +424,45 @@ theorem checked_u64_from_usize_bounds_ok : CheckedU64FromUsizeBounds := by
     have hmax : (UScalar.cast .U64 len).val ≤ Std.U64.max := by
       have hb := (UScalar.cast .U64 len).hBounds
       scalar_tac
-    exact ⟨Nat.le_antisymm h1 h2, hmax⟩
-  · simp at hres
+    omega
+  · intro hle
+    apply UScalar.eq_of_val_eq
+    have hcast64 : (UScalar.cast .U64 len).val = len.val := by
+      rw [UScalar.cast_val_eq]
+      exact Nat.mod_eq_of_lt (by scalar_tac)
+    rw [UScalar.cast_val_eq, hcast64]
+    have hb := len.hBounds
+    exact Nat.mod_eq_of_lt (by scalar_tac)
+
+@[qedup.proof of := CheckedU64FromUsizeBounds]
+theorem checked_u64_from_usize_bounds_ok : CheckedU64FromUsizeBounds := by
+  constructor
+  · intro len out
+    unfold checked_u64_from_usize
+    simp only [lift, bind_tc_ok]
+    by_cases hround : UScalar.cast .Usize (UScalar.cast .U64 len) = len
+    · have hle := (roundtrip_u64_of_usize_iff len).mp hround
+      have hcast64 : (UScalar.cast .U64 len).val = len.val := by
+        rw [UScalar.cast_val_eq]
+        exact Nat.mod_eq_of_lt (by scalar_tac)
+      simp only [hround, ↓reduceIte, ok.injEq, Option.some.injEq]
+      constructor
+      · intro hEq; subst hEq; exact ⟨hcast64, hle⟩
+      · intro ⟨hout, _⟩; apply UScalar.eq_of_val_eq; omega
+    · have hgt : ¬(len.val ≤ Std.U64.max) := fun hle =>
+        hround ((roundtrip_u64_of_usize_iff len).mpr hle)
+      simp [hround, hgt]
+  · intro len
+    unfold checked_u64_from_usize
+    simp only [lift, bind_tc_ok]
+    by_cases hround : UScalar.cast .Usize (UScalar.cast .U64 len) = len
+    · have hle := (roundtrip_u64_of_usize_iff len).mp hround
+      simp only [hround, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff]
+      omega
+    · have hgt : Std.U64.max < len.val := by
+        by_contra hle
+        exact hround ((roundtrip_u64_of_usize_iff len).mpr (Nat.le_of_not_lt hle))
+      simp [hround, hgt]
 
 @[qedup.proof of := BaseTemplateNeverRetired]
 theorem base_template_never_retired_ok : BaseTemplateNeverRetired := by

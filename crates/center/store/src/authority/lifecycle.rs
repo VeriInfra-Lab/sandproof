@@ -3,7 +3,7 @@
 //! holding the same exclusive authority borrow. A no-op reuses that confirmation;
 //! a real update must still commit before success. No host I/O occurs here.
 use super::{AuthorityError, AuthorityState, CenterAuthority};
-use sandproof_center_core::{LifecycleSubmission, Sandbox};
+use sandproof_center_core::{CenterState, LifecycleSubmission, Sandbox};
 use sandproof_protocol::TenantId;
 use sandproof_protocol::lifecycle::{AcceptedLifecycleIntent, SessionId};
 
@@ -22,6 +22,13 @@ pub(crate) fn decide_lifecycle_persistence(changed: bool) -> LifecyclePersistAct
 }
 
 impl<S: AuthorityState> CenterAuthority<S> {
+    fn persist_center_if_changed(&mut self, next: CenterState) -> Result<(), AuthorityError> {
+        match decide_lifecycle_persistence(&next != self.state()?) {
+            LifecyclePersistAction::ReaffirmOnly => Ok(()),
+            LifecyclePersistAction::CommitNew => self.commit_center(next),
+        }
+    }
+
     /// Persist the exact current restore result with the original complete
     /// business envelope and CAS. This does not authorize any host action.
     /// # Errors
@@ -34,10 +41,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         let next = self
             .state()?
             .accept_lifecycle_resume_observation(observation)?;
-        if &next != self.state()? {
-            self.commit_center(next)?;
-        }
-        Ok(())
+        self.persist_center_if_changed(next)
     }
 
     /// Persist only the original Host's exact renewal acknowledgement. The
@@ -50,10 +54,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
     ) -> Result<(), AuthorityError> {
         self.snapshot()?;
         let next = self.state()?.confirm_lifecycle_renewal(acknowledgement)?;
-        if &next != self.state()? {
-            self.commit_center(next)?;
-        }
-        Ok(())
+        self.persist_center_if_changed(next)
     }
 
     /// Persist the original refusal and allocated Destroy in the same CAS.
@@ -65,9 +66,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
     ) -> Result<AcceptedLifecycleIntent, AuthorityError> {
         self.snapshot()?;
         let (next, destroy) = self.state()?.accept_lifecycle_create_refusal(observation)?;
-        if &next != self.state()? {
-            self.commit_center(next)?;
-        }
+        self.persist_center_if_changed(next)?;
         Ok(destroy)
     }
 
@@ -76,10 +75,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
     pub fn terminate_expired(&mut self, now_ms: u64) -> Result<(), AuthorityError> {
         self.snapshot()?;
         let next = self.state()?.terminate_expired(now_ms)?;
-        if &next != self.state()? {
-            self.commit_center(next)?;
-        }
-        Ok(())
+        self.persist_center_if_changed(next)
     }
     /// # Errors
     /// A rejected decision writes nothing. Unknown CAS fences every projection;
@@ -92,12 +88,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
     ) -> Result<AcceptedLifecycleIntent, AuthorityError> {
         self.snapshot()?;
         let (next, intent) = self.state()?.accept_lifecycle(owner, submission, now_ms)?;
-        match decide_lifecycle_persistence(&next != self.state()?) {
-            LifecyclePersistAction::ReaffirmOnly => {}
-            LifecyclePersistAction::CommitNew => {
-                self.commit_center(next)?;
-            }
-        }
+        self.persist_center_if_changed(next)?;
         Ok(intent)
     }
 
@@ -133,10 +124,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         let next = self
             .state()?
             .accept_lifecycle_create_observation(observation)?;
-        if &next != self.state()? {
-            self.commit_center(next)?;
-        }
-        Ok(())
+        self.persist_center_if_changed(next)
     }
 
     /// Persist only a completed current Unload, preserving unknown-CAS fencing.
@@ -151,10 +139,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
         let next = self
             .state()?
             .accept_lifecycle_unload_observation(observation, now_ms)?;
-        if &next != self.state()? {
-            self.commit_center(next)?;
-        }
-        Ok(())
+        self.persist_center_if_changed(next)
     }
 
     /// Save the real current terminal result before sending any confirmation.
@@ -169,9 +154,6 @@ impl<S: AuthorityState> CenterAuthority<S> {
         let next = self
             .state()?
             .accept_lifecycle_terminal_observation(result, now_ms)?;
-        if &next != self.state()? {
-            self.commit_center(next)?;
-        }
-        Ok(())
+        self.persist_center_if_changed(next)
     }
 }

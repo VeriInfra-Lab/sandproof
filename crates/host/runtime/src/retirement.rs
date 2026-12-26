@@ -1242,16 +1242,21 @@ fn verify_claim_at(
             "retirement claim identity changed",
         ));
     }
-    let claim_matches = match manifest.claim.as_ref() {
-        Some(identity) => claim_dir_identity_matches(
-            true,
-            identity.stamp(),
-            metadata.is_dir(),
-            FileIdentity::from_metadata(&metadata).stamp(),
-        ),
-        None => false,
-    };
-    if !claim_matches {
+    let expected_stamp = manifest.claim.as_ref().map_or(
+        FileIdentityStamp {
+            device: 0,
+            inode: 0,
+            owner: 0,
+            mode: 0,
+        },
+        FileIdentity::stamp,
+    );
+    if !claim_dir_identity_matches(
+        manifest.claim.is_some(),
+        expected_stamp,
+        metadata.is_dir(),
+        FileIdentity::from_metadata(&metadata).stamp(),
+    ) {
         return Err(RuntimeError::IdentityMismatch(
             "retirement claim identity changed",
         ));
@@ -1932,5 +1937,18 @@ mod tests {
         assert!(RetiredFile::capture(&claim.join("network.json"), false).is_err());
         assert!(retire_claim(&claim, &manifest).is_err());
         assert!(link.exists());
+    }
+
+    #[test]
+    fn verify_claim_at_rejects_absent_manifest_claim_when_directory_exists() {
+        let (temp, mut manifest) = fixture();
+        manifest.claim = None;
+        let claim = temp.path().join(".claims").join(ID);
+        let (parent_dir, claim_name) = open_claim_parent(&claim).unwrap().unwrap();
+        let err = verify_claim_at(&parent_dir, &claim_name, &manifest).unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::IdentityMismatch("retirement claim identity changed")
+        ));
     }
 }

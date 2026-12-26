@@ -249,28 +249,16 @@ pub(in crate::controller) fn record(
     let has_release = release.is_some();
     let has_incarnation = session.incarnation.is_some();
     #[cfg(unix)]
-    let has_matching_fence =
-        if let (Some(release_witness), Some(incarnation)) = (release, session.incarnation) {
-            let destroy = &session
-                .last_entry()
-                .ok_or(JournalError::CorruptStore)?
-                .intent;
-            super::super::checkpoint_material::fenced_exit::needs_native_retirement(
-                connection,
-                destroy,
-                local,
-                incarnation,
-                release_witness,
-            )?
-        } else {
-            false
-        };
+    let has_fenced_exit_schema = super::recording::any_sqlite_table_present(
+        connection,
+        &["host_checkpoint_restore_fenced_exit"],
+    )?;
     #[cfg(not(unix))]
-    let has_matching_fence = false;
+    let has_fenced_exit_schema = false;
     match super::super::deltabox_guard::decide_native_retirement_hook(
         has_release,
         has_incarnation,
-        has_matching_fence,
+        has_fenced_exit_schema,
     ) {
         super::super::deltabox_guard::NativeRetirementHookDecision::NoOp => {}
         super::super::deltabox_guard::NativeRetirementHookDecision::RecordRetirement => {
@@ -280,13 +268,21 @@ pub(in crate::controller) fn record(
                     .last_entry()
                     .ok_or(JournalError::CorruptStore)?
                     .intent;
-                super::super::checkpoint_material::fenced_exit::record_retirement(
+                if super::super::checkpoint_material::fenced_exit::needs_native_retirement(
                     connection,
                     destroy,
                     local,
                     incarnation,
                     release,
-                )?;
+                )? {
+                    super::super::checkpoint_material::fenced_exit::record_retirement(
+                        connection,
+                        destroy,
+                        local,
+                        incarnation,
+                        release,
+                    )?;
+                }
             }
         }
     }

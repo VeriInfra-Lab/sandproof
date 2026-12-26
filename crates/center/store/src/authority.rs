@@ -92,12 +92,22 @@ impl<S: AuthorityState> CenterAuthority<S> {
     /// Refuses insufficient full-future capacity or deployment mismatch.
     pub fn attach(mut ledger: RedisLedger<S>) -> Result<Self, AuthorityError> {
         let observed = ledger.read()?;
+        Self::attach_observed(ledger, &observed)
+    }
+    /// Attaches an already-read and verified `Observed<S>` snapshot, pinning the
+    /// reaffirmation CAS directly to that exact revision without a second read.
+    /// # Errors
+    /// Refuses insufficient full-future capacity or deployment mismatch.
+    pub fn attach_observed(
+        mut ledger: RedisLedger<S>,
+        observed: &Observed<S>,
+    ) -> Result<Self, AuthorityError> {
         permits_attach(
             observed.state().required_block_bytes(),
             ledger.max_block_bytes(),
             observed.state().center().deployment() == ledger.deployment(),
         )?;
-        let observed = ledger.reaffirm(&observed)?.into_observed();
+        let observed = ledger.reaffirm(observed)?.into_observed();
         Ok(Self {
             ledger,
             observed: Some(observed),
@@ -109,6 +119,15 @@ impl<S: AuthorityState> CenterAuthority<S> {
         self.observed
             .as_ref()
             .map(|value| value.state().center())
+            .ok_or(AuthorityError::RecoveryRequired)
+    }
+    /// Current confirmed revision of the observed authority block.
+    /// # Errors
+    /// Unknown commit invalidates even cached reads until reconciliation.
+    pub fn revision(&self) -> Result<u64, AuthorityError> {
+        self.observed
+            .as_ref()
+            .map(|value| value.revision().get())
             .ok_or(AuthorityError::RecoveryRequired)
     }
     /// A public read/authorization view must be confirmed during this call,
@@ -198,24 +217,52 @@ impl<S: AuthorityState> CenterAuthority<S> {
         self.observed = None;
         let reconnect_result = self.ledger.reconnect();
         let reconnected = reconnect_result.is_ok();
-        reconnect_result?;
-        let read_result = self.ledger.read();
+        let read_result = match reconnect_result {
+            Ok(()) => self.ledger.read(),
+            Err(error) => Err(error),
+        };
         let read_ok = read_result.is_ok();
-        let observed = read_result?;
-        permits_attach(
-            observed.state().required_block_bytes(),
-            self.ledger.max_block_bytes(),
-            observed.state().center().deployment() == self.ledger.deployment(),
-        )?;
-        let reaffirm_result = self.ledger.reaffirm(&observed);
+        let reaffirm_result = match read_result {
+            Ok(observed) => match permits_attach(
+                observed.state().required_block_bytes(),
+                self.ledger.max_block_bytes(),
+                observed.state().center().deployment() == self.ledger.deployment(),
+            ) {
+                Ok(()) => self.ledger.reaffirm(&observed),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
         let reaffirmed = reaffirm_result.is_ok();
-        if recover_lifts_fence(reconnected, read_ok, reaffirmed) {
-            self.observed = Some(reaffirm_result?.into_observed());
-            Ok(())
-        } else {
-            Err(reaffirm_result
-                .err()
-                .map_or(AuthorityError::RecoveryRequired, Into::into))
+        match (
+            recover_lifts_fence(reconnected, read_ok, reaffirmed),
+            reaffirm_result,
+        ) {
+            (true, Ok(committed)) => {
+                self.observed = Some(committed.into_observed());
+                Ok(())
+            }
+            (_, Err(error)) => Err(error.into()),
+            (false, Ok(_)) => Err(AuthorityError::RecoveryRequired),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recover_lifts_fence_requires_all_three_steps() {
+        for reconnected in [false, true] {
+            for read_ok in [false, true] {
+                for reaffirmed in [false, true] {
+                    assert_eq!(
+                        recover_lifts_fence(reconnected, read_ok, reaffirmed),
+                        reconnected && read_ok && reaffirmed
+                    );
+                }
+            }
         }
     }
 }

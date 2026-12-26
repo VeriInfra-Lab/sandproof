@@ -17,35 +17,73 @@ theorem step_containment_depth_rejects_root_escape_ok :
 @[qedup.proof of := StepContainmentDepthTransitions]
 theorem step_containment_depth_transitions_ok : StepContainmentDepthTransitions := by
   intro d
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · unfold step_containment_depth; simp
-  · intro hpos
+  · unfold step_containment_depth
+    by_cases h0 : d = 0#usize
+    · subst h0; simp
+    · simp only [h0, ↓reduceIte]
+      have hge : (1#usize : Std.Usize).val ≤ d.val := by scalar_tac
+      have hspec := UScalar.sub_bv_spec (x := d) (y := (1#usize : Std.Usize)) hge
+      cases hsub : (d - 1#usize : Result Std.Usize) using Result.cases with
+      | ret r =>
+        rw [hsub] at hspec
+        simp at hspec
+        simp only [bind_tc_ok, ok.injEq, reduceCtorEq, false_iff]
+        scalar_tac
+      | vis i k => rw [hsub] at hspec; simp at hspec
+      | div => rw [hsub] at hspec; simp at hspec
+  · intro d'
     unfold step_containment_depth
-    have hne : d ≠ 0#usize := by scalar_tac
-    simp only [hne, ↓reduceIte]
-    have hge : (1#usize : Std.Usize).val ≤ d.val := by scalar_tac
-    have hspec := UScalar.sub_bv_spec (x := d) (y := (1#usize : Std.Usize)) hge
-    cases hsub : (d - 1#usize : Result Std.Usize) using Result.cases with
-    | ret r =>
-      rw [hsub] at hspec
-      simp at hspec
-      refine ⟨r, by simp [bind_tc_ok], by scalar_tac⟩
-    | vis i k =>
-      rw [hsub] at hspec
-      simp at hspec
-    | div =>
-      rw [hsub] at hspec
-      simp at hspec
-  · intro d' hok
-    unfold step_containment_depth at hok
-    simp only [lift, bind_tc_ok] at hok
+    by_cases h0 : d = 0#usize
+    · subst h0
+      simp only [↓reduceIte, ok.injEq, reduceCtorEq, false_iff, not_and]
+      intro hpos; scalar_tac
+    · simp only [h0, ↓reduceIte]
+      have hpos : 0 < d.val := by scalar_tac
+      have hge : (1#usize : Std.Usize).val ≤ d.val := by scalar_tac
+      have hspec := UScalar.sub_bv_spec (x := d) (y := (1#usize : Std.Usize)) hge
+      cases hsub : (d - 1#usize : Result Std.Usize) using Result.cases with
+      | ret r =>
+        rw [hsub] at hspec
+        simp at hspec
+        simp only [bind_tc_ok, ok.injEq, PathStepOutcome.Continue.injEq]
+        constructor
+        · intro hEq; subst hEq; exact ⟨hpos, by scalar_tac⟩
+        · intro ⟨_, hval⟩; apply UScalar.eq_of_val_eq; scalar_tac
+      | vis i k => rw [hsub] at hspec; simp at hspec
+      | div => rw [hsub] at hspec; simp at hspec
+  · intro d'
+    unfold step_containment_depth
+    simp only [lift, bind_tc_ok]
     have hspec := Usize.checked_add_bv_spec d 1#usize
     cases hadd : Usize.checked_add d 1#usize with
-    | none => simp [hadd] at hok
-    | some next =>
-      simp only [hadd, ok.injEq, PathStepOutcome.Continue.injEq] at hok
-      subst hok
+    | none =>
       rw [hadd] at hspec
+      simp only [ok.injEq, reduceCtorEq, false_iff, not_and]
+      intro hle _
+      scalar_tac
+    | some next =>
+      rw [hadd] at hspec
+      dsimp only at hspec
+      obtain ⟨hmax, hval, _⟩ := hspec
+      simp only [ok.injEq, PathStepOutcome.Continue.injEq]
+      constructor
+      · intro hEq; subst hEq; exact ⟨by scalar_tac, by scalar_tac⟩
+      · intro ⟨_, hd'⟩; apply UScalar.eq_of_val_eq; scalar_tac
+  · unfold step_containment_depth
+    simp only [lift, bind_tc_ok]
+    have hspec := Usize.checked_add_bv_spec d 1#usize
+    cases hadd : Usize.checked_add d 1#usize with
+    | none =>
+      rw [hadd] at hspec
+      simp only [true_iff]
+      scalar_tac
+    | some next =>
+      rw [hadd] at hspec
+      dsimp only at hspec
+      obtain ⟨hmax, _, _⟩ := hspec
+      simp only [ok.injEq, reduceCtorEq, false_iff]
       scalar_tac
 
 @[qedup.proof of := StepSymlinkRedirectGuards]

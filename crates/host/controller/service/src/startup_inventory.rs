@@ -187,21 +187,31 @@ pub enum StartupSlotLaunchAction {
     SkipSlot,
 }
 
+/// Return `true` iff `durable_phase` is `Occupied | Releasing` and the
+/// physical host slot is still `Some(HostSlotPhase::Occupied)`, covering the
+/// crash window between durable `BeginRelease` (`Releasing`) and physical
+/// host-slot release while excluding `Free` or already-retiring physical slots.
+#[must_use]
+pub fn host_slot_requires_launch_options(
+    durable_phase: HostSlotPhase,
+    observed_phase: Option<HostSlotPhase>,
+) -> bool {
+    matches!(
+        durable_phase,
+        HostSlotPhase::Occupied | HostSlotPhase::Releasing
+    ) && matches!(observed_phase, Some(HostSlotPhase::Occupied))
+}
+
 /// Decide whether cold-start inventory must include original launch options
 /// for a durable host slot.
 pub fn startup_slot_launch_action(
     durable_phase: HostSlotPhase,
     observed_phase: Option<HostSlotPhase>,
 ) -> StartupSlotLaunchAction {
-    match (durable_phase, observed_phase) {
-        (HostSlotPhase::Occupied | HostSlotPhase::Releasing, Some(HostSlotPhase::Occupied)) => {
-            StartupSlotLaunchAction::IncludeLaunchOptions
-        }
-        (HostSlotPhase::Free, _)
-        | (
-            HostSlotPhase::Occupied | HostSlotPhase::Releasing,
-            None | Some(HostSlotPhase::Releasing | HostSlotPhase::Free),
-        ) => StartupSlotLaunchAction::SkipSlot,
+    if host_slot_requires_launch_options(durable_phase, observed_phase) {
+        StartupSlotLaunchAction::IncludeLaunchOptions
+    } else {
+        StartupSlotLaunchAction::SkipSlot
     }
 }
 
@@ -282,10 +292,14 @@ pub enum ObservedSlotAuditAction {
 
 /// Pure observed-slot audit preserving the exact rejection ordering of
 /// `sandproof-server`'s cold-start host inventory check.
+///
+/// Even when `helper_pending = true`, residual (`RejectFailedPrepareResidue`,
+/// `RejectReclaimedVmResidue`, `RejectReclaimedNetworkResidue`) and
+/// identity-mismatch (`RejectVmIdentityMismatch`, `RejectNetworkIdentityMismatch`)
+/// checks still run and fail closed. Only claim/process-absence checks and
+/// `RejectDestroyedLiveVm` yield `AcceptHelperPending` while the helper lock
+/// is pending.
 pub fn audit_observed_slot_state(input: ObservedSlotAuditInput) -> ObservedSlotAuditAction {
-    if input.helper_pending {
-        return ObservedSlotAuditAction::AcceptHelperPending;
-    }
     let process_absent = matches!(input.process_state, ObservedProcessState::Absent);
     let process_live_or_unknown =
         matches!(input.process_state, ObservedProcessState::LiveOrUnknown);
@@ -296,7 +310,11 @@ pub fn audit_observed_slot_state(input: ObservedSlotAuditInput) -> ObservedSlotA
     {
         return ObservedSlotAuditAction::RejectFailedPrepareResidue;
     }
-    if input.claim_present && process_absent && !input.prepare_flags.aborted_unlaunched {
+    if !input.helper_pending
+        && input.claim_present
+        && process_absent
+        && !input.prepare_flags.aborted_unlaunched
+    {
         if matches!(input.sandbox_phase, core::Phase::Destroyed) {
             return ObservedSlotAuditAction::RejectClaimWithoutProcess;
         }
@@ -326,8 +344,147 @@ pub fn audit_observed_slot_state(input: ObservedSlotAuditInput) -> ObservedSlotA
             return ObservedSlotAuditAction::RejectReclaimedNetworkResidue;
         }
     }
+    if input.helper_pending {
+        return ObservedSlotAuditAction::AcceptHelperPending;
+    }
     if matches!(input.sandbox_phase, core::Phase::Destroyed) && process_live_or_unknown {
         return ObservedSlotAuditAction::RejectDestroyedLiveVm;
     }
     ObservedSlotAuditAction::Accept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_input() -> ObservedSlotAuditInput {
+        ObservedSlotAuditInput {
+            sandbox_phase: core::Phase::Running,
+            helper_pending: false,
+            prepare_flags: ObservedPrepareFlags {
+                aborted_unlaunched: false,
+                failed_prepare_reclaimed: false,
+            },
+            claim_present: false,
+            process_state: ObservedProcessState::Absent,
+            resources: ObservedPhysicalResources {
+                has_network: false,
+                has_disk: false,
+                has_cgroup: false,
+            },
+            uncertain_prepare: UncertainPrepareStatus::NotQueried,
+            vm_record: Some(ObservedVmRecordAudit {
+                identity_matches: true,
+                reclaimed: false,
+            }),
+            network_record: Some(ObservedNetworkRecordAudit {
+                identity_matches: true,
+                reclaimed: false,
+            }),
+        }
+    }
+
+    #[test]
+    fn helper_pending_cannot_skip_residual_or_identity_mismatch_checks() {
+        let base = base_input();
+        assert_eq!(
+            audit_observed_slot_state(ObservedSlotAuditInput {
+                helper_pending: true,
+                ..base
+            }),
+            ObservedSlotAuditAction::AcceptHelperPending
+        );
+        assert_eq!(
+            audit_observed_slot_state(ObservedSlotAuditInput {
+                helper_pending: true,
+                prepare_flags: ObservedPrepareFlags {
+                    aborted_unlaunched: false,
+                    failed_prepare_reclaimed: true,
+                },
+                resources: ObservedPhysicalResources {
+                    has_disk: true,
+                    ..base.resources
+                },
+                ..base
+            }),
+            ObservedSlotAuditAction::RejectFailedPrepareResidue
+        );
+        assert_eq!(
+            audit_observed_slot_state(ObservedSlotAuditInput {
+                helper_pending: true,
+                vm_record: Some(ObservedVmRecordAudit {
+                    identity_matches: false,
+                    reclaimed: false,
+                }),
+                ..base
+            }),
+            ObservedSlotAuditAction::RejectVmIdentityMismatch
+        );
+        assert_eq!(
+            audit_observed_slot_state(ObservedSlotAuditInput {
+                helper_pending: true,
+                vm_record: Some(ObservedVmRecordAudit {
+                    identity_matches: true,
+                    reclaimed: true,
+                }),
+                resources: ObservedPhysicalResources {
+                    has_cgroup: true,
+                    ..base.resources
+                },
+                ..base
+            }),
+            ObservedSlotAuditAction::RejectReclaimedVmResidue
+        );
+        assert_eq!(
+            audit_observed_slot_state(ObservedSlotAuditInput {
+                helper_pending: true,
+                network_record: Some(ObservedNetworkRecordAudit {
+                    identity_matches: false,
+                    reclaimed: false,
+                }),
+                ..base
+            }),
+            ObservedSlotAuditAction::RejectNetworkIdentityMismatch
+        );
+        assert_eq!(
+            audit_observed_slot_state(ObservedSlotAuditInput {
+                helper_pending: true,
+                network_record: Some(ObservedNetworkRecordAudit {
+                    identity_matches: true,
+                    reclaimed: true,
+                }),
+                resources: ObservedPhysicalResources {
+                    has_network: true,
+                    ..base.resources
+                },
+                ..base
+            }),
+            ObservedSlotAuditAction::RejectReclaimedNetworkResidue
+        );
+    }
+
+    #[test]
+    fn startup_slot_launch_action_matches_host_slot_requires_launch_options() {
+        let phases = [
+            HostSlotPhase::Occupied,
+            HostSlotPhase::Releasing,
+            HostSlotPhase::Free,
+        ];
+        for durable in phases {
+            for observed in [
+                None,
+                Some(HostSlotPhase::Occupied),
+                Some(HostSlotPhase::Releasing),
+                Some(HostSlotPhase::Free),
+            ] {
+                let expected =
+                    if crate::application::host_slot_requires_launch_options(durable, observed) {
+                        StartupSlotLaunchAction::IncludeLaunchOptions
+                    } else {
+                        StartupSlotLaunchAction::SkipSlot
+                    };
+                assert_eq!(startup_slot_launch_action(durable, observed), expected);
+            }
+        }
+    }
 }

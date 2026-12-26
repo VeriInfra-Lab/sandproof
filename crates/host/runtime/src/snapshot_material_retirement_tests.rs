@@ -340,4 +340,33 @@ fn verify_and_retire_reject_base_template_artifacts() {
         err,
         RuntimeError::IdentityMismatch("base template artifact cannot be retired")
     ));
+
+    // Red-team: simultaneous closure shape violation + base template artifact still fails closed
+    // as base template artifact via the single two-argument `allow_artifact_retirement` gate.
+    let mut bad_plan = plan;
+    bad_plan.version = 2;
+    let err = fixture
+        .store
+        .verify_capture_retirement(&bad_plan)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RuntimeError::IdentityMismatch("base template artifact cannot be retired")
+    ));
+
+    // Red-team: closure shape violation without base artifacts fails closed.
+    let clean_fixture = Fixture::new();
+    let mut bad_clean_plan = clean_fixture
+        .store
+        .capture_retirement_plan(clean_fixture.key)
+        .unwrap();
+    bad_clean_plan.version = 2;
+    let err = clean_fixture
+        .store
+        .verify_capture_retirement(&bad_clean_plan)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        RuntimeError::IdentityMismatch("material retirement store or shape differs")
+    ));
 }
