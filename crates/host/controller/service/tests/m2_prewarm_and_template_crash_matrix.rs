@@ -1701,7 +1701,7 @@ fn assert_b6_template_permissions_and_swap_cases(root: &Path) {
     )
     .unwrap();
     assert!(opened.inspection().stamps_valid);
-    let tampered = build_sealed_template_dir(root, "tampered-swap", true);
+    let tampered = build_sealed_template_dir(&active_parent, "tampered-swap", true);
     fs::set_permissions(&tampered.dir, fs::Permissions::from_mode(0o700)).unwrap();
     let t_mem = tampered.dir.join(BASE_MEMORY_FILE);
     let mut t_bytes = fs::read(&t_mem).unwrap();
@@ -1710,7 +1710,7 @@ fn assert_b6_template_permissions_and_swap_cases(root: &Path) {
     fs::write(&t_mem, &t_bytes).unwrap();
     fs::set_permissions(&t_mem, fs::Permissions::from_mode(0o400)).unwrap();
     fs::set_permissions(&tampered.dir, fs::Permissions::from_mode(0o500)).unwrap();
-    let old_dir = root.join("old-bundle");
+    let old_dir = active_parent.join("old-bundle");
     fs::rename(&swappable.dir, &old_dir).unwrap();
     fs::rename(&tampered.dir, &swappable.dir).unwrap();
     assert!(

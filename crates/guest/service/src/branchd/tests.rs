@@ -470,14 +470,56 @@ async fn branchd_sdk_251_files_and_proc_root() {
     let server = BranchdServer::start(test_daemon_config(sock.clone())).unwrap();
     let mut client = ControlClient::connect(&sock).await.unwrap();
 
-    let proc_root = std::path::PathBuf::from(format!("/proc/{}/root", std::process::id()));
+    // B5: /proc/<self>/root and /proc/1/root must be rejected fail-closed.
+    let self_proc_root = std::path::PathBuf::from(format!("/proc/{}/root", std::process::id()));
+    assert!(
+        client
+            .register_branch(RegisterBranchRequest {
+                branch_id: "branch-self-proc-root".into(),
+                port: 0,
+                bind_host: None,
+                root_path: self_proc_root,
+                keeper_pid: None,
+                cgroup_path: None,
+                auth_token: "sdk-251-token".into(),
+                default_user: Some("root".into()),
+                default_workdir: None,
+                env_vars: None,
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .register_branch(RegisterBranchRequest {
+                branch_id: "branch-init-proc-root".into(),
+                port: 0,
+                bind_host: None,
+                root_path: std::path::PathBuf::from("/proc/1/root"),
+                keeper_pid: Some(1),
+                cgroup_path: None,
+                auth_token: "sdk-251-token".into(),
+                default_user: Some("root".into()),
+                default_workdir: None,
+                env_vars: None,
+            })
+            .await
+            .is_err()
+    );
+
+    let mut keeper = std::process::Command::new("sleep")
+        .arg("30")
+        .spawn()
+        .unwrap();
+    let keeper_pid = keeper.id();
+    let proc_root = std::path::PathBuf::from(format!("/proc/{keeper_pid}/root"));
     let branch = client
         .register_branch(RegisterBranchRequest {
             branch_id: "branch-proc-root".into(),
             port: 0,
             bind_host: None,
             root_path: proc_root.clone(),
-            keeper_pid: None,
+            keeper_pid: Some(keeper_pid),
             cgroup_path: None,
             auth_token: "sdk-251-token".into(),
             default_user: Some("root".into()),
@@ -544,6 +586,8 @@ async fn branchd_sdk_251_files_and_proc_root() {
     assert_eq!(status, 200);
     let stat_val: serde_json::Value = serde_json::from_slice(&stat_body).unwrap();
     assert_eq!(stat_val["entry"]["path"], target_str);
+    let _ = keeper.kill();
+    let _ = keeper.wait();
     server.shutdown().await;
 }
 
