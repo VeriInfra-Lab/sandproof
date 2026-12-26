@@ -13,9 +13,30 @@ theorem decide_renewal_checkpoint_route_exact_ok :
     DecideRenewalCheckpointRouteExact := by
   intro is_renew matching_unfenced_routes checkpoint_is_fenced
   refine ⟨?_, ?_, ?_⟩
-  · intro hNotRenew
-    subst hNotRenew
-    simp [decide_renewal_checkpoint_route]
+  · constructor
+    · intro hOrd
+      unfold decide_renewal_checkpoint_route at hOrd
+      cases is_renew
+      · exact Or.inl rfl
+      · simp only [↓reduceIte] at hOrd
+        by_cases hGe : matching_unfenced_routes >= 2#u64
+        · simp [hGe] at hOrd
+        · rw [if_neg hGe] at hOrd
+          by_cases hEq : matching_unfenced_routes = 1#u64
+          · simp [hEq] at hOrd
+          · rw [if_neg hEq] at hOrd
+            cases checkpoint_is_fenced
+            · exact Or.inr ⟨by scalar_tac, rfl⟩
+            · simp at hOrd
+    · rintro (hNotRenew | ⟨hZero, hUnfenced⟩)
+      · subst hNotRenew
+        simp [decide_renewal_checkpoint_route]
+      · cases is_renew
+        · simp [decide_renewal_checkpoint_route]
+        · subst hUnfenced
+          have hNotGe : ¬(matching_unfenced_routes >= 2#u64) := by scalar_tac
+          have hNotOne : ¬(matching_unfenced_routes = 1#u64) := by scalar_tac
+          simp [decide_renewal_checkpoint_route, hNotGe, hNotOne]
   · constructor
     · intro hSel
       unfold decide_renewal_checkpoint_route at hSel
@@ -129,6 +150,89 @@ theorem decide_create_observation_readiness_fail_closed_ok :
         · cases matches_current
           · simp at hEq
           · rcases hNonRef with rfl | rfl | rfl | rfl | rfl <;> simp at hEq
+  · constructor
+    · intro hFail
+      unfold decide_create_observation_readiness at hFail
+      by_cases hLt : after_ms < before_ms
+      · scalar_tac
+      · rw [if_neg hLt] at hFail
+        cases deadline_ok
+        · simp at hFail
+        · cases matches_request <;> cases matches_current <;> cases readiness <;> simp at hFail
+    · intro hLt
+      have hLt' : after_ms < before_ms := by scalar_tac
+      simp [decide_create_observation_readiness, hLt']
+  · constructor
+    · intro hTo
+      unfold decide_create_observation_readiness at hTo
+      by_cases hLt : after_ms < before_ms
+      · simp [hLt] at hTo
+      · rw [if_neg hLt] at hTo
+        cases deadline_ok
+        · exact ⟨by scalar_tac, rfl⟩
+        · cases matches_request <;> cases matches_current <;> cases readiness <;> simp at hTo
+    · rintro ⟨hLe, hDead⟩
+      subst hDead
+      have hNotLt : ¬(after_ms < before_ms) := by scalar_tac
+      simp [decide_create_observation_readiness, hNotLt]
+  · constructor
+    · intro hSup
+      unfold decide_create_observation_readiness at hSup
+      by_cases hLt : after_ms < before_ms
+      · simp [hLt] at hSup
+      · rw [if_neg hLt] at hSup
+        cases deadline_ok
+        · simp at hSup
+        · cases matches_request
+          · exact ⟨by scalar_tac, rfl, Or.inl rfl⟩
+          · cases matches_current
+            · exact ⟨by scalar_tac, rfl, Or.inr rfl⟩
+            · cases readiness <;> simp at hSup
+    · rintro ⟨hLe, hDead, hMis⟩
+      subst hDead
+      have hNotLt : ¬(after_ms < before_ms) := by scalar_tac
+      rcases hMis with hReq | hCur
+      · subst hReq; simp [decide_create_observation_readiness, hNotLt]
+      · subst hCur; cases matches_request <;> simp [decide_create_observation_readiness, hNotLt]
+  · constructor
+    · intro hPend
+      unfold decide_create_observation_readiness at hPend
+      by_cases hLt : after_ms < before_ms
+      · simp [hLt] at hPend
+      · rw [if_neg hLt] at hPend
+        cases deadline_ok
+        · simp at hPend
+        · cases matches_request
+          · simp at hPend
+          · cases matches_current
+            · simp at hPend
+            · cases readiness <;> simp at hPend
+              exact ⟨by scalar_tac, rfl, rfl, rfl, rfl⟩
+    · rintro ⟨hLe, hDead, hReq, hCur, hPend⟩
+      subst hDead hReq hCur hPend
+      have hNotLt : ¬(after_ms < before_ms) := by scalar_tac
+      simp [decide_create_observation_readiness, hNotLt]
+  · constructor
+    · intro hBusy
+      unfold decide_create_observation_readiness at hBusy
+      by_cases hLt : after_ms < before_ms
+      · simp [hLt] at hBusy
+      · rw [if_neg hLt] at hBusy
+        cases deadline_ok
+        · simp at hBusy
+        · cases matches_request
+          · simp at hBusy
+          · cases matches_current
+            · simp at hBusy
+            · cases readiness <;> simp at hBusy
+              · exact ⟨by scalar_tac, rfl, rfl, rfl, Or.inl rfl⟩
+              · exact ⟨by scalar_tac, rfl, rfl, rfl, Or.inr (Or.inl rfl)⟩
+              · exact ⟨by scalar_tac, rfl, rfl, rfl, Or.inr (Or.inr rfl)⟩
+    · rintro ⟨hLe, hDead, hReq, hCur, hKind⟩
+      subst hDead hReq hCur
+      have hNotLt : ¬(after_ms < before_ms) := by scalar_tac
+      rcases hKind with rfl | rfl | rfl <;>
+        simp [decide_create_observation_readiness, hNotLt]
 
 @[qedup.proof of := DecideCreateObservationFinalizeIff]
 theorem decide_create_observation_finalize_iff_ok :
@@ -172,6 +276,79 @@ theorem decide_create_observation_finalize_iff_ok :
       simp [decide_create_observation_finalize]
     · subst hRoute
       cases checkpoint_snapshot_present <;> simp [decide_create_observation_finalize]
+  · constructor
+    · intro hSup
+      unfold decide_create_observation_finalize at hSup
+      cases checkpoint_required
+      · cases policy_healthy
+        · simp at hSup
+        · by_cases hExp : after_ms >= end_at_ms <;> simp [hExp] at hSup
+      · cases checkpoint_snapshot_present
+        · exact ⟨rfl, Or.inl rfl⟩
+        · cases checkpoint_route_matches
+          · exact ⟨rfl, Or.inr rfl⟩
+          · cases checkpoint_deadline_ok
+            · simp at hSup
+            · cases policy_healthy
+              · simp at hSup
+              · by_cases hExp : after_ms >= end_at_ms <;> simp [hExp] at hSup
+    · rintro ⟨hReq, hBad⟩
+      subst hReq
+      rcases hBad with hSnap | hRoute
+      · subst hSnap; simp [decide_create_observation_finalize]
+      · subst hRoute; cases checkpoint_snapshot_present <;> simp [decide_create_observation_finalize]
+  · constructor
+    · intro hTo
+      unfold decide_create_observation_finalize at hTo
+      cases checkpoint_required
+      · cases policy_healthy
+        · simp at hTo
+        · by_cases hExp : after_ms >= end_at_ms <;> simp [hExp] at hTo
+      · cases checkpoint_snapshot_present
+        · simp at hTo
+        · cases checkpoint_route_matches
+          · simp at hTo
+          · cases checkpoint_deadline_ok
+            · exact ⟨rfl, rfl, rfl, rfl⟩
+            · cases policy_healthy
+              · simp at hTo
+              · by_cases hExp : after_ms >= end_at_ms <;> simp [hExp] at hTo
+    · rintro ⟨hReq, hSnap, hRoute, hDead⟩
+      subst hReq hSnap hRoute hDead
+      simp [decide_create_observation_finalize]
+  · constructor
+    · intro hBusy
+      unfold decide_create_observation_finalize at hBusy
+      cases checkpoint_required
+      · cases policy_healthy
+        · exact ⟨Or.inl rfl, Or.inl rfl⟩
+        · by_cases hExp : after_ms >= end_at_ms
+          · exact ⟨Or.inl rfl, Or.inr (by scalar_tac)⟩
+          · simp [hExp] at hBusy
+      · cases checkpoint_snapshot_present
+        · simp at hBusy
+        · cases checkpoint_route_matches
+          · simp at hBusy
+          · cases checkpoint_deadline_ok
+            · simp at hBusy
+            · cases policy_healthy
+              · exact ⟨Or.inr ⟨rfl, rfl, rfl⟩, Or.inl rfl⟩
+              · by_cases hExp : after_ms >= end_at_ms
+                · exact ⟨Or.inr ⟨rfl, rfl, rfl⟩, Or.inr (by scalar_tac)⟩
+                · simp [hExp] at hBusy
+    · rintro ⟨hCp, hFail⟩
+      rcases hCp with hNoCp | ⟨hSnap, hRoute, hDead⟩
+      · subst hNoCp
+        rcases hFail with hPol | hExp
+        · subst hPol; simp [decide_create_observation_finalize]
+        · have hExp' : after_ms >= end_at_ms := by scalar_tac
+          cases policy_healthy <;> simp [decide_create_observation_finalize, hExp']
+      · subst hSnap hRoute hDead
+        rcases hFail with hPol | hExp
+        · subst hPol; cases checkpoint_required <;> simp [decide_create_observation_finalize]
+        · have hExp' : after_ms >= end_at_ms := by scalar_tac
+          cases checkpoint_required <;> cases policy_healthy <;>
+            simp [decide_create_observation_finalize, hExp']
 
 @[qedup.proof of := DecideUnloadAdmissionGuards]
 theorem decide_unload_admission_guards_ok :
@@ -319,6 +496,16 @@ theorem decide_reconcile_unload_observation_iff_ok :
         cases has_continued <;> simp [decide_reconcile_unload_observation]
       · subst hCont
         cases has_unloaded <;> simp [decide_reconcile_unload_observation]
+  · constructor
+    · intro h
+      cases host_ok <;> cases matches_request <;> cases has_unloaded <;>
+        cases has_continued <;> cases deadline_ok <;>
+        simp [decide_reconcile_unload_observation] at h ⊢
+    · rintro (hHost | hMatch | ⟨hNoUnl, hNoCont⟩)
+      · subst hHost; simp [decide_reconcile_unload_observation]
+      · subst hMatch; cases host_ok <;> simp [decide_reconcile_unload_observation]
+      · subst hNoUnl hNoCont
+        cases host_ok <;> cases matches_request <;> simp [decide_reconcile_unload_observation]
 
 @[qedup.proof of := DecideReconcileTerminalObservationIff]
 theorem decide_reconcile_terminal_observation_iff_ok :
@@ -332,11 +519,24 @@ theorem decide_reconcile_terminal_observation_iff_ok :
     subst h1 h2 h3
     simp [decide_reconcile_terminal_observation]
 
+@[qedup.proof of := DecideReconcileTerminalObservationNotReadyIff]
+theorem decide_reconcile_terminal_observation_not_ready_iff_ok :
+    DecideReconcileTerminalObservationNotReadyIff := by
+  intro host_ok matches_request is_cleaned
+  constructor
+  · intro h
+    cases host_ok <;> cases matches_request <;> cases is_cleaned <;>
+      simp [decide_reconcile_terminal_observation] at h ⊢
+  · rintro (h1 | h2 | h3)
+    · subst h1; simp [decide_reconcile_terminal_observation]
+    · subst h2; cases host_ok <;> simp [decide_reconcile_terminal_observation]
+    · subst h3; cases host_ok <;> cases matches_request <;> simp [decide_reconcile_terminal_observation]
+
 @[qedup.proof of := DecideReconcileTerminalConfirmIff]
 theorem decide_reconcile_terminal_confirm_iff_ok :
     DecideReconcileTerminalConfirmIff := by
   intro observe_saved host_confirm_ok host_confirm_matches confirm_saved
-  constructor
+  refine ⟨?_, ?_, ?_, ?_⟩
   · constructor
     · intro h
       cases observe_saved <;> cases host_confirm_ok <;>
@@ -348,6 +548,28 @@ theorem decide_reconcile_terminal_confirm_iff_ok :
   · intro hFatal
     subst hFatal
     simp [decide_reconcile_terminal_confirm]
+  · constructor
+    · intro h
+      cases observe_saved <;> cases host_confirm_ok <;>
+        cases host_confirm_matches <;> cases confirm_saved <;>
+        simp [decide_reconcile_terminal_confirm] at h ⊢
+    · rintro (h1 | ⟨h1, h2, h3, h4⟩)
+      · subst h1; simp [decide_reconcile_terminal_confirm]
+      · subst h1 h2 h3 h4; simp [decide_reconcile_terminal_confirm]
+  · constructor
+    · intro h
+      cases observe_saved <;> cases host_confirm_ok <;>
+        cases host_confirm_matches <;> cases confirm_saved <;>
+        simp [decide_reconcile_terminal_confirm] at h ⊢
+    · rintro (h1 | ⟨h1, hRest⟩)
+      · subst h1; simp [decide_reconcile_terminal_confirm]
+      · subst h1
+        rcases hRest with h2 | h3 | h4
+        · subst h2; simp [decide_reconcile_terminal_confirm]
+        · subst h3; cases host_confirm_ok <;> simp [decide_reconcile_terminal_confirm]
+        · subst h4
+          cases host_confirm_ok <;> cases host_confirm_matches <;>
+            simp [decide_reconcile_terminal_confirm]
 
 @[qedup.proof of := DecideWaitRunningStepIff]
 theorem decide_wait_running_step_iff_ok :
@@ -426,12 +648,46 @@ theorem decide_wait_running_step_iff_ok :
       subst h1 h2 h3 h4 h5 h7
       have hLt' : now_ms < end_at_ms := by scalar_tac
       simp [decide_wait_running_step, hLt']
+  · constructor
+    · intro hRetry
+      unfold decide_wait_running_step at hRetry
+      cases intent_matches
+      · simp at hRetry
+      · cases is_terminating
+        · cases observed
+          · exact ⟨rfl, rfl, Or.inl rfl⟩
+          · cases phase <;> simp only [bind_tc_ok] at hRetry
+            · exact ⟨rfl, rfl, Or.inr (Or.inl (by intro h; cases h))⟩
+            · cases has_running_facts
+              · simp at hRetry
+              · by_cases hLt : now_ms < end_at_ms
+                · cases post_deadline_ok <;> simp [hLt] at hRetry
+                · exact ⟨rfl, rfl, Or.inr (Or.inr ⟨rfl, by scalar_tac⟩)⟩
+            · exact ⟨rfl, rfl, Or.inr (Or.inl (by intro h; cases h))⟩
+            · exact ⟨rfl, rfl, Or.inr (Or.inl (by intro h; cases h))⟩
+        · simp at hRetry
+    · rintro ⟨h1, h2, hCond⟩
+      subst h1 h2
+      rcases hCond with hNotObs | hNotRun | ⟨hFacts, hGe⟩
+      · subst hNotObs; simp [decide_wait_running_step]
+      · cases observed
+        · simp [decide_wait_running_step]
+        · cases phase
+          · simp [decide_wait_running_step]
+          · exact False.elim (hNotRun rfl)
+          · simp [decide_wait_running_step]
+          · simp [decide_wait_running_step]
+      · subst hFacts
+        have hNotLt : ¬(now_ms < end_at_ms) := by scalar_tac
+        cases observed
+        · simp [decide_wait_running_step]
+        · cases phase <;> simp [decide_wait_running_step, hNotLt]
 
 @[qedup.proof of := DecideWaitTerminalAbsentIff]
 theorem decide_wait_terminal_absent_iff_ok :
     DecideWaitTerminalAbsentIff := by
   intro last_retired_present last_retired_cleaned last_retired_matches deadline_ok
-  constructor
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · constructor
     · intro h
       cases last_retired_present <;> cases last_retired_cleaned <;>
@@ -443,13 +699,38 @@ theorem decide_wait_terminal_absent_iff_ok :
   · intro hDead
     subst hDead
     simp [decide_wait_terminal_absent]
+  · constructor
+    · intro h
+      cases last_retired_present <;> cases last_retired_cleaned <;>
+        cases last_retired_matches <;> cases deadline_ok <;>
+        simp [decide_wait_terminal_absent] at h ⊢
+    · intro hDead
+      subst hDead
+      simp [decide_wait_terminal_absent]
+  · constructor
+    · intro h
+      cases last_retired_present <;> cases last_retired_cleaned <;>
+        cases last_retired_matches <;> cases deadline_ok <;>
+        simp [decide_wait_terminal_absent] at h ⊢
+    · rintro ⟨hDead, hBad⟩
+      subst hDead
+      rcases hBad with h1 | h2 | h3
+      · subst h1; simp [decide_wait_terminal_absent]
+      · subst h2; cases last_retired_present <;> simp [decide_wait_terminal_absent]
+      · subst h3
+        cases last_retired_present <;> cases last_retired_cleaned <;>
+          simp [decide_wait_terminal_absent]
+  · intro hRetry
+    cases last_retired_present <;> cases last_retired_cleaned <;>
+      cases last_retired_matches <;> cases deadline_ok <;>
+      simp [decide_wait_terminal_absent] at hRetry
 
 @[qedup.proof of := DecideWaitTerminalPresentIff]
 theorem decide_wait_terminal_present_iff_ok :
     DecideWaitTerminalPresentIff := by
   intro has_current_op intent_matches has_terminal terminal_cleaned
     terminal_matches deadline_ok
-  constructor
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · constructor
     · intro h
       cases has_current_op <;> cases intent_matches <;> cases has_terminal <;>
@@ -464,5 +745,34 @@ theorem decide_wait_terminal_present_iff_ok :
       simp [decide_wait_terminal_present]
     · subst hMis
       cases has_current_op <;> simp [decide_wait_terminal_present]
+  · constructor
+    · intro h
+      cases has_current_op <;> cases intent_matches <;> cases has_terminal <;>
+        cases terminal_cleaned <;> cases terminal_matches <;> cases deadline_ok <;>
+        simp [decide_wait_terminal_present] at h ⊢
+    · rintro (hNoOp | hMis)
+      · subst hNoOp; simp [decide_wait_terminal_present]
+      · subst hMis; cases has_current_op <;> simp [decide_wait_terminal_present]
+  · constructor
+    · intro h
+      cases has_current_op <;> cases intent_matches <;> cases has_terminal <;>
+        cases terminal_cleaned <;> cases terminal_matches <;> cases deadline_ok <;>
+        simp [decide_wait_terminal_present] at h ⊢
+    · rintro ⟨h1, h2, h3, h4, h5, h6⟩
+      subst h1 h2 h3 h4 h5 h6
+      simp [decide_wait_terminal_present]
+  · constructor
+    · intro h
+      cases has_current_op <;> cases intent_matches <;> cases has_terminal <;>
+        cases terminal_cleaned <;> cases terminal_matches <;> cases deadline_ok <;>
+        simp [decide_wait_terminal_present] at h ⊢
+    · rintro ⟨h1, h2, hBad⟩
+      subst h1 h2
+      rcases hBad with h3 | h4 | h5
+      · subst h3; simp [decide_wait_terminal_present]
+      · subst h4; cases has_terminal <;> simp [decide_wait_terminal_present]
+      · subst h5
+        cases has_terminal <;> cases terminal_cleaned <;>
+          simp [decide_wait_terminal_present]
 
 end Proofs.Units.CenterService.LifecycleDispatch

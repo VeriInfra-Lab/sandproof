@@ -6,7 +6,19 @@ use super::{
 use crate::{physical_storage::PhysicalTemplateCache, templates::ComputeLimits};
 use sandproof_protocol::internal::NodeIdentity;
 use sandproof_protocol::internal::lifecycle::Resources;
-use sandproof_protocol::numeric::available_resource;
+
+/// Bound a reported resource component by its global limit and retained usage,
+/// clamping already-saturated usage to zero. Pure helper extracted for Lean 4
+/// verification alongside `decide_lifecycle_capacity_slots`.
+#[must_use]
+pub(crate) fn available_resource(global_limit: u64, used: u64, host_available: u64) -> u64 {
+    let remaining = global_limit.saturating_sub(used);
+    if remaining < host_available {
+        remaining
+    } else {
+        host_available
+    }
+}
 
 impl<H: ControllerHost> ControllerApplication<H> {
     /// Original profile/lease and one download's headroom before managed cache I/O.
@@ -211,5 +223,44 @@ impl<H: ControllerHost> ControllerApplication<H> {
             .map_err(|_| JournalError::ControllerBusy)?
             .journal
             .check_lifecycle_source_observations(expected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::available_resource;
+
+    #[test]
+    fn available_resource_clamps_under_at_and_over_limit() {
+        // Under-limit with host_available >= remaining -> remaining
+        assert_eq!(available_resource(10, 4, 8), 6);
+        assert_eq!(available_resource(10, 4, 6), 6);
+
+        // Under-limit with host_available < remaining -> host_available
+        assert_eq!(available_resource(10, 4, 3), 3);
+        assert_eq!(available_resource(10, 4, 0), 0);
+
+        // At-limit -> 0 regardless of host_available
+        assert_eq!(available_resource(10, 10, 5), 0);
+        assert_eq!(available_resource(0, 0, 1), 0);
+
+        // Over-limit -> saturates at 0, never underflows
+        assert_eq!(available_resource(10, 11, 5), 0);
+        assert_eq!(available_resource(0, u64::MAX, u64::MAX), 0);
+    }
+
+    #[test]
+    fn available_resource_matches_protocol_numeric_helper() {
+        let edges = [0, 1, 2, 7, 1024, u64::MAX - 1, u64::MAX];
+        for limit in edges {
+            for used in edges {
+                for avail in edges {
+                    assert_eq!(
+                        available_resource(limit, used, avail),
+                        sandproof_protocol::numeric::available_resource(limit, used, avail)
+                    );
+                }
+            }
+        }
     }
 }

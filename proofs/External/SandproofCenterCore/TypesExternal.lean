@@ -54,7 +54,7 @@ structure sandproof_protocol.lifecycle.identity.IncarnationId where
 
 @[rust_type "sandproof_protocol::lifecycle::digest::ContentDigest"]
 structure sandproof_protocol.lifecycle.digest.ContentDigest where
-  val : String
+  val : Aeneas.Std.Array Std.U8 32#usize
   deriving DecidableEq
 
 @[rust_type "sandproof_protocol::lifecycle::identity::RequestSequence"]

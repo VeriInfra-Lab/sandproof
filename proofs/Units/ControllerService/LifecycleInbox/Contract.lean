@@ -23,6 +23,7 @@ open Extracted.SandproofControllerService.controller.lifecycle_inbox.readiness.s
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.access
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.audit
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.pending
+open Extracted.SandproofControllerService.application.coordinator.internal_health
 
 /-- Exact bidirectional characterization of `config_bounds_valid`: deployment and host epoch
 validity hold, all session/operation/byte bounds are within limits, and `config_required_bytes`
@@ -371,5 +372,18 @@ def UnloadCompletedLocallyIff : Prop :=
        all_slots_reclaimed = true ∧
        workflow_complete = true ∧
        has_non_free_host_slot = false)
+
+/-- Exact bidirectional characterization of `available_resource`: bounds a reported resource
+component by its remaining global limit (`limit - used`, saturating at `0`) and the
+host-observed availability `avail`, yielding `min (limit.val - used.val) avail.val`. -/
+@[qedup.spec id := "available_resource_exact", root := "sandproof_controller_service::application::coordinator::internal_health::available_resource"]
+def AvailableResourceExact : Prop :=
+  ∀ (limit used avail : Std.U64),
+    (∃ r : Std.U64,
+      available_resource limit used avail = ok r ∧
+      r.val = min (limit.val - used.val) avail.val) ∧
+    (∀ (r : Std.U64),
+      available_resource limit used avail = ok r ↔
+        r.val = min (limit.val - used.val) avail.val)
 
 end Proofs.Units.ControllerService.LifecycleInbox

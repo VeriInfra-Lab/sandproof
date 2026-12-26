@@ -248,25 +248,36 @@ fn file_length_into(
     running_total: u64,
 ) -> Result<u64, ManifestError> {
     let (shape, expected_drive_matches, expected_path) = match &file.kind {
-        SnapshotFileKind::State {} => (SnapshotFileShape::State, true, "state.bin".to_owned()),
-        SnapshotFileKind::Memory {} => (SnapshotFileShape::Memory, true, "memory.bin".to_owned()),
+        SnapshotFileKind::State {} => (
+            SnapshotFileShape::State,
+            false,
+            Some("state.bin".to_owned()),
+        ),
+        SnapshotFileKind::Memory {} => (
+            SnapshotFileShape::Memory,
+            false,
+            Some("memory.bin".to_owned()),
+        ),
         SnapshotFileKind::Disk { drive_id } => {
-            if index < 2 {
-                return Err(ManifestError::FileSetMismatch);
-            }
-            let drive = &profile.writable_drives[index - 2];
-            if *drive_id != drive.drive_id {
-                return Err(ManifestError::FileSetMismatch);
-            }
-            let path = disk_bundle_path(index - 2).ok_or(ManifestError::FileSetMismatch)?;
-            (SnapshotFileShape::Disk, true, path)
+            let expected_drive_matches = index >= 2
+                && profile
+                    .writable_drives
+                    .get(index - 2)
+                    .is_some_and(|d| d.drive_id == *drive_id);
+            let expected_path = index.checked_sub(2).and_then(disk_bundle_path);
+            (
+                SnapshotFileShape::Disk,
+                expected_drive_matches,
+                expected_path,
+            )
         }
     };
+    let path_matches = expected_path.is_some_and(|expected| file.relative_path == expected);
     check_snapshot_file_entry(
         shape,
         index,
         expected_drive_matches,
-        file.relative_path == expected_path,
+        path_matches,
         file.length,
         running_total,
     )
@@ -310,5 +321,57 @@ impl SnapshotManifest {
             index += 1;
         }
         total
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::ContentDigest;
+
+    #[test]
+    fn file_length_into_delegates_drive_and_bounds_checks_without_panic() {
+        let digest = ContentDigest::from_sha256([1; 32]);
+        let drive_id = ResourceId::try_from("rootfs").unwrap();
+        let profile = VmCompatibility {
+            snapshot_format: 1,
+            tool: digest,
+            cpu: digest,
+            devices: digest,
+            image_configuration: digest,
+            writable_drives: vec![WritableDrive {
+                drive_id: drive_id.clone(),
+                jail_relative_path: "rootfs.ext4".into(),
+            }],
+        };
+        let disk_file = SnapshotFile {
+            kind: SnapshotFileKind::Disk { drive_id },
+            relative_path: "disk-0.img".into(),
+            length: 42,
+            digest,
+        };
+        // Disk at index < 2 or out-of-range index must reject via check_snapshot_file_entry without panicking.
+        assert_eq!(
+            file_length_into(&disk_file, 0, &profile, 0),
+            Err(ManifestError::FileSetMismatch)
+        );
+        assert_eq!(
+            file_length_into(&disk_file, 3, &profile, 0),
+            Err(ManifestError::FileSetMismatch)
+        );
+        assert_eq!(file_length_into(&disk_file, 2, &profile, 0), Ok(42));
+
+        let wrong_drive = SnapshotFile {
+            kind: SnapshotFileKind::Disk {
+                drive_id: ResourceId::try_from("other").unwrap(),
+            },
+            relative_path: "disk-0.img".into(),
+            length: 42,
+            digest,
+        };
+        assert_eq!(
+            file_length_into(&wrong_drive, 2, &profile, 0),
+            Err(ManifestError::FileSetMismatch)
+        );
     }
 }

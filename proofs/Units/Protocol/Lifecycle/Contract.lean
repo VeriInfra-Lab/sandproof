@@ -49,27 +49,56 @@ def ExpectedAcceptedVersionSpec : Prop :=
       next.val = v.val + 1 ∧
       0 < next.val)
 
-/-- `validate_lifecycle_request_fields` enforces protocol version (`PROTOCOL_VERSION`), node and
-deployment bindings in exact error precedence order, and accepts `Ok ()` iff all expectation and
-operation-shape invariants (`Create` ↔ `Absent` with valid parameters; non-`Create` ↔ `Version v`
-with `v ≥ 1`; `Resume` requires `target_incarnation > source_incarnation`) hold. -/
+/-- `validate_lifecycle_request_fields` enforces protocol version (`PROTOCOL_VERSION`), node,
+deployment, expectation, and operation-shape invariants in exact error precedence order across
+all 6 `ValidationError` arms and `Ok ()`. -/
 @[qedup.spec id := "validate_lifecycle_request_guards", root := "sandproof_protocol::lifecycle::request::validate_lifecycle_request_fields"]
 def ValidateLifecycleRequestGuards : Prop :=
   (∀ (fields : lifecycle.request.RequestValidationFields),
-    fields.protocol_version ≠ lifecycle.PROTOCOL_VERSION →
     lifecycle.request.validate_lifecycle_request_fields fields =
-      ok (core.result.Result.Err lifecycle.request.ValidationError.UnsupportedVersion)) ∧
+      ok (core.result.Result.Err lifecycle.request.ValidationError.UnsupportedVersion) ↔
+    fields.protocol_version ≠ lifecycle.PROTOCOL_VERSION) ∧
   (∀ (fields : lifecycle.request.RequestValidationFields),
-    fields.protocol_version = lifecycle.PROTOCOL_VERSION →
-    fields.node_matches = false →
     lifecycle.request.validate_lifecycle_request_fields fields =
-      ok (core.result.Result.Err lifecycle.request.ValidationError.ForeignNode)) ∧
+      ok (core.result.Result.Err lifecycle.request.ValidationError.ForeignNode) ↔
+    (fields.protocol_version = lifecycle.PROTOCOL_VERSION ∧
+     fields.node_matches = false)) ∧
   (∀ (fields : lifecycle.request.RequestValidationFields),
-    fields.protocol_version = lifecycle.PROTOCOL_VERSION →
-    fields.node_matches = true →
-    fields.key_deployment_matches_node = false →
     lifecycle.request.validate_lifecycle_request_fields fields =
-      ok (core.result.Result.Err lifecycle.request.ValidationError.ForeignDeployment)) ∧
+      ok (core.result.Result.Err lifecycle.request.ValidationError.ForeignDeployment) ↔
+    (fields.protocol_version = lifecycle.PROTOCOL_VERSION ∧
+     fields.node_matches = true ∧
+     fields.key_deployment_matches_node = false)) ∧
+  (∀ (fields : lifecycle.request.RequestValidationFields),
+    lifecycle.request.validate_lifecycle_request_fields fields =
+      ok (core.result.Result.Err lifecycle.request.ValidationError.InvalidExpectation) ↔
+    (fields.protocol_version = lifecycle.PROTOCOL_VERSION ∧
+     fields.node_matches = true ∧
+     fields.key_deployment_matches_node = true ∧
+     ¬((fields.op_kind = lifecycle.request.LifecycleOperationKind.Create ∧
+        fields.expected = lifecycle.identity.ExpectedSession.Absent) ∨
+       (fields.op_kind ≠ lifecycle.request.LifecycleOperationKind.Create ∧
+        ∃ v : Std.U64,
+          fields.expected = lifecycle.identity.ExpectedSession.Version v ∧ 1 ≤ v.val)))) ∧
+  (∀ (fields : lifecycle.request.RequestValidationFields),
+    lifecycle.request.validate_lifecycle_request_fields fields =
+      ok (core.result.Result.Err lifecycle.request.ValidationError.InvalidCreate) ↔
+    (fields.protocol_version = lifecycle.PROTOCOL_VERSION ∧
+     fields.node_matches = true ∧
+     fields.key_deployment_matches_node = true ∧
+     fields.op_kind = lifecycle.request.LifecycleOperationKind.Create ∧
+     fields.expected = lifecycle.identity.ExpectedSession.Absent ∧
+     fields.create_valid = false)) ∧
+  (∀ (fields : lifecycle.request.RequestValidationFields),
+    lifecycle.request.validate_lifecycle_request_fields fields =
+      ok (core.result.Result.Err lifecycle.request.ValidationError.InvalidIncarnation) ↔
+    (fields.protocol_version = lifecycle.PROTOCOL_VERSION ∧
+     fields.node_matches = true ∧
+     fields.key_deployment_matches_node = true ∧
+     fields.op_kind = lifecycle.request.LifecycleOperationKind.Resume ∧
+     (∃ v : Std.U64,
+       fields.expected = lifecycle.identity.ExpectedSession.Version v ∧ 1 ≤ v.val) ∧
+     fields.target_incarnation.val ≤ fields.source_incarnation.val)) ∧
   (∀ (fields : lifecycle.request.RequestValidationFields),
     lifecycle.request.validate_lifecycle_request_fields fields = ok (core.result.Result.Ok ()) ↔
       (fields.protocol_version = lifecycle.PROTOCOL_VERSION ∧
@@ -85,25 +114,58 @@ def ValidateLifecycleRequestGuards : Prop :=
            fields.source_incarnation.val < fields.target_incarnation.val)))))
 
 /-- `validate_accepted_intent_fields` enforces center, deployment, request validation, retention
-slot (`1..=4096`), and non-wrapping `accepted_version` progression in exact error order. -/
+slot (`1..=4096`), and non-wrapping `accepted_version` progression in exact error order across all
+5 `AcceptedIntentError` arms and `Ok ()`. -/
 @[qedup.spec id := "validate_accepted_intent_guards", root := "sandproof_protocol::lifecycle::authority::validate_accepted_intent_fields"]
 def ValidateAcceptedIntentGuards : Prop :=
   (∀ (center_matches center_dep_ok : Bool) (req : lifecycle.request.RequestValidationFields)
     (ret : lifecycle.identity.RetentionBinding) (ver : Std.U64),
-    center_matches = false →
     lifecycle.authority.validate_accepted_intent_fields
       center_matches center_dep_ok req ret ver =
-      ok (core.result.Result.Err lifecycle.authority.AcceptedIntentError.ForeignCenter)) ∧
-  (∀ (center_dep_ok : Bool) (req : lifecycle.request.RequestValidationFields)
+      ok (core.result.Result.Err lifecycle.authority.AcceptedIntentError.ForeignCenter) ↔
+    center_matches = false) ∧
+  (∀ (center_matches center_dep_ok : Bool) (req : lifecycle.request.RequestValidationFields)
     (ret : lifecycle.identity.RetentionBinding) (ver : Std.U64),
-    center_dep_ok = false →
-    lifecycle.authority.validate_accepted_intent_fields true center_dep_ok req ret ver =
-      ok (core.result.Result.Err lifecycle.authority.AcceptedIntentError.ForeignDeployment)) ∧
-  (∀ (req : lifecycle.request.RequestValidationFields)
+    lifecycle.authority.validate_accepted_intent_fields
+      center_matches center_dep_ok req ret ver =
+      ok (core.result.Result.Err lifecycle.authority.AcceptedIntentError.ForeignDeployment) ↔
+    (center_matches = true ∧ center_dep_ok = false)) ∧
+  (∀ (center_matches center_dep_ok : Bool) (req : lifecycle.request.RequestValidationFields)
+    (ret : lifecycle.identity.RetentionBinding) (ver : Std.U64)
+    (e : lifecycle.request.ValidationError),
+    lifecycle.authority.validate_accepted_intent_fields
+      center_matches center_dep_ok req ret ver =
+      ok (core.result.Result.Err (lifecycle.authority.AcceptedIntentError.Request e)) ↔
+    (center_matches = true ∧
+     center_dep_ok = true ∧
+     lifecycle.request.validate_lifecycle_request_fields req = ok (core.result.Result.Err e))) ∧
+  (∀ (center_matches center_dep_ok : Bool) (req : lifecycle.request.RequestValidationFields)
     (ret : lifecycle.identity.RetentionBinding) (ver : Std.U64),
-    lifecycle.authority.validate_accepted_intent_fields true true req ret ver =
-      ok (core.result.Result.Ok ()) ↔
-      (lifecycle.request.validate_lifecycle_request_fields req = ok (core.result.Result.Ok ()) ∧
+    lifecycle.authority.validate_accepted_intent_fields
+      center_matches center_dep_ok req ret ver =
+      ok (core.result.Result.Err lifecycle.authority.AcceptedIntentError.InvalidRetention) ↔
+    (center_matches = true ∧
+     center_dep_ok = true ∧
+     lifecycle.request.validate_lifecycle_request_fields req = ok (core.result.Result.Ok ()) ∧
+     (ret.slot.val = 0 ∨ 4096 < ret.slot.val))) ∧
+  (∀ (center_matches center_dep_ok : Bool) (req : lifecycle.request.RequestValidationFields)
+    (ret : lifecycle.identity.RetentionBinding) (ver : Std.U64),
+    lifecycle.authority.validate_accepted_intent_fields
+      center_matches center_dep_ok req ret ver =
+      ok (core.result.Result.Err lifecycle.authority.AcceptedIntentError.InvalidAcceptedVersion) ↔
+    (center_matches = true ∧
+     center_dep_ok = true ∧
+     lifecycle.request.validate_lifecycle_request_fields req = ok (core.result.Result.Ok ()) ∧
+     0 < ret.slot.val ∧
+     ret.slot.val ≤ 4096 ∧
+     lifecycle.authority.expected_accepted_version req.expected ≠ ok (some ver))) ∧
+  (∀ (center_matches center_dep_ok : Bool) (req : lifecycle.request.RequestValidationFields)
+    (ret : lifecycle.identity.RetentionBinding) (ver : Std.U64),
+    lifecycle.authority.validate_accepted_intent_fields
+      center_matches center_dep_ok req ret ver = ok (core.result.Result.Ok ()) ↔
+      (center_matches = true ∧
+       center_dep_ok = true ∧
+       lifecycle.request.validate_lifecycle_request_fields req = ok (core.result.Result.Ok ()) ∧
        0 < ret.slot.val ∧
        ret.slot.val ≤ 4096 ∧
        lifecycle.authority.expected_accepted_version req.expected = ok (some ver)))
@@ -233,16 +295,17 @@ def FactsMatchResumedRenewalGuards : Prop :=
         else
           facts.end_at_ms.val = Int.toNat fields.renew_end_at_ms.val))
 
-/-- `resume_observation_matches_fields` enforces envelope/version validity, rejects `NotCurrent`
-for current `Resume` or `Renew`, requires strictly increasing versions and differing keys for
-later operations, binds continued `Unload` and `Renew` to `target_incarnation`, and requires
-`NotCurrent` for any other differing operation. -/
+/-- Exact bidirectional characterization of `resume_observation_matches_fields`: enforces
+envelope/version validity, rejects `NotCurrent` for current `Resume` or `Renew`, requires strictly
+increasing versions and differing keys for later operations, binds continued `Unload` and `Renew`
+to `target_incarnation` with bounded lifetimes, and requires `NotCurrent` for any other differing
+operation. -/
 @[qedup.spec id := "resume_observation_guards", root := "sandproof_protocol::lifecycle::resume::resume_observation_matches_fields"]
 def ResumeObservationGuards : Prop :=
   ∀ (fields : lifecycle.resume.ResumeObservationFields)
     (readiness : lifecycle.resume.CurrentResumeReadiness),
-    (lifecycle.resume.resume_observation_matches_fields fields readiness = ok true →
-      fields.request_matches = true ∧
+    (lifecycle.resume.resume_observation_matches_fields fields readiness = ok true ↔
+      (fields.request_matches = true ∧
       (∃ target_inc,
         fields.original_target_incarnation = some target_inc ∧
         fields.original_request_valid = true ∧
@@ -268,7 +331,12 @@ def ResumeObservationGuards : Prop :=
           fields.current_key_differs = true ∧
           (fields.current_op_kind = lifecycle.request.LifecycleOperationKind.Unload →
             readiness ≠ lifecycle.resume.CurrentResumeReadiness.NotCurrent →
-            fields.current_unload_source_incarnation = some target_inc) ∧
+            fields.current_unload_source_incarnation = some target_inc ∧
+            (∀ facts, readiness = lifecycle.resume.CurrentResumeReadiness.Observed facts →
+              facts.started_at_ms.val ≤ facts.startup_deadline_ms.val ∧
+              facts.started_at_ms.val ≤ facts.observed_at_ms.val ∧
+              facts.observed_at_ms.val < facts.end_at_ms.val ∧
+              facts.end_at_ms.val ≤ facts.max_end_at_ms.val)) ∧
           (fields.current_op_kind = lifecycle.request.LifecycleOperationKind.Renew →
             readiness ≠ lifecycle.resume.CurrentResumeReadiness.NotCurrent ∧
             fields.current_renew_incarnation = some target_inc ∧
@@ -284,7 +352,7 @@ def ResumeObservationGuards : Prop :=
                  facts.end_at_ms.val = Int.toNat fields.current_renew_end_at_ms.val))) ∧
           (fields.current_op_kind ≠ lifecycle.request.LifecycleOperationKind.Unload →
             fields.current_op_kind ≠ lifecycle.request.LifecycleOperationKind.Renew →
-            readiness = lifecycle.resume.CurrentResumeReadiness.NotCurrent))))
+            readiness = lifecycle.resume.CurrentResumeReadiness.NotCurrent)))))
 
 /-- Exact characterization of `is_sdk_renewal_fields`: rejects non-SDK request windows (`≠ 2`),
 version `< 2`, non-`Renew` operations, negative timestamps, and any lifetime regression
@@ -333,8 +401,8 @@ def CreateObservationGuards : Prop :=
       readiness = lifecycle.observation.CurrentCreateReadiness.Observed facts →
       fields.historical_create_succeeded = false →
       lifecycle.observation.create_observation_matches_fields fields readiness = ok false) ∧
-    (lifecycle.observation.create_observation_matches_fields fields readiness = ok true →
-      fields.request_matches = true ∧
+    (lifecycle.observation.create_observation_matches_fields fields readiness = ok true ↔
+      (fields.request_matches = true ∧
       fields.original_request_valid = true ∧
       fields.original_deployment_matches = true ∧
       0 < fields.original_accepted_version.val ∧
@@ -411,26 +479,62 @@ def CreateObservationGuards : Prop :=
                  facts.end_at_ms.val = Int.toNat fields.current_renew_end_at_ms.val))) ∧
           (fields.current_op_kind ≠ lifecycle.request.LifecycleOperationKind.Unload →
             fields.current_op_kind ≠ lifecycle.request.LifecycleOperationKind.Renew →
-            readiness = lifecycle.observation.CurrentCreateReadiness.NotCurrent))))
+            readiness = lifecycle.observation.CurrentCreateReadiness.NotCurrent)))))
 
-/-- Exact characterization of `check_snapshot_file_entry`: enforces `(State ↔ 0)`, `(Memory ↔ 1)`,
-`(Disk ↔ 2 ≤ index < 18 ∧ expected_drive_matches)`, non-empty path match, strictly positive file
-length (`> 0`), and overflow-checked accumulation of `running_total + length`. -/
+/-- Exact exhaustive characterization of `check_snapshot_file_entry`: enforces `(State ↔ 0)`,
+`(Memory ↔ 1)`, `(Disk ↔ 2 ≤ index < 18 ∧ expected_drive_matches)`, non-empty path match,
+strictly positive file length (`> 0`), overflow-checked accumulation of `running_total + length`,
+and exact `ManifestError` precedence across all 4 error arms. -/
 @[qedup.spec id := "manifest_file_and_drive_bounds_spec", root := "sandproof_protocol::lifecycle::manifest::check_snapshot_file_entry"]
 def ManifestFileAndDriveBoundsSpec : Prop :=
   ∀ (shape : lifecycle.manifest.SnapshotFileShape) (index : Std.Usize)
-    (expected_drive_matches path_matches : Bool) (length running_total next_total : Std.U64),
+    (expected_drive_matches path_matches : Bool) (length running_total : Std.U64),
+    (∀ (next_total : Std.U64),
+      lifecycle.manifest.check_snapshot_file_entry
+        shape index expected_drive_matches path_matches length running_total =
+        ok (core.result.Result.Ok next_total) ↔
+        (((shape = lifecycle.manifest.SnapshotFileShape.State ∧ index.val = 0) ∨
+          (shape = lifecycle.manifest.SnapshotFileShape.Memory ∧ index.val = 1) ∨
+          (shape = lifecycle.manifest.SnapshotFileShape.Disk ∧
+           2 ≤ index.val ∧ index.val < 18 ∧ expected_drive_matches = true)) ∧
+         path_matches = true ∧
+         0 < length.val ∧
+         running_total.val + length.val ≤ Std.U64.max ∧
+         next_total.val = running_total.val + length.val)) ∧
     (lifecycle.manifest.check_snapshot_file_entry
       shape index expected_drive_matches path_matches length running_total =
-      ok (core.result.Result.Ok next_total) ↔
+      ok (core.result.Result.Err lifecycle.manifest.ManifestError.FileSetMismatch) ↔
+      ((shape = lifecycle.manifest.SnapshotFileShape.State ∧ index.val ≠ 0) ∨
+       (shape = lifecycle.manifest.SnapshotFileShape.Memory ∧ index.val ≠ 1) ∨
+       (shape = lifecycle.manifest.SnapshotFileShape.Disk ∧
+        (index.val < 2 ∨ 18 ≤ index.val ∨ expected_drive_matches = false)))) ∧
+    (lifecycle.manifest.check_snapshot_file_entry
+      shape index expected_drive_matches path_matches length running_total =
+      ok (core.result.Result.Err lifecycle.manifest.ManifestError.InvalidPath) ↔
+      (((shape = lifecycle.manifest.SnapshotFileShape.State ∧ index.val = 0) ∨
+        (shape = lifecycle.manifest.SnapshotFileShape.Memory ∧ index.val = 1) ∨
+        (shape = lifecycle.manifest.SnapshotFileShape.Disk ∧
+         2 ≤ index.val ∧ index.val < 18 ∧ expected_drive_matches = true)) ∧
+       path_matches = false)) ∧
+    (lifecycle.manifest.check_snapshot_file_entry
+      shape index expected_drive_matches path_matches length running_total =
+      ok (core.result.Result.Err lifecycle.manifest.ManifestError.InvalidLength) ↔
+      (((shape = lifecycle.manifest.SnapshotFileShape.State ∧ index.val = 0) ∨
+        (shape = lifecycle.manifest.SnapshotFileShape.Memory ∧ index.val = 1) ∨
+        (shape = lifecycle.manifest.SnapshotFileShape.Disk ∧
+         2 ≤ index.val ∧ index.val < 18 ∧ expected_drive_matches = true)) ∧
+       path_matches = true ∧
+       length.val = 0)) ∧
+    (lifecycle.manifest.check_snapshot_file_entry
+      shape index expected_drive_matches path_matches length running_total =
+      ok (core.result.Result.Err lifecycle.manifest.ManifestError.LengthOverflow) ↔
       (((shape = lifecycle.manifest.SnapshotFileShape.State ∧ index.val = 0) ∨
         (shape = lifecycle.manifest.SnapshotFileShape.Memory ∧ index.val = 1) ∨
         (shape = lifecycle.manifest.SnapshotFileShape.Disk ∧
          2 ≤ index.val ∧ index.val < 18 ∧ expected_drive_matches = true)) ∧
        path_matches = true ∧
        0 < length.val ∧
-       running_total.val + length.val ≤ Std.U64.max ∧
-       next_total.val = running_total.val + length.val))
+       running_total.val + length.val > Std.U64.max))
 
 /-- Exact bidirectional characterization of all 5 `PromoteRequestAdmission` arms returned by
 `validate_public_promote_request`, preserving exact rejection precedence. -/

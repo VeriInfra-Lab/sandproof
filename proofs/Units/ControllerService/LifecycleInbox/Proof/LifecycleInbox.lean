@@ -23,6 +23,7 @@ open Extracted.SandproofControllerService.controller.lifecycle_inbox.readiness.s
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.access
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.audit
 open Extracted.SandproofControllerService.controller.lifecycle_inbox.pending
+open Extracted.SandproofControllerService.application.coordinator.internal_health
 
 /-! ## Shared Arithmetic, Cast & Equality Helpers -/
 
@@ -976,5 +977,41 @@ theorem unload_completed_locally_iff_ok : UnloadCompletedLocallyIff := by
       cases all_vms_reclaimed <;> cases all_slots_reclaimed <;> cases workflow_complete <;>
       cases has_non_free_host_slot <;> simp
   all_goals simp
+
+@[qedup.proof of := AvailableResourceExact]
+theorem available_resource_exact_ok : AvailableResourceExact := by
+  intro limit used avail
+  have hEx : ∃ r : Std.U64,
+      available_resource limit used avail = ok r ∧
+      r.val = min (limit.val - used.val) avail.val := by
+    unfold available_resource
+    simp only [lift, bind_tc_ok]
+    set rem := core.num.U64.saturating_sub limit used
+    have hRem : rem.val = limit.val - used.val := by
+      simp only [rem, core.num.U64.saturating_sub, UScalar.saturating_sub, UScalar.val]
+      have hLim := limit.hmax
+      simp only [Nat.max_eq_right (Nat.zero_le _), BitVec.toNat_ofNat]
+      exact Nat.mod_eq_of_lt (by omega)
+    by_cases hlt : rem < avail
+    · have hlt_val : rem.val < avail.val := by scalar_tac
+      refine ⟨rem, ?_, ?_⟩
+      · simp [hlt]
+      · omega
+    · have hge_val : avail.val ≤ rem.val := by scalar_tac
+      refine ⟨avail, ?_, ?_⟩
+      · simp [hlt]
+      · omega
+  refine ⟨hEx, ?_⟩
+  intro r
+  rcases hEx with ⟨res, hRes, hVal⟩
+  rw [hRes]
+  constructor
+  · intro hEq
+    cases hEq
+    exact hVal
+  · intro hRVal
+    have hScalar : res = r := UScalar.eq_of_val_eq (by omega)
+    subst hScalar
+    rfl
 
 end Proofs.Units.ControllerService.LifecycleInbox

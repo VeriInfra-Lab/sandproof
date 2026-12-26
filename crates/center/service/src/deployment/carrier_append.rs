@@ -1,7 +1,9 @@
 use super::CenterAssemblyInputs;
 use crate::{CheckpointSavePolicy, business::RegistryMetadata};
 use sandproof_center_store::{
-    RedisLedger, StoreError, WriterLease, authority::AuthorityState, business::BusinessEnvelope,
+    RedisLedger, StoreError, WriterLease,
+    authority::{AuthorityError, AuthorityState, CenterAuthority},
+    business::BusinessEnvelope,
 };
 use sandproof_protocol::{ResourceId, checkpoint::host::WHOLE_ROOT_SCOPE};
 use serde::Serialize;
@@ -147,9 +149,15 @@ impl CenterAssemblyInputs {
             return Err(StoreError::Conflict);
         }
         let already_registered = original.metadata.registration_matches(expanded);
-        let committed = if already_registered {
-            // Reaffirm the exact original payload, including all live records.
-            ledger.reaffirm(&observed)?
+        let revision = if already_registered {
+            // Reaffirm the exact original payload through CenterAuthority::attach
+            // so attachment bounds and fencing checks are never bypassed.
+            let authority = CenterAuthority::attach(ledger).map_err(|error| match error {
+                AuthorityError::Store(store) => store,
+                AuthorityError::Decision(_) => StoreError::Capacity,
+                AuthorityError::RecoveryRequired => StoreError::WriteFenced,
+            })?;
+            authority.revision().map_err(|_| StoreError::WriteFenced)?
         } else {
             if !original.metadata.registration_matches(expected) {
                 return Err(StoreError::Conflict);
@@ -164,11 +172,11 @@ impl CenterAssemblyInputs {
             if next.required_block_bytes() > ledger.max_block_bytes() {
                 return Err(StoreError::Capacity);
             }
-            ledger.commit(&observed, &next)?
+            ledger.commit(&observed, &next)?.revision().get()
         };
         Ok(CarrierAppendReceipt {
             added: added.clone(),
-            revision: committed.revision().get(),
+            revision,
             already_registered,
         })
     }

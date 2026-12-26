@@ -270,18 +270,19 @@ impl CenterState {
     ) -> Result<(Self, super::AcceptedLifecycleIntent), DecisionError> {
         let previous = &self.sandboxes[index];
         let prior = previous.operations.last().ok_or(DecisionError::Invalid)?;
-        if previous.phase() != SessionPhase::Unloaded || previous.terminating() {
-            return Err(DecisionError::Conflict);
+        let source = prior.unloaded.as_ref().and_then(|o| o.outcome.unloaded());
+        let has_unloaded_source = source.is_some();
+        let sampled_at_ms_opt = prior.acceptance_time.sampled_at_ms();
+        if previous.phase() == SessionPhase::Unloaded
+            && !previous.terminating()
+            && has_unloaded_source
+            && sampled_at_ms_opt.is_none()
+        {
+            return Err(DecisionError::Invalid);
         }
-        let source = prior
-            .unloaded
-            .as_ref()
-            .and_then(|o| o.outcome.unloaded())
-            .ok_or(DecisionError::Conflict)?;
-        let sampled_at_ms = prior
-            .acceptance_time
-            .sampled_at_ms()
-            .ok_or(DecisionError::Invalid)?;
+        let sampled_at_ms = sampled_at_ms_opt.unwrap_or(0);
+        let end_at_ms = source.map_or(0, |s| s.end_at_ms);
+        let max_end_at_ms = source.map_or(0, |s| s.max_end_at_ms);
         let snapshot = self
             .nodes
             .iter()
@@ -302,15 +303,16 @@ impl CenterState {
         permits_resume_admission(
             previous.phase(),
             previous.terminating(),
-            true,
+            has_unloaded_source,
             sampled_at_ms,
-            source.end_at_ms,
-            source.max_end_at_ms,
+            end_at_ms,
+            max_end_at_ms,
             now_ms,
             node_reachable,
             previous.operations.len(),
             usize::from(self.bounds.operations_per_sandbox) - 1,
         )?;
+        let source = source.ok_or(DecisionError::Conflict)?;
         let Some(LifecycleOperation::Create { create, .. }) = previous
             .operations
             .first()
@@ -383,62 +385,61 @@ impl CenterState {
         let origin = session
             .current_execution_origin()
             .ok_or(DecisionError::Invalid)?;
-        if session.terminating()
-            || observation.current_request != current.intent
-            || !observation.matches_request(origin)
-        {
-            return Err(DecisionError::Stale);
-        }
+        let terminating = session.terminating();
+        let current_matches = observation.current_request == current.intent;
+        let origin_matches = observation.matches_request(origin);
+        let lost_origin_ok = lost_origin_valid(&session.operations);
+        let saved = current.running();
+        let (is_state_lost, facts_match, observed_facts, saved_lifetime_matches) =
+            match &observation.readiness {
+                CurrentResumeReadiness::StateLost => (true, false, None, false),
+                CurrentResumeReadiness::Observed { facts } => {
+                    let facts_match = if !terminating && current_matches && origin_matches {
+                        resumed_observed_facts_match(session, current, origin, facts)?
+                    } else {
+                        false
+                    };
+                    let saved_matches = saved.is_some_and(|s| {
+                        s.started_at_ms == facts.started_at_ms
+                            && s.end_at_ms == facts.end_at_ms
+                            && s.max_end_at_ms == facts.max_end_at_ms
+                            && s.startup_deadline_ms == facts.startup_deadline_ms
+                    });
+                    (false, facts_match, Some(facts), saved_matches)
+                }
+                _ => {
+                    if terminating || !current_matches || !origin_matches {
+                        return Err(DecisionError::Stale);
+                    }
+                    return Err(DecisionError::Unavailable);
+                }
+            };
         let mut next = self.clone();
         let target = next.sandboxes[index]
             .operations
             .last_mut()
             .ok_or(DecisionError::Invalid)?;
-        match &observation.readiness {
-            CurrentResumeReadiness::StateLost => {
+        match decide_resume_observation(
+            terminating,
+            current_matches,
+            origin_matches,
+            is_state_lost,
+            lost_origin_ok,
+            current.resume_state_lost,
+            facts_match,
+            saved.is_some(),
+            saved_lifetime_matches,
+        )? {
+            ResumeObservationDecision::MarkStateLost => {
                 // The wire guard cannot establish this journal's immutable
                 // OriginalContinued result. Never infer it from an Unload key.
-                let _ = decide_resume_observation(
-                    false,
-                    true,
-                    true,
-                    true,
-                    lost_origin_valid(&session.operations),
-                    current.resume_state_lost,
-                    false,
-                    false,
-                    false,
-                )?;
                 target.resume_state_lost = true;
             }
-            CurrentResumeReadiness::Observed { facts } => {
-                let matches = resumed_observed_facts_match(session, current, origin, facts)?;
-                let saved = current.running();
-                let saved_matches = saved.is_some_and(|s| {
-                    s.started_at_ms == facts.started_at_ms
-                        && s.end_at_ms == facts.end_at_ms
-                        && s.max_end_at_ms == facts.max_end_at_ms
-                        && s.startup_deadline_ms == facts.startup_deadline_ms
-                });
-                match decide_resume_observation(
-                    false,
-                    true,
-                    true,
-                    false,
-                    false,
-                    current.resume_state_lost,
-                    matches,
-                    saved.is_some(),
-                    saved_matches,
-                )? {
-                    ResumeObservationDecision::RecordRunning => {
-                        target.running = Some(facts.clone());
-                    }
-                    ResumeObservationDecision::KeepExisting
-                    | ResumeObservationDecision::MarkStateLost => {}
-                }
+            ResumeObservationDecision::RecordRunning => {
+                let facts = observed_facts.ok_or(DecisionError::Invalid)?;
+                target.running = Some(facts.clone());
             }
-            _ => return Err(DecisionError::Unavailable),
+            ResumeObservationDecision::KeepExisting => {}
         }
         if !next.is_valid() {
             return Err(DecisionError::Invalid);

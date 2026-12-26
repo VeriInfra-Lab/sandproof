@@ -9,6 +9,7 @@ PROJECT_ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$PROJECT_ROOT"
 
 bash scripts/python-entry.sh tools/check_docs.py
+python3 tools/check_external_tcb.py
 
 CARGO_CMD=(cargo --config scripts/check-profiles.toml)
 KERNEL_PACKAGES=(

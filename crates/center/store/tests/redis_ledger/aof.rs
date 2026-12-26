@@ -34,7 +34,10 @@ fn repeated_reaffirm_durably_advances_revision_without_rewriting_unchanged_paylo
         .unwrap();
     for _ in 0..CONFIRMATIONS {
         let next_revision = observed.revision().get() + 1;
-        observed = ledger.reaffirm(&observed).unwrap().into_observed();
+        observed = ledger
+            .reaffirm_for_tests(&observed)
+            .unwrap()
+            .into_observed();
         assert_eq!(observed.state(), &payload);
         assert_eq!(observed.revision().get(), next_revision);
         assert_eq!(fixture.revision(), next_revision.to_string());
@@ -148,7 +151,7 @@ fn actual_aof_rewrite_then_engine_restart_retains_exact_cas_revision_and_payload
     // Open returns Observed, not Committed, and must not silently rewrite the
     // original revision. The authority's explicit reaffirm owns approval.
     assert_eq!(fixture.revision(), revision.get().to_string());
-    let committed = recovered.reaffirm(&original).unwrap();
+    let committed = recovered.reaffirm_for_tests(&original).unwrap();
     assert_eq!(committed.state(), &final_state);
     assert_eq!(committed.revision().get(), revision.get() + 1);
     assert!(!recovered.writes_fenced());

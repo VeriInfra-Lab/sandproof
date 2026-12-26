@@ -16,6 +16,7 @@ pub(crate) fn row_ready_for_unloaded(
         && row.phase == core::Phase::Paused
         && row.current_vm.is_none()
         && row.current_operation.is_some_and(|op| op.id == operation)
+        && row.durable_snapshot.is_some()
         && row.durable_snapshot == plan.target_snapshot
         && plan
             .capture
@@ -124,5 +125,69 @@ impl ControllerJournal {
         self.committed_world.check_identity(&tx)?;
         tx.commit()?;
         Ok(Some(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sandbox_controller_core::capture::CaptureHandoff;
+    use sandbox_controller_core::model::{
+        Authority, NetworkPolicy, Operation, OperationKind, OperationPlan, OperationStatus, Phase,
+        SandboxRecord, WorkspaceApiAccess,
+    };
+    use sandbox_controller_core::{
+        FilePolicyRef, FsId, OperationId, OperationKey, PolicyDigest, SandboxId, TenantId,
+    };
+
+    #[test]
+    fn row_ready_for_unloaded_rejects_both_none_snapshots() {
+        let sandbox = SandboxId(1);
+        let op_id = OperationId(10);
+        let mut handoff = CaptureHandoff::accepted();
+        handoff = handoff.observe_bundle().unwrap();
+        let row = SandboxRecord {
+            owner: TenantId(1),
+            phase: Phase::Paused,
+            terminal: false,
+            epoch: 2,
+            generation: 1,
+            current_vm: None,
+            workspace: FsId(1),
+            workspace_access: WorkspaceApiAccess::ManagedReadWrite,
+            file_policy: FilePolicyRef {
+                digest: PolicyDigest(1),
+            },
+            durable_snapshot: None,
+            restore_from: None,
+            net_slot: None,
+            policy: NetworkPolicy::DenyAll,
+            desired: Authority::Closed,
+            effective: Authority::Closed,
+            current_operation: Some(Operation {
+                id: op_id,
+                epoch: 2,
+                kind: OperationKind::Pause,
+                status: OperationStatus::Succeeded,
+            }),
+        };
+        let plan = OperationPlan {
+            key: OperationKey {
+                sandbox,
+                operation: op_id,
+            },
+            epoch: 2,
+            generation: 1,
+            vm: None,
+            slot: None,
+            restore_from: None,
+            target_snapshot: None,
+            capture: Some(handoff),
+            stop_vms: Vec::new(),
+            close_slots: Vec::new(),
+            retry_limit: 3,
+            sealed: false,
+        };
+        assert!(!row_ready_for_unloaded(&row, op_id, &plan));
     }
 }

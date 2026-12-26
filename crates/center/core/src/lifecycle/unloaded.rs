@@ -112,46 +112,39 @@ impl CenterState {
         let terminating = session.terminating();
         let is_pending = matches!(observation.outcome, UnloadOutcome::Pending);
         let saved = current.unloaded.as_ref();
-        if !matches_request || terminating || is_pending || saved.is_some() {
-            match decide_unload_observation(
-                matches_request,
-                terminating,
-                is_pending,
-                saved.is_some(),
-                saved == Some(observation),
-                false,
-                0,
-                0,
-                now_ms,
-            )? {
-                UnloadObservationDecision::NoOp => return Ok(self.clone()),
-                UnloadObservationDecision::RecordNew => {}
+        let (valid_lifetime, accepted, prior_end_at_ms) = if let (Some(prior), Some(accepted)) = (
+            session.last_running(),
+            current.acceptance_time.sampled_at_ms(),
+        ) {
+            (
+                permits_unload_record_clock_domain(
+                    &observation.outcome,
+                    prior.started_at_ms,
+                    prior.end_at_ms,
+                    prior.max_end_at_ms,
+                    prior.startup_deadline_ms,
+                    accepted,
+                    now_ms,
+                )
+                .is_ok(),
+                accepted,
+                prior.end_at_ms,
+            )
+        } else {
+            if !matches_request || terminating {
+                return Err(DecisionError::Stale);
             }
-        }
-        let prior = session.last_running().ok_or(DecisionError::Invalid)?;
-        let accepted = current
-            .acceptance_time
-            .sampled_at_ms()
-            .ok_or(DecisionError::Invalid)?;
-        let valid_lifetime = permits_unload_record_clock_domain(
-            &observation.outcome,
-            prior.started_at_ms,
-            prior.end_at_ms,
-            prior.max_end_at_ms,
-            prior.startup_deadline_ms,
-            accepted,
-            now_ms,
-        )
-        .is_ok();
+            return Err(DecisionError::Invalid);
+        };
         match decide_unload_observation(
             matches_request,
             terminating,
             is_pending,
-            false,
-            false,
+            saved.is_some(),
+            saved == Some(observation),
             valid_lifetime,
             accepted,
-            prior.end_at_ms,
+            prior_end_at_ms,
             now_ms,
         )? {
             UnloadObservationDecision::NoOp => return Ok(self.clone()),

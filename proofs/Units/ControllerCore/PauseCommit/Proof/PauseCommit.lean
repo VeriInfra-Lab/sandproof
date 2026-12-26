@@ -28,135 +28,295 @@ theorem capture_handoff_may_stop_iff_ok : CaptureHandoffMayStopIff := by
       RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
       RestoreEligibility.read_discriminant, bind_tc_ok]
 
+private theorem bind_eq_ok {α β : Type} {m : Result α} {f : α → Result β} {b : β}
+    (h : (m >>= f) = ok b) : ∃ a, m = ok a ∧ f a = ok b := by
+  cases m using Result.cases with
+  | ret a => exact ⟨a, rfl, by simpa [bind_tc_ok] using h⟩
+  | vis i k => simp [bind_vis] at h
+  | div => simp [bind_div] at h
+
 @[qedup.proof of := CaptureHandoffObserveAfterRevokedCannotStop]
 theorem capture_handoff_observe_after_revoked_cannot_stop_ok :
     CaptureHandoffObserveAfterRevokedCannotStop := by
-  intro h h' hRev hObs
-  cases hcw : h.capture_work
-  · simp [CaptureHandoff.observe_bundle, hcw] at hObs
-  · cases hus : h.unload_source
-    · cases hc : h.commit
-      · simp [CaptureHandoff.observe_bundle, hcw, hus, hc, hRev,
-          CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-          CaptureCommit.read_discriminant,
-          RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
-          RestoreEligibility.read_discriminant, bind_tc_ok] at hObs
-        subst hObs
-        simp [CaptureHandoff.may_stop_original, hRev,
-          CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-          CaptureCommit.read_discriminant,
-          RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
-          RestoreEligibility.read_discriminant, bind_tc_ok]
-      · simp [CaptureHandoff.observe_bundle, hcw, hus, hc, hRev,
-          CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-          CaptureCommit.read_discriminant,
-          RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
-          RestoreEligibility.read_discriminant, bind_tc_ok] at hObs
-        subst hObs
-        simp [CaptureHandoff.may_stop_original, hRev,
-          CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-          CaptureCommit.read_discriminant,
-          RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
-          RestoreEligibility.read_discriminant, bind_tc_ok]
-      · simp [CaptureHandoff.observe_bundle, hcw, hus, hc,
-          CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
-          CaptureCommit.read_discriminant, bind_tc_ok] at hObs
-    · simp [CaptureHandoff.observe_bundle, hcw, hus] at hObs
+  constructor
+  · intro h h'
+    rcases h with ⟨hc, he, hcw, hus, hoc, htd⟩
+    cases hcw <;> cases hus <;> cases hc <;> cases he <;>
+      simp [CaptureHandoff.observe_bundle,
+        CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
+        CaptureCommit.read_discriminant,
+        RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
+        RestoreEligibility.read_discriminant, bind_tc_ok, eq_comm]
+  · intro h h' hRev hObs
+    cases hcw : h.capture_work <;> cases hus : h.unload_source <;>
+      cases hc : h.commit <;>
+      simp [CaptureHandoff.observe_bundle, hcw, hus, hc, hRev,
+        CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
+        CaptureCommit.read_discriminant,
+        RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
+        RestoreEligibility.read_discriminant, bind_tc_ok] at hObs
+    all_goals
+      subst hObs
+      simp [CaptureHandoff.may_stop_original, hRev,
+        CaptureCommit.Insts.CoreCmpPartialEqCaptureCommit.eq,
+        CaptureCommit.read_discriminant,
+        RestoreEligibility.Insts.CoreCmpPartialEqRestoreEligibility.eq,
+        RestoreEligibility.read_discriminant, bind_tc_ok]
 
 @[qedup.proof of := CommitSnapshotRejectsWrongPhase]
 theorem commit_snapshot_rejects_wrong_phase_ok : CommitSnapshotRejectsWrongPhase := by
-  intro world sandbox epoch gen snapshot manifest stored record
-    hSnap hSandbox hEpoch hGen hManifest hStoredSandbox hWrongPhase
-  subst hEpoch hGen hManifest
-  unfold commit_snapshot
-  rw [hSnap, bind_tc_ok]
-  dsimp only
-  rw [hSandbox, bind_tc_ok]
-  dsimp only
-  simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-  simp only [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-    SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef,
-    SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
-    ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
-    ids.SandboxId.Insts.CoreCmpPartialEqSandboxId,
-    ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
-    hStoredSandbox, decide_true, Bool.not_true, bind_tc_ok, Bool.false_eq_true, ↓reduceIte]
-  cases hp : record.phase
-  · simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
-  · simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
-  · exact absurd hp hWrongPhase
-  · simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
-  · simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
-  · simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
+  constructor
+  · intro world sandbox epoch gen snapshot manifest stored record
+      hSnap hSandbox hEpoch hGen hManifest hStoredSandbox hWrongPhase
+    subst hEpoch hGen hManifest
+    unfold commit_snapshot
+    rw [hSnap, bind_tc_ok]
+    dsimp only
+    rw [hSandbox, bind_tc_ok]
+    dsimp only
+    simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    simp only [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+      SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef,
+      SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
+      ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq,
+      ids.SandboxId.Insts.CoreCmpPartialEqSandboxId,
+      ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
+      hStoredSandbox, decide_true, Bool.not_true, bind_tc_ok, Bool.false_eq_true, ↓reduceIte]
+    cases hp : record.phase
+    · simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
+    · simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
+    · exact absurd hp hWrongPhase
+    · simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
+    · simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
+    · simp [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
+  · intro world sandbox epoch gen snapshot manifest decision hOk
+    unfold commit_snapshot at hOk
+    rcases bind_eq_ok hOk with ⟨oSnap, hoSnap, h1⟩
+    cases oSnap with
+    | none => simp at h1
+    | some stored =>
+      dsimp only at h1
+      rcases bind_eq_ok h1 with ⟨oSb, hoSb, h2⟩
+      cases oSb with
+      | none => simp at h2
+      | some record =>
+        dsimp only at h2
+        split_ifs at h2
+        rcases bind_eq_ok h2 with ⟨b1, _, h3⟩
+        cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h3
+        · rcases bind_eq_ok h3 with ⟨b2, _, h4⟩
+          cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h4
+          · rcases bind_eq_ok h4 with ⟨bPh, hbPh, h5⟩
+            cases bPh <;> simp only [Bool.false_eq_true, ↓reduceIte] at h5
+            have hPh : record.phase = Phase.Pausing := by
+              cases hp : record.phase <;>
+                simp [hp, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+                  Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok] at hbPh
+              rfl
+            cases hvm : record.current_vm with
+            | none => simp [hvm] at h5
+            | some vm =>
+              simp only [hvm] at h5
+              split_ifs at h5
+              rcases bind_eq_ok h5 with ⟨b3, _, h6⟩
+              cases b3 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h6
+              rcases bind_eq_ok h6 with ⟨bSt, hbSt, h7⟩
+              cases bSt <;> simp only [Bool.false_eq_true, ↓reduceIte] at h7
+              have hStage : stored.stage = SnapshotStage.LocalSealed := by
+                cases hs : stored.stage <;>
+                  simp [hs, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+                    SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
+                    SnapshotStage.read_discriminant, bind_tc_ok] at hbSt
+                rfl
+              rcases bind_eq_ok h7 with ⟨rPlan, hrPlan, h8⟩
+              cases rPlan with
+              | Err e =>
+                simp [core.result.Result.Insts.CoreOpsTry.branch,
+                  core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+                  core.convert.FromSame.from] at h8
+              | Ok p =>
+                simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h8
+                rcases bind_eq_ok h8 with ⟨b4, _, h9⟩
+                cases b4 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h9
+                rcases bind_eq_ok h9 with ⟨b5, _, h10⟩
+                cases b5 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h10
+                rcases bind_eq_ok h10 with ⟨_, _, h11⟩
+                cases oH : _ <;> simp_all
+                all_goals
+                  rcases bind_eq_ok h11 with ⟨_, _, h12⟩
+                  rcases bind_eq_ok h12 with ⟨_, _, h13⟩
+                  rcases bind_eq_ok h13 with ⟨_, _, h14⟩
+                  rcases bind_eq_ok h14 with ⟨_, _, h15⟩
+                  rcases bind_eq_ok h15 with ⟨_, _, h16⟩
+                  rcases bind_eq_ok h16 with ⟨bMay, _, h17⟩
+                  cases bMay <;> simp only [Bool.false_eq_true, ↓reduceIte] at h17
+                  · have hDec := core.result.Result.Ok.inj (Result.ok_injective h17)
+                    exact ⟨stored, record, hoSnap, hoSb, hPh, hStage, by rw [← hDec]⟩
+                  · rcases bind_eq_ok h17 with ⟨_, _, h18⟩
+                    have hDec := core.result.Result.Ok.inj (Result.ok_injective h18)
+                    exact ⟨stored, record, hoSnap, hoSb, hPh, hStage, by rw [← hDec]⟩
 
 @[qedup.proof of := StopVmPausingRequiresStopPermit]
 theorem stop_vm_pausing_requires_stop_permit_ok : StopVmPausingRequiresStopPermit := by
-  intro world sandbox epoch gen vm record storedVm planKey plan handoff
-    hSandbox hVm hEpoch hGen hStoredVmSandbox hPhase hCurrentVm hTerm hStatus
-    hFence hPlan hPlanVm hCapture hNoStop
-  subst hEpoch hGen
-  unfold stop_vm
-  rw [hSandbox, bind_tc_ok]
-  dsimp only
-  rw [hVm, bind_tc_ok]
-  dsimp only
-  simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
-  have hSameSandbox :
-      core.cmp.PartialEq.ne.trait_default
-        ids.SandboxId.Insts.CoreCmpPartialEqSandboxId storedVm.sandbox sandbox = ok false := by
-    simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-      ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, hStoredVmSandbox]
-  rw [hSameSandbox, bind_tc_ok]
-  simp only [Bool.false_eq_true, ↓reduceIte]
-  rw [hStatus]
-  simp only [stoppable_vm_status, bind_tc_ok, ↓reduceIte]
-  rw [hPhase]
-  simp only [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant,
-    decide_true, bind_tc_ok, ↓reduceIte]
-  have hSameVm :
-      core.cmp.PartialEq.ne.trait_default
-        (core.option.Option.Insts.CoreCmpPartialEqOption
-          ids.VmId.Insts.CoreCmpPartialEqVmId)
-        record.current_vm (some vm) = ok false := by
-    simp [hCurrentVm, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-      ids.VmId.Insts.CoreCmpPartialEqVmId.eq]
-  rw [hSameVm, bind_tc_ok]
-  simp only [Bool.false_eq_true, ↓reduceIte, hTerm]
-  have hFrozen :
-      core.cmp.PartialEq.ne.trait_default
-        model.VmStatus.Insts.CoreCmpPartialEqVmStatus
-        VmStatus.Frozen VmStatus.Frozen = ok false := by
-    simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-      VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
-      VmStatus.read_discriminant]
-  rw [hFrozen, bind_tc_ok]
-  simp only [Bool.false_eq_true, ↓reduceIte]
-  rw [hFence, bind_tc_ok]
-  have hFenceEq :
-      core.cmp.PartialEq.ne.trait_default
-        (core.option.Option.Insts.CoreCmpPartialEqOption
-          (core.cmp.PartialEqShared
-            model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence))
-        (some { epoch := record.epoch, terminal := false })
-        (some { epoch := record.epoch, terminal := false }) = ok false := by
-    simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-      core.cmp.impls.PartialEqShared.eq,
-      WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq]
-  rw [hFenceEq, bind_tc_ok]
-  simp only [Bool.false_eq_true, ↓reduceIte]
-  have hPlanVmEq :
-      core.cmp.PartialEq.ne.trait_default
-        (core.option.Option.Insts.CoreCmpPartialEqOption
-          ids.VmId.Insts.CoreCmpPartialEqVmId)
-        plan.vm (some vm) = ok false := by
-    simp [hPlanVm, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-      core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-      ids.VmId.Insts.CoreCmpPartialEqVmId.eq]
-  rw [hPlan, bind_tc_ok]
-  simp [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok,
-    hPlanVmEq, hCapture, core.option.Option.is_some_and,
-    P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once, hNoStop]
+  constructor
+  · intro world sandbox epoch gen vm record storedVm planKey plan handoff
+      hSandbox hVm hEpoch hGen hStoredVmSandbox hPhase hCurrentVm hTerm hStatus
+      hFence hPlan hPlanVm hCapture hNoStop
+    subst hEpoch hGen
+    unfold stop_vm
+    rw [hSandbox, bind_tc_ok]
+    dsimp only
+    rw [hVm, bind_tc_ok]
+    dsimp only
+    simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+    have hSameSandbox :
+        core.cmp.PartialEq.ne.trait_default
+          ids.SandboxId.Insts.CoreCmpPartialEqSandboxId storedVm.sandbox sandbox = ok false := by
+      simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+        ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq, hStoredVmSandbox]
+    rw [hSameSandbox, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hStatus]
+    simp only [stoppable_vm_status, bind_tc_ok, ↓reduceIte]
+    rw [hPhase]
+    simp only [Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant,
+      decide_true, bind_tc_ok, ↓reduceIte]
+    have hSameVm :
+        core.cmp.PartialEq.ne.trait_default
+          (core.option.Option.Insts.CoreCmpPartialEqOption
+            ids.VmId.Insts.CoreCmpPartialEqVmId)
+          record.current_vm (some vm) = ok false := by
+      simp [hCurrentVm, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+        ids.VmId.Insts.CoreCmpPartialEqVmId.eq]
+    rw [hSameVm, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte, hTerm]
+    have hFrozen :
+        core.cmp.PartialEq.ne.trait_default
+          model.VmStatus.Insts.CoreCmpPartialEqVmStatus
+          VmStatus.Frozen VmStatus.Frozen = ok false := by
+      simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+        VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
+        VmStatus.read_discriminant]
+    rw [hFrozen, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    rw [hFence, bind_tc_ok]
+    have hFenceEq :
+        core.cmp.PartialEq.ne.trait_default
+          (core.option.Option.Insts.CoreCmpPartialEqOption
+            (core.cmp.PartialEqShared
+              model.WorkerFence.Insts.CoreCmpPartialEqWorkerFence))
+          (some { epoch := record.epoch, terminal := false })
+          (some { epoch := record.epoch, terminal := false }) = ok false := by
+      simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+        core.cmp.impls.PartialEqShared.eq,
+        WorkerFence.Insts.CoreCmpPartialEqWorkerFence.eq]
+    rw [hFenceEq, bind_tc_ok]
+    simp only [Bool.false_eq_true, ↓reduceIte]
+    have hPlanVmEq :
+        core.cmp.PartialEq.ne.trait_default
+          (core.option.Option.Insts.CoreCmpPartialEqOption
+            ids.VmId.Insts.CoreCmpPartialEqVmId)
+          plan.vm (some vm) = ok false := by
+      simp [hPlanVm, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+        core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+        ids.VmId.Insts.CoreCmpPartialEqVmId.eq]
+    rw [hPlan, bind_tc_ok]
+    simp [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok,
+      hPlanVmEq, hCapture, core.option.Option.is_some_and,
+      P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once, hNoStop]
+  · intro world sandbox epoch gen vm decision hOk
+    unfold stop_vm at hOk
+    rcases bind_eq_ok hOk with ⟨oSb, hoSb, h1⟩
+    cases oSb with
+    | none => simp at h1
+    | some record =>
+      dsimp only at h1
+      rcases bind_eq_ok h1 with ⟨oVm, hoVm, h2⟩
+      cases oVm with
+      | none => simp at h2
+      | some storedVm =>
+        dsimp only at h2
+        split_ifs at h2
+        rcases bind_eq_ok h2 with ⟨b1, _, h3⟩
+        cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h3
+        rcases bind_eq_ok h3 with ⟨b2, _, h4⟩
+        cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h4
+        rcases bind_eq_ok h4 with ⟨bPausing, hbPausing, h5⟩
+        cases bPausing
+        · simp only [Bool.false_eq_true, ↓reduceIte] at h5
+          rcases bind_eq_ok h5 with ⟨bRevoking, hbRevoking, h6⟩
+          cases bRevoking <;> simp only [Bool.false_eq_true, ↓reduceIte] at h6
+          have hRev : record.phase = Phase.Revoking := by
+            cases hp : record.phase <;>
+              simp [hp, Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant] at hbRevoking
+            rfl
+          split_ifs at h6 with hTerm
+          rcases bind_eq_ok h6 with ⟨_, _, h7⟩
+          rcases bind_eq_ok h7 with ⟨b3, _, h8⟩
+          cases b3 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h8
+          rcases bind_eq_ok h8 with ⟨_, _, h9⟩
+          rcases bind_eq_ok h9 with ⟨_, _, h10⟩
+          have hDec := core.result.Result.Ok.inj (Result.ok_injective h10)
+          exact ⟨record, storedVm, hoSb, hoVm, Or.inr ⟨hRev, by simpa using hTerm⟩, by rw [← hDec]⟩
+        · simp only [↓reduceIte] at h5
+          have hPausing : record.phase = Phase.Pausing := by
+            cases hp : record.phase <;>
+              simp [hp, Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant] at hbPausing
+            rfl
+          rcases bind_eq_ok h5 with ⟨bVm, _, h6⟩
+          cases bVm <;> simp only [Bool.false_eq_true, ↓reduceIte] at h6
+          split_ifs at h6 with hTerm
+          have hTermF : record.terminal = false := by
+            cases ht : record.terminal <;> simp [ht] at hTerm ⊢
+          rcases bind_eq_ok h6 with ⟨bFrz, hbFrz, h7⟩
+          cases bFrz <;> simp only [Bool.false_eq_true, ↓reduceIte] at h7
+          have hFrozen : storedVm.status = VmStatus.Frozen := by
+            cases hs : storedVm.status <;>
+              simp [hs, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+                model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
+                model.VmStatus.read_discriminant, bind_tc_ok] at hbFrz
+            rfl
+          rcases bind_eq_ok h7 with ⟨_, _, h8⟩
+          rcases bind_eq_ok h8 with ⟨b4, _, h9⟩
+          cases b4 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h9
+          rcases bind_eq_ok h9 with ⟨rPlan, hrPlan, h10⟩
+          cases rPlan with
+          | Err _ =>
+            simp [core.result.Result.Insts.CoreOpsTry.branch,
+              core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+              core.convert.FromSame.from] at h10
+          | Ok _ =>
+            simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h10
+            rcases bind_eq_ok h10 with ⟨b5, _, h11⟩
+            cases b5 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h11
+            rcases bind_eq_ok h11 with ⟨oCap, hoCap, h12⟩
+            rcases bind_eq_ok h12 with ⟨bSome, hbSome, h13⟩
+            cases bSome <;> simp only [Bool.false_eq_true, ↓reduceIte] at h13
+            have hCapOk : ∃ handoff, transition.current_capture world sandbox record = ok (some handoff) ∧
+                CaptureHandoff.may_stop_original handoff = ok true := by
+              cases hO : oCap with
+              | none => simp [hO, core.option.Option.is_some_and] at hbSome
+              | some handoff =>
+                rw [hO] at hoCap hbSome
+                simp only [core.option.Option.is_some_and,
+                  P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once] at hbSome
+                exact ⟨handoff, hoCap, hbSome⟩
+            cases hTgt : _ <;> simp_all
+            all_goals
+              rcases bind_eq_ok h13 with ⟨_, _, h14⟩
+              cases oSn : _ <;> simp_all
+              all_goals
+                rcases bind_eq_ok h14 with ⟨_, _, h15⟩
+                rcases bind_eq_ok h15 with ⟨_, _, h16⟩
+                rcases bind_eq_ok h16 with ⟨_, _, h17⟩
+                rcases bind_eq_ok h17 with ⟨_, _, h18⟩
+                rcases bind_eq_ok h18 with ⟨_, _, h19⟩
+                rcases bind_eq_ok h19 with ⟨_, _, h20⟩
+                rcases bind_eq_ok h20 with ⟨_, _, h21⟩
+                have hDec := core.result.Result.Ok.inj (Result.ok_injective h21)
+                exact ⟨record, storedVm, hoSb, hoVm,
+                  Or.inl ⟨hPausing, hTermF, hFrozen, hCapOk⟩, by rw [← hDec]⟩
 
 end Proofs.Units.ControllerCore.PauseCommit

@@ -66,19 +66,12 @@ def TemplateRestoreForbidsActivateBeforeLoadedPersisted : Prop :=
     ok (some TemplateRestorePhase.Activated)
 
 /-- Exact pre-activation gate before `PATCH /vm {Resumed}`: permits activation iff
-`phase = LoadedPersisted`, `loaded_is_paused = true`, `diff_parent_ok = true`,
-`loaded_persisted = true`, and `want_resume = true`. -/
+`phase = LoadedPersisted` and `want_resume = true`. -/
 @[qedup.spec id := "permits_template_activate_iff", root := "sandbox_runtime::linux::snapshot_restore::template_create::permits_template_activate"]
 def PermitsTemplateActivateIff : Prop :=
-  ∀ (phase : TemplateRestorePhase)
-    (loaded_is_paused diff_parent_ok loaded_persisted want_resume : Bool),
-    permits_template_activate phase loaded_is_paused diff_parent_ok loaded_persisted want_resume =
-      ok true ↔
-      (phase = TemplateRestorePhase.LoadedPersisted ∧
-       loaded_is_paused = true ∧
-       diff_parent_ok = true ∧
-       loaded_persisted = true ∧
-       want_resume = true)
+  ∀ (phase : TemplateRestorePhase) (want_resume : Bool),
+    permits_template_activate phase want_resume = ok true ↔
+      (phase = TemplateRestorePhase.LoadedPersisted ∧ want_resume = true)
 
 /-- Phase rank `0..6` is exact on every `TemplateRestorePhase` and every valid
 transition strictly increases the rank by `1` within `0..6`. -/

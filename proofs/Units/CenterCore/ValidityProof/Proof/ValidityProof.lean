@@ -67,54 +67,94 @@ private lemma mul_16k_1024_ok {i3 : Std.Usize} (hi3 : i3.val = 16384) :
 @[qedup.proof of := CheckCenterBoundsSound]
 theorem check_center_bounds_sound_ok : CheckCenterBoundsSound := by
   intro b platform_positive nodes_len tenants_len sandboxes_len required_bytes
-    operation_highwater future_live hOk
-  unfold check_center_bounds at hOk
-  simp only [lift, bind_tc_ok, core.option.Option.is_some] at hOk
-  by_cases h1 : b.max_nodes < 1#u16; · simp [h1] at hOk
-  rw [if_neg h1] at hOk
-  by_cases h2 : b.max_nodes > 256#u16; · simp [h2] at hOk
-  rw [if_neg h2] at hOk
-  by_cases h3 : b.max_templates_per_node < 1#u16; · simp [h3] at hOk
-  rw [if_neg h3] at hOk
-  by_cases h4 : b.max_templates_per_node > 1024#u16; · simp [h4] at hOk
-  rw [if_neg h4] at hOk
-  by_cases h5 : b.max_sandboxes < 1#u16; · simp [h5] at hOk
-  rw [if_neg h5] at hOk
-  by_cases h6 : b.max_sandboxes > 4096#u16; · simp [h6] at hOk
-  rw [if_neg h6] at hOk
-  by_cases h7 : b.operations_per_sandbox < 3#u16; · simp [h7] at hOk
-  rw [if_neg h7] at hOk
-  by_cases h8 : b.operations_per_sandbox > 128#u16; · simp [h8] at hOk
-  rw [if_neg h8] at hOk
-  by_cases h9 : b.max_options_bytes < 1#u32; · simp [h9] at hOk
-  rw [if_neg h9] at hOk
-  by_cases h10 : b.max_options_bytes > 65536#u32; · simp [h10] at hOk
-  rw [if_neg h10] at hOk
-  by_cases h11 : b.result_retention_ms = 0#u64; · simp [h11] at hOk
-  rw [if_neg h11] at hOk
-  cases platform_positive; · simp at hOk
-  simp only [↓reduceIte] at hOk
-  by_cases h13 : nodes_len = 0#usize; · simp [h13] at hOk
-  rw [if_neg h13] at hOk
-  by_cases h14 : nodes_len > core.convert.num.FromUsizeU16.from b.max_nodes; · simp [h14] at hOk
-  rw [if_neg h14] at hOk
-  by_cases h15 : tenants_len = 0#usize; · simp [h15] at hOk
-  rw [if_neg h15] at hOk
-  by_cases h16 : tenants_len > core.convert.num.FromUsizeU16.from b.max_sandboxes; · simp [h16] at hOk
-  rw [if_neg h16] at hOk
-  by_cases h17 : sandboxes_len > core.convert.num.FromUsizeU16.from b.max_sandboxes; · simp [h17] at hOk
-  rw [if_neg h17] at hOk
-  rcases mul_16_1024_ok with ⟨vA, hA, hvA⟩
-  rcases mul_16k_1024_ok hvA with ⟨r16m, hr16m, hr16m_val⟩
-  rw [hA, bind_tc_ok, hr16m, bind_tc_ok] at hOk
-  by_cases h18 : required_bytes > r16m; · simp [h18] at hOk
-  rw [if_neg h18] at hOk
-  simp only [ok.injEq] at hOk
-  have hHw := (checked_add_u64_is_some_iff operation_highwater future_live).mp hOk
-  have hCastNodes := from_usize_u16_val b.max_nodes
-  have hCastSb := from_usize_u16_val b.max_sandboxes
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, rfl, ?_, ?_, ?_, ?_, ?_, ?_, hHw⟩
-  all_goals scalar_tac
+    operation_highwater future_live
+  constructor
+  · intro hOk
+    unfold check_center_bounds at hOk
+    simp only [lift, bind_tc_ok, core.option.Option.is_some] at hOk
+    by_cases h1 : b.max_nodes < 1#u16; · simp [h1] at hOk
+    rw [if_neg h1] at hOk
+    by_cases h2 : b.max_nodes > 256#u16; · simp [h2] at hOk
+    rw [if_neg h2] at hOk
+    by_cases h3 : b.max_templates_per_node < 1#u16; · simp [h3] at hOk
+    rw [if_neg h3] at hOk
+    by_cases h4 : b.max_templates_per_node > 1024#u16; · simp [h4] at hOk
+    rw [if_neg h4] at hOk
+    by_cases h5 : b.max_sandboxes < 1#u16; · simp [h5] at hOk
+    rw [if_neg h5] at hOk
+    by_cases h6 : b.max_sandboxes > 4096#u16; · simp [h6] at hOk
+    rw [if_neg h6] at hOk
+    by_cases h7 : b.operations_per_sandbox < 3#u16; · simp [h7] at hOk
+    rw [if_neg h7] at hOk
+    by_cases h8 : b.operations_per_sandbox > 128#u16; · simp [h8] at hOk
+    rw [if_neg h8] at hOk
+    by_cases h9 : b.max_options_bytes < 1#u32; · simp [h9] at hOk
+    rw [if_neg h9] at hOk
+    by_cases h10 : b.max_options_bytes > 65536#u32; · simp [h10] at hOk
+    rw [if_neg h10] at hOk
+    by_cases h11 : b.result_retention_ms = 0#u64; · simp [h11] at hOk
+    rw [if_neg h11] at hOk
+    cases platform_positive; · simp at hOk
+    simp only [↓reduceIte] at hOk
+    by_cases h13 : nodes_len = 0#usize; · simp [h13] at hOk
+    rw [if_neg h13] at hOk
+    by_cases h14 : nodes_len > core.convert.num.FromUsizeU16.from b.max_nodes; · simp [h14] at hOk
+    rw [if_neg h14] at hOk
+    by_cases h15 : tenants_len = 0#usize; · simp [h15] at hOk
+    rw [if_neg h15] at hOk
+    by_cases h16 : tenants_len > core.convert.num.FromUsizeU16.from b.max_sandboxes; · simp [h16] at hOk
+    rw [if_neg h16] at hOk
+    by_cases h17 : sandboxes_len > core.convert.num.FromUsizeU16.from b.max_sandboxes; · simp [h17] at hOk
+    rw [if_neg h17] at hOk
+    rcases mul_16_1024_ok with ⟨vA, hA, hvA⟩
+    rcases mul_16k_1024_ok hvA with ⟨r16m, hr16m, hr16m_val⟩
+    rw [hA, bind_tc_ok, hr16m, bind_tc_ok] at hOk
+    by_cases h18 : required_bytes > r16m; · simp [h18] at hOk
+    rw [if_neg h18] at hOk
+    simp only [ok.injEq] at hOk
+    have hHw := (checked_add_u64_is_some_iff operation_highwater future_live).mp hOk
+    have hCastNodes := from_usize_u16_val b.max_nodes
+    have hCastSb := from_usize_u16_val b.max_sandboxes
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, rfl, ?_, ?_, ?_, ?_, ?_, ?_, hHw⟩
+    all_goals scalar_tac
+  · rintro ⟨h1a, h1b, h2a, h2b, h3a, h3b, h4a, h4b, h5a, h5b, hRet, hPlat, hN0, hNb, hT0, hTb,
+      hSb, hReq, hHw⟩
+    subst hPlat
+    have hCastNodes := from_usize_u16_val b.max_nodes
+    have hCastSb := from_usize_u16_val b.max_sandboxes
+    rcases mul_16_1024_ok with ⟨vA, hA, hvA⟩
+    rcases mul_16k_1024_ok hvA with ⟨r16m, hr16m, hr16m_val⟩
+    have hSome := (checked_add_u64_is_some_iff operation_highwater future_live).mpr hHw
+    have hn1 : ¬(b.max_nodes < 1#u16) := by scalar_tac
+    have hn2 : ¬(b.max_nodes > 256#u16) := by scalar_tac
+    have hn3 : ¬(b.max_templates_per_node < 1#u16) := by scalar_tac
+    have hn4 : ¬(b.max_templates_per_node > 1024#u16) := by scalar_tac
+    have hn5 : ¬(b.max_sandboxes < 1#u16) := by scalar_tac
+    have hn6 : ¬(b.max_sandboxes > 4096#u16) := by scalar_tac
+    have hn7 : ¬(b.operations_per_sandbox < 3#u16) := by scalar_tac
+    have hn8 : ¬(b.operations_per_sandbox > 128#u16) := by scalar_tac
+    have hn9 : ¬(b.max_options_bytes < 1#u32) := by scalar_tac
+    have hn10 : ¬(b.max_options_bytes > 65536#u32) := by scalar_tac
+    have hn11 : b.result_retention_ms ≠ 0#u64 := by
+      intro h0
+      have : b.result_retention_ms.val = 0 := congrArg UScalar.val h0
+      omega
+    have hn13 : nodes_len ≠ 0#usize := by
+      intro h0
+      have : nodes_len.val = 0 := congrArg UScalar.val h0
+      omega
+    have hn14 : ¬(nodes_len > core.convert.num.FromUsizeU16.from b.max_nodes) := by scalar_tac
+    have hn15 : tenants_len ≠ 0#usize := by
+      intro h0
+      have : tenants_len.val = 0 := congrArg UScalar.val h0
+      omega
+    have hn16 : ¬(tenants_len > core.convert.num.FromUsizeU16.from b.max_sandboxes) := by scalar_tac
+    have hn17 : ¬(sandboxes_len > core.convert.num.FromUsizeU16.from b.max_sandboxes) := by scalar_tac
+    have hn18 : ¬(required_bytes > r16m) := by scalar_tac
+    unfold check_center_bounds
+    simp only [lift, bind_tc_ok, core.option.Option.is_some,
+      hn1, hn2, hn3, hn4, hn5, hn6, hn7, hn8, hn9, hn10, hn11, hn13, hn14, hn15, hn16, hn17,
+      hA, hr16m, hn18, hSome, ↓reduceIte]
 
 @[qedup.proof of := CheckCenterBoundsRejectsHighwaterOverflow]
 theorem check_center_bounds_rejects_highwater_overflow_ok :
@@ -231,40 +271,135 @@ theorem check_allocation_input_guards_ok : CheckAllocationInputGuards := by
 @[qedup.proof of := ReserveAllocationNumbersMonotoneAndSafe]
 theorem reserve_allocation_numbers_monotone_and_safe_ok :
     ReserveAllocationNumbersMonotoneAndSafe := by
-  intro shw ohw live snum onum hOk
-  unfold reserve_allocation_numbers at hOk
-  simp only [lift, bind_tc_ok, core.option.Option.ok_or,
-    core.result.Result.Insts.CoreOpsTry.branch,
-    core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
-    core.convert.FromSame.from, core.option.Option.is_none] at hOk
-  cases h1 : U64.checked_add shw 1#u64 with
-  | none => simp [h1] at hOk
-  | some v1 =>
-    rw [h1] at hOk
-    simp only [bind_tc_ok] at hOk
-    cases h2 : U64.checked_add ohw 1#u64 with
-    | none => simp [h2] at hOk
-    | some v2 =>
-      rw [h2] at hOk
-      simp only [bind_tc_ok] at hOk
-      cases h3 : U64.checked_add live 1#u64 with
-      | none => simp [h3] at hOk
-      | some v3 =>
-        rw [h3] at hOk
+  intro shw ohw live
+  have hOne : (1#u64 : Std.U64).val = 1 := rfl
+  constructor
+  · intro snum onum
+    constructor
+    · intro hOk
+      unfold reserve_allocation_numbers at hOk
+      simp only [lift, bind_tc_ok, core.option.Option.ok_or,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, core.option.Option.is_none] at hOk
+      cases h1 : U64.checked_add shw 1#u64 with
+      | none => simp [h1] at hOk
+      | some v1 =>
+        rw [h1] at hOk
         simp only [bind_tc_ok] at hOk
-        cases h4 : U64.checked_add v2 v3 with
-        | none => simp [h4] at hOk
-        | some v4 =>
-          rw [h4] at hOk
-          simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte, ok.injEq,
-            core.result.Result.Ok.injEq, Prod.mk.injEq] at hOk
-          rcases hOk with ⟨rfl, rfl⟩
-          have hv1 := (checked_add_u64_some_val h1).1
-          have hv2 := (checked_add_u64_some_val h2).1
-          have hv3 := (checked_add_u64_some_val h3).1
-          have hv4 := (checked_add_u64_some_val h4).2
-          have hOne : (1#u64 : Std.U64).val = 1 := rfl
-          refine ⟨by omega, by omega, by omega⟩
+        cases h2 : U64.checked_add ohw 1#u64 with
+        | none => simp [h2] at hOk
+        | some v2 =>
+          rw [h2] at hOk
+          simp only [bind_tc_ok] at hOk
+          cases h3 : U64.checked_add live 1#u64 with
+          | none => simp [h3] at hOk
+          | some v3 =>
+            rw [h3] at hOk
+            simp only [bind_tc_ok] at hOk
+            cases h4 : U64.checked_add v2 v3 with
+            | none => simp [h4] at hOk
+            | some v4 =>
+              rw [h4] at hOk
+              simp only [Option.isNone_some, Bool.false_eq_true, ↓reduceIte, ok.injEq,
+                core.result.Result.Ok.injEq, Prod.mk.injEq] at hOk
+              rcases hOk with ⟨rfl, rfl⟩
+              have hv1 := (checked_add_u64_some_val h1).1
+              have hv2 := (checked_add_u64_some_val h2).1
+              have hv3 := (checked_add_u64_some_val h3).1
+              have hv4 := (checked_add_u64_some_val h4).2
+              refine ⟨by omega, by omega, by omega⟩
+    · rintro ⟨hs, ho, hsum⟩
+      have hSLe : shw.val + 1 ≤ Std.U64.max := by scalar_tac
+      have hOLe : ohw.val + 1 ≤ Std.U64.max := by scalar_tac
+      have hLLe : live.val + 1 ≤ Std.U64.max := by scalar_tac
+      have hSpec1 := U64.checked_add_bv_spec shw 1#u64
+      have hSpec2 := U64.checked_add_bv_spec ohw 1#u64
+      have hSpec3 := U64.checked_add_bv_spec live 1#u64
+      unfold reserve_allocation_numbers
+      simp only [lift, bind_tc_ok, core.option.Option.ok_or,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, core.option.Option.is_none]
+      cases h1 : U64.checked_add shw 1#u64 with
+      | none => rw [h1] at hSpec1; omega
+      | some v1 =>
+        rw [h1] at hSpec1
+        have hv1 : v1 = snum := UScalar.eq_of_val_eq (by omega)
+        subst hv1
+        cases h2 : U64.checked_add ohw 1#u64 with
+        | none => rw [h2] at hSpec2; omega
+        | some v2 =>
+          rw [h2] at hSpec2
+          have hv2 : v2 = onum := UScalar.eq_of_val_eq (by omega)
+          subst hv2
+          cases h3 : U64.checked_add live 1#u64 with
+          | none => rw [h3] at hSpec3; omega
+          | some v3 =>
+            rw [h3] at hSpec3
+            have hSpec4 := U64.checked_add_bv_spec onum v3
+            cases h4 : U64.checked_add onum v3 with
+            | none => rw [h4] at hSpec4; omega
+            | some v4 => simp [h1, h2, h3, h4]
+  · constructor
+    · intro hErr
+      unfold reserve_allocation_numbers at hErr
+      simp only [lift, bind_tc_ok, core.option.Option.ok_or,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, core.option.Option.is_none] at hErr
+      have hSpec1 := U64.checked_add_bv_spec shw 1#u64
+      cases h1 : U64.checked_add shw 1#u64 with
+      | none => rw [h1] at hSpec1; exact Or.inl (by omega)
+      | some v1 =>
+        rw [h1] at hSpec1 hErr
+        simp only [bind_tc_ok] at hErr
+        have hSpec2 := U64.checked_add_bv_spec ohw 1#u64
+        cases h2 : U64.checked_add ohw 1#u64 with
+        | none => rw [h2] at hSpec2; exact Or.inr (Or.inl (by omega))
+        | some v2 =>
+          rw [h2] at hSpec2 hErr
+          simp only [bind_tc_ok] at hErr
+          have hSpec3 := U64.checked_add_bv_spec live 1#u64
+          cases h3 : U64.checked_add live 1#u64 with
+          | none => rw [h3] at hSpec3; exact Or.inr (Or.inr (by omega))
+          | some v3 =>
+            rw [h3] at hSpec3 hErr
+            simp only [bind_tc_ok] at hErr
+            have hSpec4 := U64.checked_add_bv_spec v2 v3
+            cases h4 : U64.checked_add v2 v3 with
+            | none => rw [h4] at hSpec4; exact Or.inr (Or.inr (by omega))
+            | some v4 => simp [h4] at hErr
+    · intro hOver
+      unfold reserve_allocation_numbers
+      simp only [lift, bind_tc_ok, core.option.Option.ok_or,
+        core.result.Result.Insts.CoreOpsTry.branch,
+        core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+        core.convert.FromSame.from, core.option.Option.is_none]
+      have hSpec1 := U64.checked_add_bv_spec shw 1#u64
+      cases h1 : U64.checked_add shw 1#u64 with
+      | none => simp
+      | some v1 =>
+        rw [h1] at hSpec1
+        simp only [bind_tc_ok]
+        have hSpec2 := U64.checked_add_bv_spec ohw 1#u64
+        cases h2 : U64.checked_add ohw 1#u64 with
+        | none => simp
+        | some v2 =>
+          rw [h2] at hSpec2
+          simp only [bind_tc_ok]
+          have hSpec3 := U64.checked_add_bv_spec live 1#u64
+          cases h3 : U64.checked_add live 1#u64 with
+          | none => simp
+          | some v3 =>
+            rw [h3] at hSpec3
+            simp only [bind_tc_ok]
+            have hSpec4 := U64.checked_add_bv_spec v2 v3
+            cases h4 : U64.checked_add v2 v3 with
+            | none => simp
+            | some v4 =>
+              rw [h4] at hSpec4
+              rcases hOver with hO | hO | hO <;> omega
 
 private lemma check_node_entry_valid_is_ok
     (deployment_matches node_id_unique limit_positive : Bool)

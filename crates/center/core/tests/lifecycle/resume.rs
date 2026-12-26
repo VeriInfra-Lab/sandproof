@@ -734,3 +734,101 @@ fn full_lane_one_slot_paused_host_permits_resume_and_blocks_create_or_full_exec(
         Err(DecisionError::Capacity)
     );
 }
+
+#[test]
+fn resume_observation_and_admission_drive_all_paths_without_dummy_bypasses() {
+    let (before, unload) = source();
+    let owner: sandproof_protocol::TenantId = "1".try_into().unwrap();
+    let (resuming, origin) = before
+        .accept_lifecycle(&owner, &input(&unload), 170)
+        .unwrap();
+
+    // Non-terminal/pending readiness: Unavailable when current & active, Stale when stale/terminating.
+    let pending_obs = ResumeObservation {
+        request: origin.clone(),
+        current_request: origin.clone(),
+        readiness: CurrentResumeReadiness::Pending,
+    };
+    assert_eq!(
+        resuming.accept_lifecycle_resume_observation(&pending_obs),
+        Err(DecisionError::Unavailable)
+    );
+    let mut stale_pending = pending_obs.clone();
+    stale_pending.current_request.accepted_version += 1;
+    assert_eq!(
+        resuming.accept_lifecycle_resume_observation(&stale_pending),
+        Err(DecisionError::Stale)
+    );
+
+    // StateLost is accepted directly for Resume and blocks subsequent Observed with Conflict.
+    let loss_obs = ResumeObservation {
+        request: origin.clone(),
+        current_request: origin.clone(),
+        readiness: CurrentResumeReadiness::StateLost,
+    };
+    let lost = resuming
+        .accept_lifecycle_resume_observation(&loss_obs)
+        .unwrap();
+    assert_eq!(lost.sandboxes()[0].phase(), SessionPhase::StateLost);
+    assert_eq!(
+        lost.accept_lifecycle_resume_observation(&ready(&origin)),
+        Err(DecisionError::Conflict)
+    );
+
+    // Observed -> RecordRunning, then identical replay -> KeepExisting, mismatch -> Conflict.
+    let running = resuming
+        .accept_lifecycle_resume_observation(&ready(&origin))
+        .unwrap();
+    assert_eq!(running.sandboxes()[0].phase(), SessionPhase::Running);
+    assert_eq!(
+        running.accept_lifecycle_resume_observation(&ready(&origin)),
+        Ok(running.clone())
+    );
+    let mut mismatched = ready(&origin);
+    if let CurrentResumeReadiness::Observed { facts } = &mut mismatched.readiness {
+        facts.end_at_ms += 1;
+    }
+    assert_eq!(
+        running.accept_lifecycle_resume_observation(&mismatched),
+        Err(DecisionError::Conflict)
+    );
+
+    // Resume admission rejects Running phase (without unloaded source) via permits_resume_admission.
+    let mut retry_key = origin.request.binding.key.clone();
+    retry_key.sequence = 4.try_into().unwrap();
+    assert_eq!(
+        running.accept_lifecycle(
+            &owner,
+            &LifecycleSubmission::Resume {
+                key: retry_key,
+                session: origin.request.binding.session.clone(),
+                expected_version: origin.accepted_version,
+            },
+            180,
+        ),
+        Err(DecisionError::Conflict)
+    );
+
+    // Destroyed/terminating session rejects Pending/StateLost/Observed with Stale.
+    let mut destroy_key = origin.request.binding.key.clone();
+    destroy_key.sequence = 5.try_into().unwrap();
+    let (terminating, _) = lost
+        .accept_lifecycle(
+            &owner,
+            &LifecycleSubmission::Destroy {
+                key: destroy_key,
+                session: origin.request.binding.session.clone(),
+                expected_version: origin.accepted_version,
+            },
+            185,
+        )
+        .unwrap();
+    assert_eq!(
+        terminating.accept_lifecycle_resume_observation(&pending_obs),
+        Err(DecisionError::Stale)
+    );
+    assert_eq!(
+        terminating.accept_lifecycle_resume_observation(&ready(&origin)),
+        Err(DecisionError::Stale)
+    );
+}

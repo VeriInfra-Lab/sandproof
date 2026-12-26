@@ -116,12 +116,12 @@ fn known(directory: &File, names: &[&str]) -> Result<(), RuntimeError> {
         let entry = entry.map_err(os_error)?;
         let name = entry.file_name().to_bytes();
         if name != b"." && name != b".." {
-            if let Ok(name_str) = std::str::from_utf8(name)
-                && !allow_artifact_retirement(is_base_template_artifact_name(name_str), true)
-            {
-                return Err(invalid("base template artifact cannot be retired"));
-            }
-            if !names.iter().any(|known| known.as_bytes() == name) {
+            let is_known = names.iter().any(|known| known.as_bytes() == name);
+            let is_base = std::str::from_utf8(name).is_ok_and(is_base_template_artifact_name);
+            if !allow_artifact_retirement(is_base, is_known) {
+                if is_base {
+                    return Err(invalid("base template artifact cannot be retired"));
+                }
                 return Err(invalid("unplanned entry in retiring material directory"));
             }
         }
@@ -307,14 +307,14 @@ impl SnapshotStore {
                 .iter()
                 .any(|prefix| is_base_template_artifact_name(&key_name(prefix, &plan.key)))
             || has_base_template_artifact_entry(&self.directory)?;
-        if !allow_artifact_retirement(is_base_artifact, true) {
-            return Err(invalid("base template artifact cannot be retired"));
-        }
         let closure_retirement_ok = plan.version == 1
             && plan.markers.len() == MARKERS.len()
             && !(plan.stage.is_some() && plan.capture.is_some())
             && DirectoryIdentity::capture(&self.directory)? == plan.parent;
-        if !allow_artifact_retirement(false, closure_retirement_ok) {
+        if !allow_artifact_retirement(is_base_artifact, closure_retirement_ok) {
+            if is_base_artifact {
+                return Err(invalid("base template artifact cannot be retired"));
+            }
             return Err(invalid("material retirement store or shape differs"));
         }
         RetiredDirectory::verify(&self.directory, &stage_name, plan.stage.as_ref(), &FILES)?;

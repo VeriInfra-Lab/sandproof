@@ -185,8 +185,13 @@ theorem startup_slot_launch_action_exhaustive_ok :
     StartupSlotLaunchActionExhaustive := by
   intro durable_phase observed_phase
   cases durable_phase <;> cases observed_phase with
-  | none => simp [startup_slot_launch_action]
-  | some obs => cases obs <;> simp [startup_slot_launch_action]
+  | none =>
+    simp [startup_slot_launch_action,
+      application.coordinator.recovery.host_slot_requires_launch_options, bind_tc_ok]
+  | some obs =>
+    cases obs <;>
+      simp [startup_slot_launch_action,
+        application.coordinator.recovery.host_slot_requires_launch_options, bind_tc_ok]
 
 private def isAbsentB : ObservedProcessState → Bool
   | .Absent => true
@@ -527,51 +532,121 @@ private theorem eval_t_absent_clean
               Bool.not_true, Bool.not_false, ↓reduceIte, Bool.false_eq_true,
               bind_tc_ok, uncurry_apply_pair])
 
+private def tailOrHelperAction
+    (hp : Bool)
+    (vr : Option ObservedVmRecordAudit)
+    (nr : Option ObservedNetworkRecordAudit)
+    (sp : Phase)
+    (has_net has_disk has_cg live : Bool) : ObservedSlotAuditAction :=
+  if match vr with | some vm => !vm.identity_matches | none => false then
+    ObservedSlotAuditAction.RejectVmIdentityMismatch
+  else if match vr with
+          | some vm =>
+            vm.identity_matches && vm.reclaimed && (has_net || has_disk || has_cg || live)
+          | none => false then
+    ObservedSlotAuditAction.RejectReclaimedVmResidue
+  else if match nr with | some net => !net.identity_matches | none => false then
+    ObservedSlotAuditAction.RejectNetworkIdentityMismatch
+  else if match nr with
+          | some net => net.identity_matches && net.reclaimed && has_net
+          | none => false then
+    ObservedSlotAuditAction.RejectReclaimedNetworkResidue
+  else if hp then
+    ObservedSlotAuditAction.AcceptHelperPending
+  else if isDestroyedB sp && live then
+    ObservedSlotAuditAction.RejectDestroyedLiveVm
+  else
+    ObservedSlotAuditAction.Accept
+
+private theorem eval_hp_true
+    (sp : Phase) (ab fp cp : Bool) (ps : ObservedProcessState) (hn hd hc : Bool)
+    (up : UncertainPrepareStatus)
+    (vr : Option ObservedVmRecordAudit) (nr : Option ObservedNetworkRecordAudit) :
+    audit_observed_slot_state ⟨sp, true, ⟨ab, fp⟩, cp, ps, ⟨hn, hd, hc⟩, up, vr, nr⟩ =
+    ok (if (ab || fp) && ((ab && !isAbsentB ps) || hn || hd || hc) then
+          ObservedSlotAuditAction.RejectFailedPrepareResidue
+        else
+          tailOrHelperAction true vr nr sp hn hd hc (isLiveB ps)) := by
+  unfold audit_observed_slot_state
+  cases ab <;> cases fp <;> cases ps <;> cases hn <;> cases hd <;> cases hc
+  all_goals
+    simp only [isAbsentB, isLiveB, tailOrHelperAction,
+      Bool.true_and, Bool.false_and, Bool.and_true, Bool.and_false,
+      Bool.true_or, Bool.false_or, Bool.or_true, Bool.or_false,
+      Bool.not_true, Bool.not_false, ↓reduceIte, Bool.false_eq_true,
+      bind_tc_ok, uncurry_apply_pair]
+  all_goals
+    cases vr with
+    | none =>
+      cases nr with
+      | none => simp
+      | some net =>
+        rcases net with ⟨ni, nre⟩
+        cases ni <;> cases nre <;> simp
+    | some vm =>
+      rcases vm with ⟨vi, vre⟩
+      cases vi <;> cases vre <;>
+        (cases nr with
+        | none => simp
+        | some net =>
+          rcases net with ⟨ni, nre⟩
+          cases ni <;> cases nre <;> simp)
+
+private theorem tailAction_eq_tailOrHelperAction_false
+    (vr : Option ObservedVmRecordAudit) (nr : Option ObservedNetworkRecordAudit)
+    (sp : Phase) (hn hd hc live : Bool) :
+    tailAction vr nr sp hn hd hc live = tailOrHelperAction false vr nr sp hn hd hc live := by
+  unfold tailAction tailOrHelperAction
+  split_ifs <;> rfl
+
 private theorem audit_observed_slot_state_eval (input : ObservedSlotAuditInput) :
     audit_observed_slot_state input = ok (
-      if input.helper_pending then
-        ObservedSlotAuditAction.AcceptHelperPending
-      else if (input.prepare_flags.aborted_unlaunched || input.prepare_flags.failed_prepare_reclaimed) &&
-              ((input.prepare_flags.aborted_unlaunched && !isAbsentB input.process_state) ||
-               input.resources.has_network || input.resources.has_disk || input.resources.has_cgroup) then
+      if (input.prepare_flags.aborted_unlaunched || input.prepare_flags.failed_prepare_reclaimed) &&
+         ((input.prepare_flags.aborted_unlaunched && !isAbsentB input.process_state) ||
+          input.resources.has_network || input.resources.has_disk || input.resources.has_cgroup) then
         ObservedSlotAuditAction.RejectFailedPrepareResidue
-      else if input.claim_present && isAbsentB input.process_state &&
+      else if !input.helper_pending && input.claim_present && isAbsentB input.process_state &&
               !input.prepare_flags.aborted_unlaunched &&
               (isDestroyedB input.sandbox_phase || isUncertainAbsentB input.uncertain_prepare) then
         ObservedSlotAuditAction.RejectClaimWithoutProcess
-      else if input.claim_present && isAbsentB input.process_state &&
+      else if !input.helper_pending && input.claim_present && isAbsentB input.process_state &&
               !input.prepare_flags.aborted_unlaunched &&
               !isDestroyedB input.sandbox_phase &&
               isUncertainNotQueriedB input.uncertain_prepare then
         ObservedSlotAuditAction.RequireCurrentUncertainPrepare
       else
-        tailAction input.vm_record input.network_record input.sandbox_phase
-          input.resources.has_network input.resources.has_disk input.resources.has_cgroup
-          (isLiveB input.process_state)) := by
+        tailOrHelperAction input.helper_pending input.vm_record input.network_record
+          input.sandbox_phase input.resources.has_network input.resources.has_disk
+          input.resources.has_cgroup (isLiveB input.process_state)) := by
   rcases input with
     ⟨sp, hp, ⟨ab, fp⟩, cp, ps, ⟨hn, hd, hc⟩, up, vr, nr⟩
   cases hp
-  · cases ab
+  · simp only [Bool.not_false, Bool.true_and, tailAction_eq_tailOrHelperAction_false]
+    cases ab
     · cases fp
       · cases cp
-        · simpa using eval_f_f_f sp ps hn hd hc up vr nr
+        · simpa [tailAction_eq_tailOrHelperAction_false] using eval_f_f_f sp ps hn hd hc up vr nr
         · cases ps
-          · simpa [isAbsentB, isLiveB] using eval_f_f_t_absent sp hn hd hc up vr nr
-          · simpa [isAbsentB] using eval_f_f_t_nonabsent sp .Stopped hn hd hc up vr nr (by intro h; cases h)
-          · simpa [isAbsentB] using eval_f_f_t_nonabsent sp .LiveOrUnknown hn hd hc up vr nr (by intro h; cases h)
+          · simpa [isAbsentB, isLiveB, tailAction_eq_tailOrHelperAction_false] using
+              eval_f_f_t_absent sp hn hd hc up vr nr
+          · simpa [isAbsentB, tailAction_eq_tailOrHelperAction_false] using
+              eval_f_f_t_nonabsent sp .Stopped hn hd hc up vr nr (by intro h; cases h)
+          · simpa [isAbsentB, tailAction_eq_tailOrHelperAction_false] using
+              eval_f_f_t_nonabsent sp .LiveOrUnknown hn hd hc up vr nr (by intro h; cases h)
       · cases hn <;> cases hd <;> cases hc
-        · simpa using eval_f_t_clean sp cp ps up vr nr
+        · simpa [tailAction_eq_tailOrHelperAction_false] using eval_f_t_clean sp cp ps up vr nr
         all_goals unfold audit_observed_slot_state; cases ps <;> simp [isAbsentB]
     · cases ps
       · cases hn <;> cases hd <;> cases hc
-        · simpa [isAbsentB, isLiveB] using eval_t_absent_clean sp fp cp up vr nr
+        · simpa [isAbsentB, isLiveB, tailAction_eq_tailOrHelperAction_false] using
+            eval_t_absent_clean sp fp cp up vr nr
         all_goals unfold audit_observed_slot_state; simp [isAbsentB]
       · unfold audit_observed_slot_state; cases hn <;> cases hd <;> cases hc <;> simp [isAbsentB]
       · unfold audit_observed_slot_state; cases hn <;> cases hd <;> cases hc <;> simp [isAbsentB]
-  · unfold audit_observed_slot_state; simp
+  · simpa using eval_hp_true sp ab fp cp ps hn hd hc up vr nr
 
-private theorem tailAction_exhaustive
-    (vr : Option ObservedVmRecordAudit) (nr : Option ObservedNetworkRecordAudit)
+private theorem tailOrHelperAction_exhaustive
+    (hp : Bool) (vr : Option ObservedVmRecordAudit) (nr : Option ObservedNetworkRecordAudit)
     (sp : Phase) (hn hd hc live : Bool) :
     let anyRes := hn = true ∨ hd = true ∨ hc = true
     let vmMis := ∃ vm, vr = some vm ∧ vm.identity_matches = false
@@ -579,15 +654,16 @@ private theorem tailAction_exhaustive
     let netMis := ∃ net, nr = some net ∧ net.identity_matches = false
     let netRes := ∃ net, nr = some net ∧ net.identity_matches = true ∧ net.reclaimed = true ∧ hn = true
     let desLive := sp = Phase.Destroyed ∧ live = true
-    let t := tailAction vr nr sp hn hd hc live
+    let t := tailOrHelperAction hp vr nr sp hn hd hc live
     (t = ObservedSlotAuditAction.RejectVmIdentityMismatch ↔ vmMis) ∧
     (t = ObservedSlotAuditAction.RejectReclaimedVmResidue ↔ ¬vmMis ∧ vmRes) ∧
     (t = ObservedSlotAuditAction.RejectNetworkIdentityMismatch ↔ ¬vmMis ∧ ¬vmRes ∧ netMis) ∧
     (t = ObservedSlotAuditAction.RejectReclaimedNetworkResidue ↔ ¬vmMis ∧ ¬vmRes ∧ ¬netMis ∧ netRes) ∧
-    (t = ObservedSlotAuditAction.RejectDestroyedLiveVm ↔ ¬vmMis ∧ ¬vmRes ∧ ¬netMis ∧ ¬netRes ∧ desLive) ∧
-    (t = ObservedSlotAuditAction.Accept ↔ ¬vmMis ∧ ¬vmRes ∧ ¬netMis ∧ ¬netRes ∧ ¬desLive) := by
+    (t = ObservedSlotAuditAction.AcceptHelperPending ↔ hp = true ∧ ¬vmMis ∧ ¬vmRes ∧ ¬netMis ∧ ¬netRes) ∧
+    (t = ObservedSlotAuditAction.RejectDestroyedLiveVm ↔ hp = false ∧ ¬vmMis ∧ ¬vmRes ∧ ¬netMis ∧ ¬netRes ∧ desLive) ∧
+    (t = ObservedSlotAuditAction.Accept ↔ hp = false ∧ ¬vmMis ∧ ¬vmRes ∧ ¬netMis ∧ ¬netRes ∧ ¬desLive) := by
   dsimp only
-  unfold tailAction
+  unfold tailOrHelperAction
   generalize hb1 : (match vr with | some vm => !vm.identity_matches | none => false) = b1
   cases b1
   · simp only [Bool.false_eq_true, ↓reduceIte]
@@ -615,19 +691,17 @@ private theorem tailAction_exhaustive
         · simp only [Bool.false_eq_true, ↓reduceIte]
           have hn2 : ¬∃ net, nr = some net ∧ net.identity_matches = true ∧ net.reclaimed = true ∧ hn = true := by
             rintro ⟨net, hnr, hid, hrec, hhn⟩; simp [hnr, hid, hrec, hhn] at hb4
-          cases hdl : (isDestroyedB sp && live)
+          cases hp
           · simp only [Bool.false_eq_true, ↓reduceIte]
-            have hdl' : ¬(sp = Phase.Destroyed ∧ live = true) := by
-              rintro ⟨rfl, rfl⟩; simp [isDestroyedB] at hdl
-            simp only [hv1, hv2, hn1, hn2, hdl', not_false_eq_true, true_and,
-              reduceCtorEq, iff_self, and_self]
-          · simp only [↓reduceIte]
-            simp only [Bool.and_eq_true, isDestroyedB_eq_true] at hdl
-            have hv2' : ¬∃ vm, vr = some vm ∧ vm.identity_matches = true ∧ vm.reclaimed = true ∧
-                ((hn = true ∨ hd = true ∨ hc = true) ∨ True) := by
-              intro h; exact hv2 (by simpa [hdl.2] using h)
-            simp only [hv1, hv2', hn1, hn2, hdl, not_false_eq_true, not_true_eq_false,
-              and_false, reduceCtorEq, iff_self, and_self]
+            cases hdl : (isDestroyedB sp && live)
+            · simp only [Bool.false_eq_true, ↓reduceIte]
+              have hdl' : ¬(sp = Phase.Destroyed ∧ live = true) := by
+                rintro ⟨rfl, rfl⟩; simp [isDestroyedB] at hdl
+              simp [hv1, hv2, hn1, hn2, hdl']
+            · simp only [↓reduceIte]
+              simp only [Bool.and_eq_true, isDestroyedB_eq_true] at hdl
+              simp [hv1, hv2, hn1, hn2, hdl]
+          · simp [hv1, hv2, hn1, hn2]
         · simp only [↓reduceIte]
           have hn2 : ∃ net, nr = some net ∧ net.identity_matches = true ∧ net.reclaimed = true ∧ hn = true := by
             cases nr with
@@ -658,16 +732,15 @@ private theorem tailAction_exhaustive
       | some vm => exact ⟨vm, rfl, by simpa using hb1⟩
     simp [hv]
 
-private theorem tailAction_ne_early
-    (vr : Option ObservedVmRecordAudit) (nr : Option ObservedNetworkRecordAudit)
+private theorem tailOrHelperAction_ne_early
+    (hp : Bool) (vr : Option ObservedVmRecordAudit) (nr : Option ObservedNetworkRecordAudit)
     (sp : Phase) (hn hd hc live : Bool) :
-    let t := tailAction vr nr sp hn hd hc live
-    t ≠ ObservedSlotAuditAction.AcceptHelperPending ∧
+    let t := tailOrHelperAction hp vr nr sp hn hd hc live
     t ≠ ObservedSlotAuditAction.RejectFailedPrepareResidue ∧
     t ≠ ObservedSlotAuditAction.RejectClaimWithoutProcess ∧
     t ≠ ObservedSlotAuditAction.RequireCurrentUncertainPrepare := by
   dsimp only
-  unfold tailAction
+  unfold tailOrHelperAction
   by_cases h1 : (match vr with | some vm => !vm.identity_matches | none => false) = true
   · rw [if_pos h1]; simp
   · rw [if_neg h1]
@@ -681,7 +754,9 @@ private theorem tailAction_ne_early
           | some net => net.identity_matches && net.reclaimed && hn
           | none => false) = b4
         cases b4 <;> simp only [↓reduceIte, Bool.false_eq_true]
-        · cases (isDestroyedB sp && live) <;> simp
+        · cases hp
+          · cases (isDestroyedB sp && live) <;> simp
+          · simp
         · simp
       · simp
     · simp
@@ -691,117 +766,170 @@ theorem audit_observed_slot_state_exhaustive_ok :
     AuditObservedSlotStateExhaustive := by
   intro input
   rw [audit_observed_slot_state_eval]
-  by_cases h1 : input.helper_pending = true
-  · simp [h1]
-  · simp only [h1, Bool.false_eq_true, ↓reduceIte, not_false_eq_true, true_and]
-    by_cases h2 :
-        (input.prepare_flags.aborted_unlaunched = true ∨
-         input.prepare_flags.failed_prepare_reclaimed = true) ∧
-        ((input.prepare_flags.aborted_unlaunched = true ∧
-            input.process_state ≠ ObservedProcessState.Absent) ∨
-         (input.resources.has_network = true ∨
-          input.resources.has_disk = true ∨
-          input.resources.has_cgroup = true))
-    · have hb2 :
+  by_cases h2 :
+      (input.prepare_flags.aborted_unlaunched = true ∨
+       input.prepare_flags.failed_prepare_reclaimed = true) ∧
+      ((input.prepare_flags.aborted_unlaunched = true ∧
+          input.process_state ≠ ObservedProcessState.Absent) ∨
+       (input.resources.has_network = true ∨
+        input.resources.has_disk = true ∨
+        input.resources.has_cgroup = true))
+  · have hb2 :
+        ((input.prepare_flags.aborted_unlaunched ||
+            input.prepare_flags.failed_prepare_reclaimed) &&
+          ((input.prepare_flags.aborted_unlaunched && !isAbsentB input.process_state) ||
+            input.resources.has_network || input.resources.has_disk ||
+            input.resources.has_cgroup)) = true := by
+      simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', isAbsentB_eq_false]
+      tauto
+    rw [if_pos hb2]
+    simp [h2]
+  · have hb2 :
+        ((input.prepare_flags.aborted_unlaunched ||
+            input.prepare_flags.failed_prepare_reclaimed) &&
+          ((input.prepare_flags.aborted_unlaunched && !isAbsentB input.process_state) ||
+            input.resources.has_network || input.resources.has_disk ||
+            input.resources.has_cgroup)) = false := by
+      cases h :
           ((input.prepare_flags.aborted_unlaunched ||
               input.prepare_flags.failed_prepare_reclaimed) &&
             ((input.prepare_flags.aborted_unlaunched && !isAbsentB input.process_state) ||
               input.resources.has_network || input.resources.has_disk ||
-              input.resources.has_cgroup)) = true := by
-        simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', isAbsentB_eq_false]
+              input.resources.has_cgroup))
+      · rfl
+      · exfalso
+        simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', isAbsentB_eq_false] at h
+        exact h2 (by tauto)
+    rw [if_neg (by simp [hb2])]
+    by_cases h3 :
+        input.helper_pending = false ∧
+        (input.claim_present = true ∧
+         input.process_state = ObservedProcessState.Absent ∧
+         input.prepare_flags.aborted_unlaunched = false) ∧
+        (input.sandbox_phase = Phase.Destroyed ∨
+         input.uncertain_prepare = UncertainPrepareStatus.Absent)
+    · have hb3 :
+          (!input.helper_pending && input.claim_present && isAbsentB input.process_state &&
+            !input.prepare_flags.aborted_unlaunched &&
+            (isDestroyedB input.sandbox_phase || isUncertainAbsentB input.uncertain_prepare)) = true := by
+        simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', isAbsentB_eq_true,
+          isDestroyedB_eq_true, isUncertainAbsentB_eq_true]
         tauto
-      rw [if_pos hb2]
-      simp [h2]
-    · have hb2 :
-          ((input.prepare_flags.aborted_unlaunched ||
-              input.prepare_flags.failed_prepare_reclaimed) &&
-            ((input.prepare_flags.aborted_unlaunched && !isAbsentB input.process_state) ||
-              input.resources.has_network || input.resources.has_disk ||
-              input.resources.has_cgroup)) = false := by
+      rw [if_pos hb3]
+      rcases h3 with ⟨hhp, ⟨hc, hp, hab⟩, hd | hu⟩
+      · simp [h2, hhp, hc, hp, hab, hd]
+      · simp [h2, hhp, hc, hp, hab, hu]
+    · have hb3 :
+          (!input.helper_pending && input.claim_present && isAbsentB input.process_state &&
+            !input.prepare_flags.aborted_unlaunched &&
+            (isDestroyedB input.sandbox_phase || isUncertainAbsentB input.uncertain_prepare)) = false := by
         cases h :
-            ((input.prepare_flags.aborted_unlaunched ||
-                input.prepare_flags.failed_prepare_reclaimed) &&
-              ((input.prepare_flags.aborted_unlaunched && !isAbsentB input.process_state) ||
-                input.resources.has_network || input.resources.has_disk ||
-                input.resources.has_cgroup))
+            (!input.helper_pending && input.claim_present && isAbsentB input.process_state &&
+              !input.prepare_flags.aborted_unlaunched &&
+              (isDestroyedB input.sandbox_phase || isUncertainAbsentB input.uncertain_prepare))
         · rfl
         · exfalso
-          simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', isAbsentB_eq_false] at h
-          exact h2 (by tauto)
-      rw [if_neg (by simp [hb2])]
-      simp only [h2, not_false_eq_true, true_and, iff_false]
-      by_cases h3 :
+          simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', isAbsentB_eq_true,
+            isDestroyedB_eq_true, isUncertainAbsentB_eq_true] at h
+          exact h3 (by tauto)
+      rw [if_neg (by simp [hb3])]
+      by_cases h4 :
+          input.helper_pending = false ∧
           (input.claim_present = true ∧
            input.process_state = ObservedProcessState.Absent ∧
            input.prepare_flags.aborted_unlaunched = false) ∧
-          (input.sandbox_phase = Phase.Destroyed ∨
-           input.uncertain_prepare = UncertainPrepareStatus.Absent)
-      · have hb3 :
-            (input.claim_present && isAbsentB input.process_state &&
+          input.sandbox_phase ≠ Phase.Destroyed ∧
+          input.uncertain_prepare = UncertainPrepareStatus.NotQueried
+      · have hb4 :
+            (!input.helper_pending && input.claim_present && isAbsentB input.process_state &&
               !input.prepare_flags.aborted_unlaunched &&
-              (isDestroyedB input.sandbox_phase || isUncertainAbsentB input.uncertain_prepare)) = true := by
-          simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', isAbsentB_eq_true,
-            isDestroyedB_eq_true, isUncertainAbsentB_eq_true]
+              !isDestroyedB input.sandbox_phase &&
+              isUncertainNotQueriedB input.uncertain_prepare) = true := by
+          simp only [Bool.and_eq_true, Bool.not_eq_true', isAbsentB_eq_true,
+            isDestroyedB_eq_false, isUncertainNotQueriedB_eq_true]
           tauto
-        rw [if_pos hb3]
-        rcases h3 with ⟨⟨hc, hp, hab⟩, hd | hu⟩
-        · simp [hc, hp, hab, hd]
-        · simp [hc, hp, hab, hu]
-      · have hb3 :
-            (input.claim_present && isAbsentB input.process_state &&
+        rw [if_pos hb4]
+        simp [h2, h3, h4]
+      · have hb4 :
+            (!input.helper_pending && input.claim_present && isAbsentB input.process_state &&
               !input.prepare_flags.aborted_unlaunched &&
-              (isDestroyedB input.sandbox_phase || isUncertainAbsentB input.uncertain_prepare)) = false := by
+              !isDestroyedB input.sandbox_phase &&
+              isUncertainNotQueriedB input.uncertain_prepare) = false := by
           cases h :
-              (input.claim_present && isAbsentB input.process_state &&
+              (!input.helper_pending && input.claim_present && isAbsentB input.process_state &&
                 !input.prepare_flags.aborted_unlaunched &&
-                (isDestroyedB input.sandbox_phase || isUncertainAbsentB input.uncertain_prepare))
+                !isDestroyedB input.sandbox_phase &&
+                isUncertainNotQueriedB input.uncertain_prepare)
           · rfl
           · exfalso
-            simp only [Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true', isAbsentB_eq_true,
-              isDestroyedB_eq_true, isUncertainAbsentB_eq_true] at h
-            exact h3 (by tauto)
-        rw [if_neg (by simp [hb3])]
-        by_cases h4 :
-            (input.claim_present = true ∧
-             input.process_state = ObservedProcessState.Absent ∧
-             input.prepare_flags.aborted_unlaunched = false) ∧
-            input.sandbox_phase ≠ Phase.Destroyed ∧
-            input.uncertain_prepare = UncertainPrepareStatus.NotQueried
-        · have hb4 :
-              (input.claim_present && isAbsentB input.process_state &&
-                !input.prepare_flags.aborted_unlaunched &&
-                !isDestroyedB input.sandbox_phase &&
-                isUncertainNotQueriedB input.uncertain_prepare) = true := by
             simp only [Bool.and_eq_true, Bool.not_eq_true', isAbsentB_eq_true,
-              isDestroyedB_eq_false, isUncertainNotQueriedB_eq_true]
-            tauto
-          rw [if_pos hb4]
-          simp [h4]
-        · have hb4 :
-              (input.claim_present && isAbsentB input.process_state &&
-                !input.prepare_flags.aborted_unlaunched &&
-                !isDestroyedB input.sandbox_phase &&
-                isUncertainNotQueriedB input.uncertain_prepare) = false := by
-            cases h :
-                (input.claim_present && isAbsentB input.process_state &&
-                  !input.prepare_flags.aborted_unlaunched &&
-                  !isDestroyedB input.sandbox_phase &&
-                  isUncertainNotQueriedB input.uncertain_prepare)
-            · rfl
-            · exfalso
-              simp only [Bool.and_eq_true, Bool.not_eq_true', isAbsentB_eq_true,
-                isDestroyedB_eq_false, isUncertainNotQueriedB_eq_true] at h
-              exact h4 (by tauto)
-          rw [if_neg (by simp [hb4])]
-          rcases tailAction_ne_early input.vm_record input.network_record input.sandbox_phase
-            input.resources.has_network input.resources.has_disk input.resources.has_cgroup
-            (isLiveB input.process_state) with ⟨hne1, hne2, hne3, hne4⟩
-          have htail := tailAction_exhaustive input.vm_record input.network_record input.sandbox_phase
-            input.resources.has_network input.resources.has_disk input.resources.has_cgroup
-            (isLiveB input.process_state)
-          simp only [h3, h4, not_false_eq_true, true_and, isLiveB_eq_true, ok.injEq,
-            hne1, hne2, hne3, hne4] at htail ⊢
-          exact htail
+              isDestroyedB_eq_false, isUncertainNotQueriedB_eq_true] at h
+            exact h4 (by tauto)
+        rw [if_neg (by simp [hb4])]
+        rcases tailOrHelperAction_ne_early input.helper_pending input.vm_record input.network_record
+          input.sandbox_phase input.resources.has_network input.resources.has_disk
+          input.resources.has_cgroup (isLiveB input.process_state) with ⟨hne2, hne3, hne4⟩
+        have htail := tailOrHelperAction_exhaustive input.helper_pending input.vm_record
+          input.network_record input.sandbox_phase input.resources.has_network
+          input.resources.has_disk input.resources.has_cgroup (isLiveB input.process_state)
+        have hhpF : ¬input.helper_pending = true ↔ input.helper_pending = false := by
+          cases input.helper_pending <;> simp
+        simp only [isLiveB_eq_true, ok.injEq, h2, hne2, hne3, hne4,
+          not_false_eq_true, true_and, false_iff, iff_false] at htail ⊢
+        rcases htail with ⟨hvm1, hvm2, hnet1, hnet2, hhpA, hdes, hacc⟩
+        have hc3 : ¬(¬input.helper_pending = true ∧
+            ((input.claim_present = true ∧ input.process_state = ObservedProcessState.Absent ∧
+                input.prepare_flags.aborted_unlaunched = false) ∧
+              (input.sandbox_phase = Phase.Destroyed ∨
+                input.uncertain_prepare = UncertainPrepareStatus.Absent))) := by
+          simpa [hhpF] using h3
+        have hc4 : ¬(¬input.helper_pending = true ∧
+            ((input.claim_present = true ∧ input.process_state = ObservedProcessState.Absent ∧
+                input.prepare_flags.aborted_unlaunched = false) ∧
+              input.sandbox_phase ≠ Phase.Destroyed ∧
+              input.uncertain_prepare = UncertainPrepareStatus.NotQueried)) := by
+          simpa [hhpF] using h4
+        have hOr : input.helper_pending = true ∨
+            (¬((input.claim_present = true ∧ input.process_state = ObservedProcessState.Absent ∧
+                input.prepare_flags.aborted_unlaunched = false) ∧
+               (input.sandbox_phase = Phase.Destroyed ∨
+                input.uncertain_prepare = UncertainPrepareStatus.Absent)) ∧
+             ¬((input.claim_present = true ∧ input.process_state = ObservedProcessState.Absent ∧
+                input.prepare_flags.aborted_unlaunched = false) ∧
+               input.sandbox_phase ≠ Phase.Destroyed ∧
+               input.uncertain_prepare = UncertainPrepareStatus.NotQueried)) := by
+          cases hhpv : input.helper_pending
+          · right
+            simp only [hhpv, Bool.false_eq_true, not_false_eq_true, true_and] at hc3 hc4
+            exact ⟨hc3, hc4⟩
+          · left; rfl
+        refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+        · exact hhpA
+        · exact hc3
+        · exact hc4
+        · exact ⟨fun h => ⟨hOr, hvm1.mp h⟩, fun ⟨_, hm⟩ => hvm1.mpr hm⟩
+        · exact ⟨fun h => let ⟨hn1, hn2⟩ := hvm2.mp h; ⟨hOr, hn1, hn2⟩,
+            fun ⟨_, hn1, hn2⟩ => hvm2.mpr ⟨hn1, hn2⟩⟩
+        · exact ⟨fun h => let ⟨hn1, hn2, hn3⟩ := hnet1.mp h; ⟨hOr, hn1, hn2, hn3⟩,
+            fun ⟨_, hn1, hn2, hn3⟩ => hnet1.mpr ⟨hn1, hn2, hn3⟩⟩
+        · exact ⟨fun h => let ⟨hn1, hn2, hn3, hn4⟩ := hnet2.mp h; ⟨hOr, hn1, hn2, hn3, hn4⟩,
+            fun ⟨_, hn1, hn2, hn3, hn4⟩ => hnet2.mpr ⟨hn1, hn2, hn3, hn4⟩⟩
+        · constructor
+          · intro h
+            rcases hdes.mp h with ⟨hf, h1, h2', h3', h4', h5⟩
+            have hnt : ¬input.helper_pending = true := by simp [hf]
+            simp only [hnt, not_false_eq_true, true_and] at hc3 hc4
+            exact ⟨hnt, hc3, hc4, h1, h2', h3', h4', h5⟩
+          · rintro ⟨hnt, _, _, h1, h2', h3', h4', h5⟩
+            exact hdes.mpr ⟨hhpF.mp hnt, h1, h2', h3', h4', h5⟩
+        · constructor
+          · intro h
+            rcases hacc.mp h with ⟨hf, h1, h2', h3', h4', h5⟩
+            have hnt : ¬input.helper_pending = true := by simp [hf]
+            simp only [hnt, not_false_eq_true, true_and] at hc3 hc4
+            exact ⟨hnt, hc3, hc4, h1, h2', h3', h4', h5⟩
+          · rintro ⟨hnt, _, _, h1, h2', h3', h4', h5⟩
+            exact hacc.mpr ⟨hhpF.mp hnt, h1, h2', h3', h4', h5⟩
 
 @[qedup.proof of := AuditObservedSlotStateLazyQueryResolves]
 theorem audit_observed_slot_state_lazy_query_resolves_ok :
@@ -818,37 +946,61 @@ theorem audit_observed_slot_state_lazy_query_resolves_ok :
 @[qedup.proof of := AuditObservedSlotStateGuardsDestroyedAndReclaimed]
 theorem audit_observed_slot_state_guards_destroyed_and_reclaimed_ok :
     AuditObservedSlotStateGuardsDestroyedAndReclaimed := by
-  intro input hacc
-  rcases ((audit_observed_slot_state_exhaustive_ok input).2.2.2.2.2.2.2.2.2).mp hacc with
-    ⟨hh, hfp, hcr, hcq, hvi, hvr, hni, hnr, hdl⟩
-  refine ⟨?_, hfp, hdl, ?_, ?_, ?_⟩
-  · cases h : input.helper_pending <;> simp_all
-  · intro vm hvm
-    have hid : vm.identity_matches = true := by
-      cases h : vm.identity_matches
-      · exfalso; exact hvi ⟨vm, hvm, h⟩
+  intro input
+  constructor
+  · intro hacc
+    rcases ((audit_observed_slot_state_exhaustive_ok input).2.2.2.2.2.2.2.2.2).mp hacc with
+      ⟨hh, hfp, hcr, hcq, hvi, hvr, hni, hnr, hdl⟩
+    refine ⟨?_, hfp, hdl, ?_, ?_, ?_⟩
+    · cases h : input.helper_pending <;> simp_all
+    · intro vm hvm
+      have hid : vm.identity_matches = true := by
+        cases h : vm.identity_matches
+        · exfalso; exact hvi ⟨vm, hvm, h⟩
+        · rfl
+      refine ⟨hid, fun hrec =>
+        ⟨fun hres => hvr ⟨vm, hvm, hid, hrec, Or.inl hres⟩,
+         fun hlive => hvr ⟨vm, hvm, hid, hrec, Or.inr hlive⟩⟩⟩
+    · intro net hnet
+      have hid : net.identity_matches = true := by
+        cases h : net.identity_matches
+        · exfalso; exact hni ⟨net, hnet, h⟩
+        · rfl
+      refine ⟨hid, ?_⟩
+      intro hrec
+      cases h : input.resources.has_network
       · rfl
-    refine ⟨hid, fun hrec =>
-      ⟨fun hres => hvr ⟨vm, hvm, hid, hrec, Or.inl hres⟩,
-       fun hlive => hvr ⟨vm, hvm, hid, hrec, Or.inr hlive⟩⟩⟩
-  · intro net hnet
-    have hid : net.identity_matches = true := by
-      cases h : net.identity_matches
-      · exfalso; exact hni ⟨net, hnet, h⟩
+      · exfalso; exact hnr ⟨net, hnet, hid, hrec, h⟩
+    · intro hgate
+      have hnd : input.sandbox_phase ≠ Phase.Destroyed := by
+        intro hd
+        exact hcr ⟨hgate, Or.inl hd⟩
+      refine ⟨hnd, ?_⟩
+      cases h : input.uncertain_prepare
+      · exfalso; exact hcq ⟨hgate, hnd, h⟩
       · rfl
-    refine ⟨hid, ?_⟩
-    intro hrec
-    cases h : input.resources.has_network
-    · rfl
-    · exfalso; exact hnr ⟨net, hnet, hid, hrec, h⟩
-  · intro hgate
-    have hnd : input.sandbox_phase ≠ Phase.Destroyed := by
-      intro hd
-      exact hcr ⟨hgate, Or.inl hd⟩
-    refine ⟨hnd, ?_⟩
-    cases h : input.uncertain_prepare
-    · exfalso; exact hcq ⟨hgate, hnd, h⟩
-    · rfl
-    · exfalso; exact hcr ⟨hgate, Or.inr h⟩
+      · exfalso; exact hcr ⟨hgate, Or.inr h⟩
+  · intro hhp
+    rcases (audit_observed_slot_state_exhaustive_ok input).1.mp hhp with
+      ⟨hhel, hfp, hvi, hvr, hni, hnr⟩
+    refine ⟨hhel, hfp, ?_, ?_⟩
+    · intro vm hvm
+      have hid : vm.identity_matches = true := by
+        cases h : vm.identity_matches
+        · exfalso; exact hvi ⟨vm, hvm, h⟩
+        · rfl
+      refine ⟨hid, fun hrec =>
+        ⟨fun hres => hvr ⟨vm, hvm, hid, hrec, Or.inl hres⟩,
+         fun hlive => hvr ⟨vm, hvm, hid, hrec, Or.inr hlive⟩⟩⟩
+    · intro net hnet
+      have hid : net.identity_matches = true := by
+        cases h : net.identity_matches
+        · exfalso; exact hni ⟨net, hnet, h⟩
+        · rfl
+      refine ⟨hid, ?_⟩
+      intro hrec
+      cases h : input.resources.has_network
+      · rfl
+      · exfalso; exact hnr ⟨net, hnet, hid, hrec, h⟩
 
 end Proofs.Units.ControllerService.StartupInventory

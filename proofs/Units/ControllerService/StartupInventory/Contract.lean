@@ -218,22 +218,25 @@ def AuditObservedSlotStateExhaustive : Prop :=
       ∃ net, input.network_record = some net ∧ net.identity_matches = true ∧
         net.reclaimed = true ∧ input.resources.has_network = true
     let destLive := input.sandbox_phase = Phase.Destroyed ∧ procLive
+    let helperBypassClaim := helper
     let res := audit_observed_slot_state input
-    (res = ok ObservedSlotAuditAction.AcceptHelperPending ↔ helper) ∧
-    (res = ok ObservedSlotAuditAction.RejectFailedPrepareResidue ↔ (¬helper ∧ failedPrep)) ∧
+    (res = ok ObservedSlotAuditAction.AcceptHelperPending ↔
+      (helper ∧ ¬failedPrep ∧ ¬vmIdBad ∧ ¬vmRecBad ∧ ¬netIdBad ∧ ¬netRecBad)) ∧
+    (res = ok ObservedSlotAuditAction.RejectFailedPrepareResidue ↔ failedPrep) ∧
     (res = ok ObservedSlotAuditAction.RejectClaimWithoutProcess ↔
-      (¬helper ∧ ¬failedPrep ∧ claimReject)) ∧
+      (¬helperBypassClaim ∧ ¬failedPrep ∧ claimReject)) ∧
     (res = ok ObservedSlotAuditAction.RequireCurrentUncertainPrepare ↔
-      (¬helper ∧ ¬failedPrep ∧ claimQuery)) ∧
+      (¬helperBypassClaim ∧ ¬failedPrep ∧ claimQuery)) ∧
     (res = ok ObservedSlotAuditAction.RejectVmIdentityMismatch ↔
-      (¬helper ∧ ¬failedPrep ∧ ¬claimReject ∧ ¬claimQuery ∧ vmIdBad)) ∧
+      (¬failedPrep ∧ (helperBypassClaim ∨ (¬claimReject ∧ ¬claimQuery)) ∧ vmIdBad)) ∧
     (res = ok ObservedSlotAuditAction.RejectReclaimedVmResidue ↔
-      (¬helper ∧ ¬failedPrep ∧ ¬claimReject ∧ ¬claimQuery ∧ ¬vmIdBad ∧ vmRecBad)) ∧
+      (¬failedPrep ∧ (helperBypassClaim ∨ (¬claimReject ∧ ¬claimQuery)) ∧ ¬vmIdBad ∧ vmRecBad)) ∧
     (res = ok ObservedSlotAuditAction.RejectNetworkIdentityMismatch ↔
-      (¬helper ∧ ¬failedPrep ∧ ¬claimReject ∧ ¬claimQuery ∧ ¬vmIdBad ∧ ¬vmRecBad ∧ netIdBad)) ∧
+      (¬failedPrep ∧ (helperBypassClaim ∨ (¬claimReject ∧ ¬claimQuery)) ∧
+       ¬vmIdBad ∧ ¬vmRecBad ∧ netIdBad)) ∧
     (res = ok ObservedSlotAuditAction.RejectReclaimedNetworkResidue ↔
-      (¬helper ∧ ¬failedPrep ∧ ¬claimReject ∧ ¬claimQuery ∧ ¬vmIdBad ∧ ¬vmRecBad ∧
-       ¬netIdBad ∧ netRecBad)) ∧
+      (¬failedPrep ∧ (helperBypassClaim ∨ (¬claimReject ∧ ¬claimQuery)) ∧
+       ¬vmIdBad ∧ ¬vmRecBad ∧ ¬netIdBad ∧ netRecBad)) ∧
     (res = ok ObservedSlotAuditAction.RejectDestroyedLiveVm ↔
       (¬helper ∧ ¬failedPrep ∧ ¬claimReject ∧ ¬claimQuery ∧ ¬vmIdBad ∧ ¬vmRecBad ∧
        ¬netIdBad ∧ ¬netRecBad ∧ destLive)) ∧
@@ -256,16 +259,18 @@ def AuditObservedSlotStateLazyQueryResolves : Prop :=
       input.sandbox_phase ≠ Phase.Destroyed ∧
       input.uncertain_prepare = UncertainPrepareStatus.NotQueried)
 
-/-- Accepting a non-`helper_pending` observed slot guarantees absence of failed-prepare residue,
-reclaimed VM/network residue, identity mismatches, destroyed live VMs, and unmatched claims. -/
+/-- Accepting an observed slot (`Accept` or `AcceptHelperPending`) always guarantees absence of
+failed-prepare residue, reclaimed VM/network residue, and VM/network identity mismatches;
+`Accept` additionally guarantees `helper_pending = false`, no destroyed live VM, and matched
+uncertain prepare when a claim lacks a process. -/
 @[qedup.spec id := "audit_observed_slot_state_guards_destroyed_and_reclaimed", root := "sandproof_controller_service::startup_inventory::audit_observed_slot_state"]
 def AuditObservedSlotStateGuardsDestroyedAndReclaimed : Prop :=
   ∀ (input : ObservedSlotAuditInput),
-    audit_observed_slot_state input = ok ObservedSlotAuditAction.Accept →
-      let anyRes :=
-        input.resources.has_network = true ∨
-        input.resources.has_disk = true ∨
-        input.resources.has_cgroup = true
+    let anyRes :=
+      input.resources.has_network = true ∨
+      input.resources.has_disk = true ∨
+      input.resources.has_cgroup = true
+    (audit_observed_slot_state input = ok ObservedSlotAuditAction.Accept →
       input.helper_pending = false ∧
       ¬((input.prepare_flags.aborted_unlaunched = true ∨
          input.prepare_flags.failed_prepare_reclaimed = true) ∧
@@ -284,6 +289,19 @@ def AuditObservedSlotStateGuardsDestroyedAndReclaimed : Prop :=
         input.process_state = ObservedProcessState.Absent ∧
         input.prepare_flags.aborted_unlaunched = false) →
         input.sandbox_phase ≠ Phase.Destroyed ∧
-        input.uncertain_prepare = UncertainPrepareStatus.Matched)
+        input.uncertain_prepare = UncertainPrepareStatus.Matched)) ∧
+    (audit_observed_slot_state input = ok ObservedSlotAuditAction.AcceptHelperPending →
+      input.helper_pending = true ∧
+      ¬((input.prepare_flags.aborted_unlaunched = true ∨
+         input.prepare_flags.failed_prepare_reclaimed = true) ∧
+        ((input.prepare_flags.aborted_unlaunched = true ∧
+          input.process_state ≠ ObservedProcessState.Absent) ∨ anyRes)) ∧
+      (∀ vm, input.vm_record = some vm →
+        vm.identity_matches = true ∧
+        (vm.reclaimed = true →
+          ¬anyRes ∧ input.process_state ≠ ObservedProcessState.LiveOrUnknown)) ∧
+      (∀ net, input.network_record = some net →
+        net.identity_matches = true ∧
+        (net.reclaimed = true → input.resources.has_network = false)))
 
 end Proofs.Units.ControllerService.StartupInventory

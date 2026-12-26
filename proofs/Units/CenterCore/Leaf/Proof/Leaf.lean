@@ -121,6 +121,48 @@ theorem sandbox_phase_unload_variants_ok :
       core.option.Option.is_some,
       hLost, hOp, hRun, hUnl, bind_tc_ok]
 
+@[qedup.proof of := SandboxPhaseOfExhaustive]
+theorem sandbox_phase_of_exhaustive_ok :
+    SandboxPhaseOfExhaustive := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro released
+    simp [sandbox_phase_of]
+  · intro op released hLost
+    exact sandbox_phase_state_lost_dominates_ok op released hLost
+  · intro op released hNotLost
+    refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+    · intro cb inc facts hOp hRun
+      simp [sandbox_phase_of, core.option.Option.is_some, hNotLost, hOp, hRun]
+    · intro cb inc hOp hNoRun
+      simp [sandbox_phase_of, core.option.Option.is_some, hNotLost, hOp, hNoRun]
+    · intro inc delta flag facts hOp hRun
+      simp [sandbox_phase_of, core.option.Option.is_some, hNotLost, hOp, hRun]
+    · intro inc delta flag hOp hNoRun
+      simp [sandbox_phase_of, core.option.Option.is_some, hNotLost, hOp, hNoRun]
+    · intro src cap target digest facts hOp hRun
+      simp [sandbox_phase_of, core.option.Option.is_some, hNotLost, hOp, hRun]
+    · intro src cap target digest hOp hNoRun
+      simp [sandbox_phase_of, core.option.Option.is_some, hNotLost, hOp, hNoRun]
+    · intro hOp hRel
+      simp [sandbox_phase_of, hNotLost, hOp, hRel]
+    · intro hOp hNotRel
+      simp [sandbox_phase_of, hNotLost, hOp, hNotRel]
+    · intro src cap hOp
+      refine ⟨?_, ?_⟩
+      · intro facts hRun
+        simp [sandbox_phase_of, LifecycleOperationRecord.impl.running,
+          core.option.Option.as_ref, core.option.Option.is_some,
+          hNotLost, hOp, hRun, bind_tc_ok]
+      · intro hNoRun
+        have hBase := sandbox_phase_unload_variants_ok op src cap released hNotLost hOp hNoRun
+        refine ⟨hBase.2.1, hBase.1, ?_, hBase.2.2⟩
+        intro req hPend
+        simp [sandbox_phase_of, LifecycleOperationRecord.impl.running,
+          core.option.Option.as_ref,
+          sandproof_protocol.lifecycle.unload.UnloadOutcome.continued,
+          core.option.Option.is_some,
+          hNotLost, hOp, hNoRun, hPend, bind_tc_ok]
+
 private lemma u64_le_cmax (x : Std.U64) : x.val ≤ UScalar.cMax .U64 := by
   have hx := x.hBounds
   simp only [UScalarTy.numBits] at hx

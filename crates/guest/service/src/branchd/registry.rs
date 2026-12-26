@@ -209,38 +209,43 @@ impl BranchHandle {
         self.active.load(Ordering::Acquire)
     }
 
+    fn raw_token_syntax_ok(token: &str) -> bool {
+        valid_token_len(token.len()) && token.bytes().all(valid_token_byte)
+    }
+
+    fn raw_token_digest_matches(&self, token: &str) -> bool {
+        let mut digest: [u8; 64] = Sha512::digest(token.as_bytes()).into();
+        let matched = bool::from(self.auth_token_sha512.ct_eq(&digest));
+        digest.zeroize();
+        matched
+    }
+
     /// Constant-time verification of `X-Access-Token` header against the
     /// branch's SHA-512 token digest using `subtle::ConstantTimeEq`.
     #[must_use]
     pub fn verify_headers(&self, headers: &HeaderMap) -> bool {
         let mut values = headers.get_all("x-access-token").iter();
-        let Some(first) = values.next() else {
-            return permits_header_auth(HeaderTokenCount::Missing, false, false);
+        let (count, token_opt) = match (values.next(), values.next()) {
+            (None, _) => (HeaderTokenCount::Missing, None),
+            (Some(_), Some(_)) => (HeaderTokenCount::DuplicateOrInvalid, None),
+            (Some(first), None) => match first.to_str() {
+                Ok(s) => (HeaderTokenCount::SingleValid, Some(s)),
+                Err(_) => (HeaderTokenCount::DuplicateOrInvalid, None),
+            },
         };
-        if values.next().is_some() {
-            return permits_header_auth(HeaderTokenCount::DuplicateOrInvalid, false, false);
-        }
-        let Ok(token) = first.to_str() else {
-            return permits_header_auth(HeaderTokenCount::DuplicateOrInvalid, false, false);
-        };
-        permits_header_auth(
-            HeaderTokenCount::SingleValid,
-            true,
-            self.verify_raw_token(token),
-        )
+        let syntax_ok = token_opt.is_some_and(Self::raw_token_syntax_ok);
+        let matched = token_opt
+            .filter(|_| syntax_ok)
+            .is_some_and(|token| self.raw_token_digest_matches(token));
+        permits_header_auth(count, syntax_ok, matched)
     }
 
     /// Constant-time verification of a raw token string against the branch's
     /// SHA-512 token digest.
     #[must_use]
     pub fn verify_raw_token(&self, token: &str) -> bool {
-        let syntax_ok = valid_token_len(token.len()) && token.bytes().all(valid_token_byte);
-        if !syntax_ok {
-            return false;
-        }
-        let mut digest: [u8; 64] = Sha512::digest(token.as_bytes()).into();
-        let matched = bool::from(self.auth_token_sha512.ct_eq(&digest));
-        digest.zeroize();
+        let syntax_ok = Self::raw_token_syntax_ok(token);
+        let matched = syntax_ok && self.raw_token_digest_matches(token);
         permits_header_auth(HeaderTokenCount::SingleValid, syntax_ok, matched)
     }
 
@@ -617,4 +622,92 @@ fn spawn_branch_listener(
             .await;
     });
     (shutdown_tx, task)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+    use sandproof_guest_runtime::branch_ns::ContainedRoot;
+
+    fn test_handle(token: &str) -> (tempfile::TempDir, BranchHandle) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = ContainedRoot::open(dir.path()).unwrap();
+        let digest: [u8; 64] = Sha512::digest(token.as_bytes()).into();
+        let (shutdown_tx, _rx) = watch::channel(false);
+        let handle = BranchHandle {
+            branch_id: "b1".into(),
+            port: 0,
+            listen_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            root,
+            keeper_pid: None,
+            keeper: None,
+            cgroup_path: None,
+            auth_token_sha512: digest,
+            active: AtomicBool::new(true),
+            shutdown_tx,
+            runtime: RwLock::new(BranchRuntimeConfig {
+                default_user: "root".into(),
+                default_workdir: None,
+                env_vars: BTreeMap::new(),
+            }),
+            commands: Mutex::new(HashMap::new()),
+            mime: Arc::new(
+                Catalog::from_sources(
+                    [None, None],
+                    [None, None, None, None],
+                    CatalogLimits {
+                        input_bytes: 65536,
+                        line_bytes: 1024,
+                        entries: 1024,
+                        retained_bytes: 65536,
+                        value_bytes: 256,
+                    },
+                )
+                .unwrap(),
+            ),
+        };
+        (dir, handle)
+    }
+
+    #[test]
+    fn verify_headers_and_raw_token_gate_all_reject_modes() {
+        let (_dir, handle) = test_handle("valid-token-123");
+        assert!(handle.verify_raw_token("valid-token-123"));
+        assert!(!handle.verify_raw_token(""));
+        assert!(!handle.verify_raw_token("bad token with space"));
+        assert!(!handle.verify_raw_token("wrong-token-123"));
+
+        let empty = HeaderMap::new();
+        assert!(!handle.verify_headers(&empty));
+
+        let mut single = HeaderMap::new();
+        single.insert(
+            "x-access-token",
+            HeaderValue::from_static("valid-token-123"),
+        );
+        assert!(handle.verify_headers(&single));
+
+        let mut dup = HeaderMap::new();
+        dup.append(
+            "x-access-token",
+            HeaderValue::from_static("valid-token-123"),
+        );
+        dup.append(
+            "x-access-token",
+            HeaderValue::from_static("valid-token-123"),
+        );
+        assert!(!handle.verify_headers(&dup));
+
+        let mut non_utf8 = HeaderMap::new();
+        non_utf8.insert(
+            "x-access-token",
+            HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+        );
+        assert!(!handle.verify_headers(&non_utf8));
+
+        let mut bad_syntax = HeaderMap::new();
+        bad_syntax.insert("x-access-token", HeaderValue::from_static("has space"));
+        assert!(!handle.verify_headers(&bad_syntax));
+    }
 }

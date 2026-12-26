@@ -5,6 +5,25 @@ import Extracted.SandboxControllerCore.Funs
 
 namespace Proofs.Units.ControllerCore.TerminalCleanup
 
+/-!
+## Coverage Scope (Exact Verified Predicates Only)
+
+This unit contract proves **only** the four pure validation predicates extracted from
+`sandbox_controller_core::maintenance::retirement`:
+1. `check_terminal_record_cleanup` (`CheckTerminalRecordCleanupRejectsDownOrMissing`,
+   `CheckTerminalRecordCleanupRejectsNonTerminal`, `CheckTerminalRecordCleanupIff`),
+2. `check_terminal_fence_closed` (`CheckTerminalFenceClosedRejectsUnclosed`,
+   `CheckTerminalFenceClosedIff`),
+3. `check_quiescence_certificate` (`CheckQuiescenceCertificateRejectsMismatchOrUnconfirmed`,
+   `CheckQuiescenceCertificateIff`), and
+4. `terminal_ledger` (`TerminalLedgerRejectsIdMismatch`, `TerminalLedgerIff`).
+
+Outer orchestration in `maintenance::retirement` (`validate_terminal_cleanup`, `retire`,
+resource-index / snapshot-history / dependency / retention-capacity / ledger-sweep loops) and
+trusted-adapter physical host quiescence observation outside `sandbox_controller_core` are
+**not** verified by this unit.
+-/
+
 open Aeneas Aeneas.Std Result
 open Extracted.SandboxControllerCore
 open Extracted.SandboxControllerCore.ids

@@ -376,10 +376,25 @@ impl<T: ControlState> RedisLedger<T> {
     /// Recovery must validate the current record and durably recommit its EXACT
     /// original payload with a fresh revision before dispatch. Reads/reconnects
     /// never clear the fence. This is not allocating a new sandbox/operation.
+    ///
+    /// Restricted to `pub(crate)` so external callers cannot bypass
+    /// `CenterAuthority` fencing and attachment invariants.
     /// # Errors
     /// CAS/health/capacity/identity/exhaustion or an unknown recommit outcome.
-    pub fn reaffirm(&mut self, expected: &Observed<T>) -> Result<Committed<T>, StoreError> {
+    pub(crate) fn reaffirm(&mut self, expected: &Observed<T>) -> Result<Committed<T>, StoreError> {
         self.replace(expected, expected.encoded.clone(), self.deadline())
+    }
+
+    #[cfg(feature = "redis-tests")]
+    #[doc(hidden)]
+    /// Integration-test-only wrapper around [`Self::reaffirm`].
+    /// # Errors
+    /// Propagates the same errors as [`Self::reaffirm`].
+    pub fn reaffirm_for_tests(
+        &mut self,
+        expected: &Observed<T>,
+    ) -> Result<Committed<T>, StoreError> {
+        self.reaffirm(expected)
     }
 
     fn replace(

@@ -385,19 +385,8 @@ pub(crate) fn advance_template_restore(
 }
 
 /// Pure pre-activation gate enforced strictly before `PATCH /vm {"state":"Resumed"}`.
-#[allow(clippy::fn_params_excessive_bools)]
-pub(crate) fn permits_template_activate(
-    phase: TemplateRestorePhase,
-    loaded_is_paused: bool,
-    diff_parent_ok: bool,
-    loaded_persisted: bool,
-    want_resume: bool,
-) -> bool {
-    matches!(phase, TemplateRestorePhase::LoadedPersisted)
-        && loaded_is_paused
-        && diff_parent_ok
-        && loaded_persisted
-        && want_resume
+pub(crate) fn permits_template_activate(phase: TemplateRestorePhase, want_resume: bool) -> bool {
+    matches!(phase, TemplateRestorePhase::LoadedPersisted) && want_resume
 }
 
 /// Builder/executor for the `TemplateSnapshotCreate` fast path.
@@ -940,9 +929,7 @@ fn execute_template_restore_flow(
         "template snapshot load out of order",
     )?;
 
-    let verify_result = (hooks.verify_diff_parent)(&staged_outcome);
-    let diff_parent_ok = verify_result.is_ok();
-    verify_result?;
+    (hooks.verify_diff_parent)(&staged_outcome)?;
     phase = step_template_restore(
         phase,
         TemplateRestoreEvent::VerifyDiffParent,
@@ -950,8 +937,7 @@ fn execute_template_restore_flow(
     )?;
 
     let paused = (hooks.observe_loaded)()?;
-    let loaded_is_paused = paused.state == LoadedSnapshotState::Paused;
-    if !loaded_is_paused {
+    if paused.state != LoadedSnapshotState::Paused {
         return Err(invalid(
             "template snapshot load left candidate in unexpected state",
         ));
@@ -964,9 +950,7 @@ fn execute_template_restore_flow(
         process: paused.process.clone(),
         diff_parent: staged_outcome.stamp(),
     };
-    let persist_result = (hooks.persist_loaded)(&loaded);
-    let loaded_persisted = persist_result.is_ok();
-    persist_result?;
+    (hooks.persist_loaded)(&loaded)?;
     phase = step_template_restore(
         phase,
         TemplateRestoreEvent::PersistLoaded,
@@ -976,16 +960,10 @@ fn execute_template_restore_flow(
     if let Some(balloon_mib) = spec.balloon_amount_mib {
         (hooks.patch_balloon)(balloon_mib)?;
     }
-    if !spec.resume_vm {
-        return Ok(paused);
-    }
-    if !permits_template_activate(
-        phase,
-        loaded_is_paused,
-        diff_parent_ok,
-        loaded_persisted,
-        spec.resume_vm,
-    ) {
+    if !permits_template_activate(phase, spec.resume_vm) {
+        if !spec.resume_vm {
+            return Ok(paused);
+        }
         return Err(invalid(
             "template snapshot activation requires persisted paused loaded state",
         ));
@@ -2286,52 +2264,27 @@ mod tests {
                 advance_template_restore(early, TemplateRestoreEvent::Activate),
                 None
             );
-            assert!(!permits_template_activate(early, true, true, true, true));
+            assert!(!permits_template_activate(early, true));
+            assert!(!permits_template_activate(early, false));
         }
         assert!(permits_template_activate(
             TemplateRestorePhase::LoadedPersisted,
-            true,
-            true,
-            true,
             true
         ));
         assert!(!permits_template_activate(
             TemplateRestorePhase::LoadedPersisted,
-            false,
-            true,
-            true,
-            true
+            false
         ));
         assert!(!permits_template_activate(
-            TemplateRestorePhase::LoadedPersisted,
-            true,
-            false,
-            true,
+            TemplateRestorePhase::Activated,
             true
         ));
-        assert!(!permits_template_restore_with_missing_persisted());
 
         assert!(validate_template_spec(1, 0, true, false));
         assert!(validate_template_spec(300, 0, false, true));
         assert!(!validate_template_spec(0, 999_999_999, true, false));
         assert!(!validate_template_spec(300, 1, true, false));
         assert!(!validate_template_spec(10, 0, true, true));
-    }
-
-    fn permits_template_restore_with_missing_persisted() -> bool {
-        permits_template_activate(
-            TemplateRestorePhase::LoadedPersisted,
-            true,
-            true,
-            false,
-            true,
-        ) || permits_template_activate(
-            TemplateRestorePhase::LoadedPersisted,
-            true,
-            true,
-            true,
-            false,
-        )
     }
 
     fn write_template_manifest(dir: &Path, manifest: &TemplateSnapshotManifest, mode: u32) {

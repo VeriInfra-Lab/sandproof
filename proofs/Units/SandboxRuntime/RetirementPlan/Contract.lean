@@ -166,22 +166,28 @@ def PermitsReleasedSaveBackingIff : Prop :=
     permits_released_save_backing has_valid_source has_save_backing = ok true ↔
       (has_valid_source = true ∧ has_save_backing = true)
 
-/-- Bounded record-read limit computes `max_bytes + 1` without `u64` overflow. -/
+/-- Bounded record-read limit returns `some (max_bytes + 1)` iff `max_bytes + 1 ≤ Std.U64.max`,
+and `none` iff `max_bytes + 1` overflows `u64`. -/
 @[qedup.spec id := "checked_record_read_limit_bounds", root := "sandbox_runtime::linux::retirement::checked_record_read_limit"]
 def CheckedRecordReadLimitBounds : Prop :=
-  ∀ (max_bytes limit : Std.U64),
-    checked_record_read_limit max_bytes = ok (some limit) →
-      max_bytes.val + 1 ≤ Std.U64.max ∧
-      limit.val = max_bytes.val + 1
+  (∀ (max_bytes limit : Std.U64),
+    checked_record_read_limit max_bytes = ok (some limit) ↔
+      (max_bytes.val + 1 ≤ Std.U64.max ∧
+       limit.val = max_bytes.val + 1)) ∧
+  (∀ (max_bytes : Std.U64),
+    checked_record_read_limit max_bytes = ok none ↔
+      Std.U64.max < max_bytes.val + 1)
 
-/-- Manifest/record size conversion preserves the exact byte count without
-truncation or `u64` overflow. -/
+/-- Manifest/record size conversion preserves the exact byte count iff `len.val ≤ Std.U64.max`,
+and rejects overflow (`none`) iff `Std.U64.max < len.val`. -/
 @[qedup.spec id := "checked_u64_from_usize_bounds", root := "sandbox_runtime::linux::retirement::checked_u64_from_usize"]
 def CheckedU64FromUsizeBounds : Prop :=
-  ∀ (len : Std.Usize) (out : Std.U64),
-    checked_u64_from_usize len = ok (some out) →
-      out.val = len.val ∧
-      out.val ≤ Std.U64.max
+  (∀ (len : Std.Usize) (out : Std.U64),
+    checked_u64_from_usize len = ok (some out) ↔
+      (out.val = len.val ∧ len.val ≤ Std.U64.max)) ∧
+  (∀ (len : Std.Usize),
+    checked_u64_from_usize len = ok none ↔
+      Std.U64.max < len.val)
 
 /-- Base template snapshot artifacts (`base-state.bin`, `base-mem.bin`, `base-rootfs.ext4`,
 `template-manifest.json`) are never permitted to be retired, and retirement is allowed iff

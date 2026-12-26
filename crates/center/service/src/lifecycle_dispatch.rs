@@ -66,6 +66,19 @@ impl CurrentObservationError {
     }
 }
 
+pub(crate) const fn create_readiness_kind(
+    readiness: &CurrentCreateReadiness,
+) -> CreateReadinessKind {
+    match readiness {
+        CurrentCreateReadiness::Observed { .. } => CreateReadinessKind::Observed,
+        CurrentCreateReadiness::Refused { .. } => CreateReadinessKind::Refused,
+        CurrentCreateReadiness::Pending => CreateReadinessKind::Pending,
+        CurrentCreateReadiness::NotCurrent => CreateReadinessKind::NotCurrent,
+        CurrentCreateReadiness::NotRunning => CreateReadinessKind::NotRunning,
+        CurrentCreateReadiness::Expired => CreateReadinessKind::Expired,
+    }
+}
+
 fn renewal_checkpoint_route(
     view: &RenewalCheckpointView,
     current: &AcceptedLifecycleIntent,
@@ -167,19 +180,8 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         }
         .map_err(CurrentObservationError::Host)?;
         let after = self.now().map_err(CurrentObservationError::Shared)?;
-        let deadline_ok = if after < before {
-            true
-        } else {
-            time_left(deadline).is_ok()
-        };
-        let readiness_kind = match &view.readiness {
-            CurrentCreateReadiness::Observed { .. } => CreateReadinessKind::Observed,
-            CurrentCreateReadiness::Refused { .. } => CreateReadinessKind::Refused,
-            CurrentCreateReadiness::Pending => CreateReadinessKind::Pending,
-            CurrentCreateReadiness::NotCurrent => CreateReadinessKind::NotCurrent,
-            CurrentCreateReadiness::NotRunning => CreateReadinessKind::NotRunning,
-            CurrentCreateReadiness::Expired => CreateReadinessKind::Expired,
-        };
+        let deadline_ok = time_left(deadline).is_ok();
+        let readiness_kind = create_readiness_kind(&view.readiness);
         match decide_create_observation_readiness(
             before,
             after,
@@ -262,7 +264,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                     }
                     None => false,
                 };
-                let deadline_ok = route_matches && time_left(deadline).is_ok();
+                let deadline_ok = time_left(deadline).is_ok();
                 (snapshot_present, route_matches, deadline_ok)
             } else {
                 (false, false, false)

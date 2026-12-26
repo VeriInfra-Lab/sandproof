@@ -97,17 +97,9 @@ theorem accepts_backing_memory_facts_iff_ok :
 @[qedup.proof of := PermitsCaptureRequestKindGuards]
 theorem permits_capture_request_kind_guards_ok :
     PermitsCaptureRequestKindGuards := by
-  refine ⟨?_, ?_, ?_⟩
-  · intro same_src ak
-    cases same_src <;> cases ak <;>
-      simp [permits_capture_request_kind, bind_tc_ok]
-  · intro ak ret
-    rcases ret with _ | ⟨_ | _⟩ <;>
-      simp [permits_capture_request_kind, bind_tc_ok]
-  · intro same_src ak ret h
-    cases same_src
-    · simp [permits_capture_request_kind] at h
-    · rcases ak with _ | ⟨_ | _⟩ <;> rcases ret with _ | ⟨_ | _⟩ <;>
-        simp [permits_capture_request_kind] at h ⊢
+  intro attempt_matches_key same_src ak ret
+  cases attempt_matches_key <;> cases same_src <;>
+    rcases ak with _ | ⟨_ | _⟩ <;> rcases ret with _ | ⟨_ | _⟩ <;>
+    simp [permits_capture_request_kind, bind_tc_ok]
 
 end Proofs.Units.SandboxRuntime.RestoreLineage
