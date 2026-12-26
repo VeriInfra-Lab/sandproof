@@ -310,35 +310,32 @@ theorem reserve_allocation_numbers_monotone_and_safe_ok :
               have hv4 := (checked_add_u64_some_val h4).2
               refine ⟨by omega, by omega, by omega⟩
     · rintro ⟨hs, ho, hsum⟩
-      have hSLe : shw.val + 1 ≤ Std.U64.max := by scalar_tac
-      have hOLe : ohw.val + 1 ≤ Std.U64.max := by scalar_tac
-      have hLLe : live.val + 1 ≤ Std.U64.max := by scalar_tac
-      have hSpec1 := U64.checked_add_bv_spec shw 1#u64
-      have hSpec2 := U64.checked_add_bv_spec ohw 1#u64
-      have hSpec3 := U64.checked_add_bv_spec live 1#u64
+      have h1_is := (checked_add_u64_is_some_iff shw 1#u64).mpr (by scalar_tac)
+      have h2_is := (checked_add_u64_is_some_iff ohw 1#u64).mpr (by scalar_tac)
+      have h3_is := (checked_add_u64_is_some_iff live 1#u64).mpr (by scalar_tac)
       unfold reserve_allocation_numbers
       simp only [lift, bind_tc_ok, core.option.Option.ok_or,
         core.result.Result.Insts.CoreOpsTry.branch,
         core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
         core.convert.FromSame.from, core.option.Option.is_none]
       cases h1 : U64.checked_add shw 1#u64 with
-      | none => rw [h1] at hSpec1; omega
+      | none => simp [h1] at h1_is
       | some v1 =>
-        rw [h1] at hSpec1
+        have hv1_val := (checked_add_u64_some_val h1).1
         cases h2 : U64.checked_add ohw 1#u64 with
-        | none => rw [h2] at hSpec2; omega
+        | none => simp [h2] at h2_is
         | some v2 =>
-          rw [h2] at hSpec2
+          have hv2_val := (checked_add_u64_some_val h2).1
           cases h3 : U64.checked_add live 1#u64 with
-          | none => rw [h3] at hSpec3; omega
+          | none => simp [h3] at h3_is
           | some v3 =>
-            rw [h3] at hSpec3
-            have hSpec4 := U64.checked_add_bv_spec v2 v3
+            have hv3_val := (checked_add_u64_some_val h3).1
+            have h4_is := (checked_add_u64_is_some_iff v2 v3).mpr (by scalar_tac)
             cases h4 : U64.checked_add v2 v3 with
-            | none => rw [h4] at hSpec4; omega
+            | none => simp [h4] at h4_is
             | some v4 =>
-              have hv1 : v1 = snum := UScalar.eq_of_val_eq (by omega)
-              have hv2 : v2 = onum := UScalar.eq_of_val_eq (by omega)
+              have hv1 : v1 = snum := UScalar.eq_of_val_eq (by scalar_tac)
+              have hv2 : v2 = onum := UScalar.eq_of_val_eq (by scalar_tac)
               simp [h1, h2, h3, h4, hv1, hv2]
   · constructor
     · intro hErr

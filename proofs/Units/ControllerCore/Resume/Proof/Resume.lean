@@ -142,104 +142,94 @@ private theorem partial_eq_ne_eq_false {α : Type}
   · simp at hrF
   · exact (hEq a b).mp hr
 
-private theorem handle_resume_err_after_up
-    (world : World) (input : ResumeRequest) (e : Reject)
+private theorem handle_resume_err_after_record
+    (world : World) (input : ResumeRequest) (record : SandboxRecord) (e : Reject)
     (hUp : world.controller_up = true)
-    (hNeCtrl : e ≠ Reject.ControllerDown)
+    (hGet : store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes input.sandbox =
+      ok (some record))
     (h : handle_resume world input = ok (core.result.Result.Err e)) :
-    ∃ record : SandboxRecord,
-      store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes input.sandbox =
-        ok (some record) ∧
-      ((record.phase ≠ Phase.Paused ∧ e = Reject.WrongPhase) ∨
-       (record.phase = Phase.Paused ∧ record.terminal = true ∧ e = Reject.Terminal) ∨
-       (record.phase = Phase.Paused ∧ record.terminal = false ∧
-         (record.durable_snapshot = none ∨
-          ∃ src, record.durable_snapshot = some src ∧
-            usable_snapshot_check world input.sandbox record src = ok false) ∧
-         e = Reject.SnapshotUnavailable) ∨
-       (e ≠ Reject.ControllerDown ∧ e ≠ Reject.Terminal ∧ e ≠ Reject.SnapshotUnavailable)) := by
+    (record.phase ≠ Phase.Paused ∧ e = Reject.WrongPhase) ∨
+    (record.phase = Phase.Paused ∧ record.terminal = true ∧ e = Reject.Terminal) ∨
+    (record.phase = Phase.Paused ∧ record.terminal = false ∧
+      (record.durable_snapshot = none ∨
+       ∃ src, record.durable_snapshot = some src ∧
+         usable_snapshot_check world input.sandbox record src = ok false) ∧
+      e = Reject.SnapshotUnavailable) ∨
+    (e ≠ Reject.ControllerDown ∧ e ≠ Reject.Terminal ∧ e ≠ Reject.SnapshotUnavailable) := by
   unfold handle_resume at h
-  rw [hUp, if_pos rfl] at h
-  rcases bind_eq_ok h with ⟨oSb, hoSb, h1⟩
-  cases oSb with
-  | none =>
-    simp only at h1
-    have he := core.result.Result.Err.inj (Result.ok_injective h1)
-    subst he
-    simp at hNeCtrl
-  | some record =>
-    dsimp only at h1
-    rcases bind_eq_ok h1 with ⟨bPh, hbPh, h2⟩
-    cases bPh
-    · simp only [Bool.false_eq_true, ↓reduceIte] at h2
-      have hPaused : record.phase = Phase.Paused :=
-        partial_eq_ne_eq_false Phase.Insts.CoreCmpPartialEqPhase phase_eq_true_iff hbPh
-      cases hTerm : record.terminal
-      · simp only [hTerm, Bool.false_eq_true, ↓reduceIte] at h2
-        cases hSnap : record.durable_snapshot with
-        | none =>
-          simp only [hSnap] at h2
-          have he := core.result.Result.Err.inj (Result.ok_injective h2)
-          exact ⟨record, hoSb, Or.inr (Or.inr (Or.inl ⟨hPaused, hTerm, Or.inl rfl, he.symm⟩))⟩
-        | some src =>
-          simp only [hSnap] at h2
-          rcases bind_eq_ok h2 with ⟨bUse, hbUse, h3⟩
-          cases bUse
-          · simp only [Bool.false_eq_true, ↓reduceIte] at h3
-            have he := core.result.Result.Err.inj (Result.ok_injective h3)
-            exact ⟨record, hoSb, Or.inr (Or.inr (Or.inl ⟨hPaused, hTerm, Or.inr ⟨src, rfl, hbUse⟩, he.symm⟩))⟩
-          · simp only [↓reduceIte] at h3
-            rcases bind_eq_ok h3 with ⟨_, _, h4⟩
-            rcases bind_eq_ok h4 with ⟨bEx1, _, h5⟩
-            cases bEx1
-            · simp only [Bool.false_eq_true, ↓reduceIte] at h5
-              rcases bind_eq_ok h5 with ⟨bEx2, _, h6⟩
-              cases bEx2
-              · simp only [Bool.false_eq_true, ↓reduceIte] at h6
-                rcases bind_eq_ok h6 with ⟨bAuth, _, h7⟩
-                cases bAuth
-                · simp only [Bool.false_eq_true, ↓reduceIte] at h7
-                  have he := core.result.Result.Err.inj (Result.ok_injective h7)
-                  subst he
-                  exact ⟨record, hoSb, Or.inr (Or.inr (Or.inr (by decide)))⟩
-                · simp only [↓reduceIte] at h7
-                  rcases bind_eq_ok h7 with ⟨bRel, _, h8⟩
-                  cases bRel
-                  · simp only [Bool.false_eq_true, ↓reduceIte] at h8
-                    split_ifs at h8
-                    · have he := core.result.Result.Err.inj (Result.ok_injective h8)
-                      subst he
-                      exact ⟨record, hoSb, Or.inr (Or.inr (Or.inr (by decide)))⟩
-                    · rcases bind_eq_ok h8 with ⟨_, _, h9⟩
-                      rcases bind_eq_ok h9 with ⟨_, _, h10⟩
-                      rcases bind_eq_ok h10 with ⟨_, _, h11⟩
-                      simp at h11
-                  · simp only [↓reduceIte] at h8
-                    have he := core.result.Result.Err.inj (Result.ok_injective h8)
-                    subst he
-                    exact ⟨record, hoSb, Or.inr (Or.inr (Or.inr (by decide)))⟩
-              · simp only [↓reduceIte] at h6
-                have he := core.result.Result.Err.inj (Result.ok_injective h6)
-                subst he
-                exact ⟨record, hoSb, Or.inr (Or.inr (Or.inr (by decide)))⟩
-            · simp only [↓reduceIte] at h5
-              have he := core.result.Result.Err.inj (Result.ok_injective h5)
-              subst he
-              exact ⟨record, hoSb, Or.inr (Or.inr (Or.inr (by decide)))⟩
-      · simp only [hTerm, ↓reduceIte] at h2
+  rw [hUp, if_pos rfl, hGet, bind_tc_ok] at h
+  dsimp only at h
+  rcases bind_eq_ok h with ⟨bPh, hbPh, h2⟩
+  cases bPh
+  · simp only [Bool.false_eq_true, ↓reduceIte] at h2
+    have hPaused : record.phase = Phase.Paused :=
+      partial_eq_ne_eq_false Phase.Insts.CoreCmpPartialEqPhase phase_eq_true_iff hbPh
+    cases hTerm : record.terminal
+    · simp only [hTerm, Bool.false_eq_true, ↓reduceIte] at h2
+      cases hSnap : record.durable_snapshot with
+      | none =>
+        simp only [hSnap] at h2
         have he := core.result.Result.Err.inj (Result.ok_injective h2)
-        exact ⟨record, hoSb, Or.inr (Or.inl ⟨hPaused, hTerm, he.symm⟩)⟩
-    · simp only [↓reduceIte] at h2
-      have hNotPaused : record.phase ≠ Phase.Paused := by
-        intro hp
-        rw [hp] at hbPh
-        have : core.cmp.PartialEq.ne.trait_default Phase.Insts.CoreCmpPartialEqPhase Phase.Paused Phase.Paused = ok false := by
-          simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-            Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
-        rw [this] at hbPh
-        cases Result.ok_injective hbPh
+        exact Or.inr (Or.inr (Or.inl ⟨hPaused, hTerm, Or.inl hSnap, he.symm⟩))
+      | some src =>
+        simp only [hSnap] at h2
+        rcases bind_eq_ok h2 with ⟨bUse, hbUse, h3⟩
+        cases bUse
+        · simp only [Bool.false_eq_true, ↓reduceIte] at h3
+          have he := core.result.Result.Err.inj (Result.ok_injective h3)
+          exact Or.inr (Or.inr (Or.inl ⟨hPaused, hTerm, Or.inr ⟨src, hSnap, hbUse⟩, he.symm⟩))
+        · simp only [↓reduceIte] at h3
+          rcases bind_eq_ok h3 with ⟨_, _, h4⟩
+          rcases bind_eq_ok h4 with ⟨bEx1, _, h5⟩
+          cases bEx1
+          · simp only [Bool.false_eq_true, ↓reduceIte] at h5
+            rcases bind_eq_ok h5 with ⟨bEx2, _, h6⟩
+            cases bEx2
+            · simp only [Bool.false_eq_true, ↓reduceIte] at h6
+              rcases bind_eq_ok h6 with ⟨bAuth, _, h7⟩
+              cases bAuth
+              · simp only [Bool.false_eq_true, ↓reduceIte] at h7
+                have he := core.result.Result.Err.inj (Result.ok_injective h7)
+                subst he
+                exact Or.inr (Or.inr (Or.inr ⟨fun hc => by cases hc, fun hc => by cases hc, fun hc => by cases hc⟩))
+              · simp only [↓reduceIte] at h7
+                rcases bind_eq_ok h7 with ⟨bRel, _, h8⟩
+                cases bRel
+                · simp only [Bool.false_eq_true, ↓reduceIte] at h8
+                  split_ifs at h8
+                  · have he := core.result.Result.Err.inj (Result.ok_injective h8)
+                    subst he
+                    exact Or.inr (Or.inr (Or.inr ⟨fun hc => by cases hc, fun hc => by cases hc, fun hc => by cases hc⟩))
+                  · rcases bind_eq_ok h8 with ⟨_, _, h9⟩
+                    rcases bind_eq_ok h9 with ⟨_, _, h10⟩
+                    rcases bind_eq_ok h10 with ⟨_, _, h11⟩
+                    simp at h11
+                · simp only [↓reduceIte] at h8
+                  have he := core.result.Result.Err.inj (Result.ok_injective h8)
+                  subst he
+                  exact Or.inr (Or.inr (Or.inr ⟨fun hc => by cases hc, fun hc => by cases hc, fun hc => by cases hc⟩))
+            · simp only [↓reduceIte] at h6
+              have he := core.result.Result.Err.inj (Result.ok_injective h6)
+              subst he
+              exact Or.inr (Or.inr (Or.inr ⟨fun hc => by cases hc, fun hc => by cases hc, fun hc => by cases hc⟩))
+          · simp only [↓reduceIte] at h5
+            have he := core.result.Result.Err.inj (Result.ok_injective h5)
+            subst he
+            exact Or.inr (Or.inr (Or.inr ⟨fun hc => by cases hc, fun hc => by cases hc, fun hc => by cases hc⟩))
+    · simp only [hTerm, ↓reduceIte] at h2
       have he := core.result.Result.Err.inj (Result.ok_injective h2)
-      exact ⟨record, hoSb, Or.inl ⟨hNotPaused, he.symm⟩⟩
+      exact Or.inr (Or.inl ⟨hPaused, hTerm, he.symm⟩)
+  · simp only [↓reduceIte] at h2
+    have hNotPaused : record.phase ≠ Phase.Paused := by
+      intro hp
+      rw [hp] at hbPh
+      have : core.cmp.PartialEq.ne.trait_default Phase.Insts.CoreCmpPartialEqPhase Phase.Paused Phase.Paused = ok false := by
+        simp [core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+          Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok]
+      rw [this] at hbPh
+      cases Result.ok_injective hbPh
+    have he := core.result.Result.Err.inj (Result.ok_injective h2)
+    exact Or.inl ⟨hNotPaused, he.symm⟩
 
 @[qedup.proof of := HandleResumeRejectsControllerDown]
 theorem handle_resume_rejects_controller_down_ok : HandleResumeRejectsControllerDown := by
@@ -250,40 +240,20 @@ theorem handle_resume_rejects_controller_down_ok : HandleResumeRejectsController
     · rfl
     · unfold handle_resume at hErr
       rw [hUp, if_pos rfl] at hErr
-      rcases bind_eq_ok hErr with ⟨oSb, _, h1⟩
+      rcases bind_eq_ok hErr with ⟨oSb, hoSb, h1⟩
       cases oSb with
       | none => simp at h1
       | some record =>
-        dsimp only at h1
-        rcases bind_eq_ok h1 with ⟨bPh, _, h2⟩
-        cases bPh <;> simp only [Bool.false_eq_true, ↓reduceIte] at h2
-        · cases hTerm : record.terminal <;> simp only [hTerm, Bool.false_eq_true, ↓reduceIte] at h2
-          · cases hSnap : record.durable_snapshot <;> simp only [hSnap] at h2
-            · simp at h2
-            · rcases bind_eq_ok h2 with ⟨bUse, _, h3⟩
-              cases bUse <;> simp only [Bool.false_eq_true, ↓reduceIte] at h3
-              · simp at h3
-              · rcases bind_eq_ok h3 with ⟨_, _, h4⟩
-                rcases bind_eq_ok h4 with ⟨b1, _, h5⟩
-                cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h5
-                · rcases bind_eq_ok h5 with ⟨b2, _, h6⟩
-                  cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h6
-                  · rcases bind_eq_ok h6 with ⟨b3, _, h7⟩
-                    cases b3 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h7
-                    · simp at h7
-                    · rcases bind_eq_ok h7 with ⟨b4, _, h8⟩
-                      cases b4 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h8
-                      · split_ifs at h8
-                        · simp at h8
-                        · rcases bind_eq_ok h8 with ⟨_, _, h9⟩
-                          rcases bind_eq_ok h9 with ⟨_, _, h10⟩
-                          rcases bind_eq_ok h10 with ⟨_, _, h11⟩
-                          simp at h11
-                      · simp at h8
-                  · simp at h6
-                · simp at h5
-          · simp at h2
-        · simp at h2
+        have hErr' : handle_resume world input = ok (core.result.Result.Err Reject.ControllerDown) := by
+          unfold handle_resume
+          rw [hUp, if_pos rfl, hoSb, bind_tc_ok]
+          exact h1
+        rcases handle_resume_err_after_record world input record Reject.ControllerDown hUp hoSb hErr' with
+          ⟨_, hW⟩ | ⟨_, _, hT⟩ | ⟨_, _, _, hS⟩ | ⟨hC, _, _⟩
+        · cases hW
+        · cases hT
+        · cases hS
+        · exact absurd rfl hC
   · intro hDown
     simp [handle_resume, hDown]
 

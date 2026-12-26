@@ -101,60 +101,67 @@ theorem commit_snapshot_rejects_wrong_phase_ok : CommitSnapshotRejectsWrongPhase
       | none => simp at h2
       | some record =>
         dsimp only at h2
-        split_ifs at h2
-        rcases bind_eq_ok h2 with ⟨b1, _, h3⟩
-        cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h3
-        · rcases bind_eq_ok h3 with ⟨b2, _, h4⟩
-          cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h4
-          · rcases bind_eq_ok h4 with ⟨bPh, hbPh, h5⟩
-            cases bPh <;> simp only [Bool.false_eq_true, ↓reduceIte] at h5
-            have hPh : record.phase = Phase.Pausing := by
-              cases hp : record.phase <;>
-                simp [hp, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-                  Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok] at hbPh
-              rfl
-            cases hvm : record.current_vm with
-            | none => simp [hvm] at h5
-            | some vm =>
-              simp only [hvm] at h5
-              split_ifs at h5
-              rcases bind_eq_ok h5 with ⟨b3, _, h6⟩
-              cases b3 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h6
-              rcases bind_eq_ok h6 with ⟨bSt, hbSt, h7⟩
-              cases bSt <;> simp only [Bool.false_eq_true, ↓reduceIte] at h7
-              have hStage : stored.stage = SnapshotStage.LocalSealed := by
-                cases hs : stored.stage <;>
-                  simp [hs, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-                    SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
-                    SnapshotStage.read_discriminant, bind_tc_ok] at hbSt
-                rfl
-              rcases bind_eq_ok h7 with ⟨rPlan, hrPlan, h8⟩
-              cases rPlan with
-              | Err e =>
-                simp [core.result.Result.Insts.CoreOpsTry.branch,
-                  core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
-                  core.convert.FromSame.from] at h8
-              | Ok p =>
-                simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h8
-                rcases bind_eq_ok h8 with ⟨b4, _, h9⟩
-                cases b4 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h9
-                rcases bind_eq_ok h9 with ⟨b5, _, h10⟩
-                cases b5 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h10
-                rcases bind_eq_ok h10 with ⟨_, _, h11⟩
-                cases oH : _ <;> simp_all
-                all_goals
-                  rcases bind_eq_ok h11 with ⟨_, _, h12⟩
-                  rcases bind_eq_ok h12 with ⟨_, _, h13⟩
-                  rcases bind_eq_ok h13 with ⟨_, _, h14⟩
-                  rcases bind_eq_ok h14 with ⟨_, _, h15⟩
-                  rcases bind_eq_ok h15 with ⟨_, _, h16⟩
-                  rcases bind_eq_ok h16 with ⟨bMay, _, h17⟩
-                  cases bMay <;> simp only [Bool.false_eq_true, ↓reduceIte] at h17
-                  · have hDec := core.result.Result.Ok.inj (Result.ok_injective h17)
-                    exact ⟨stored, record, hoSnap, hoSb, hPh, hStage, by rw [← hDec]⟩
-                  · rcases bind_eq_ok h17 with ⟨_, _, h18⟩
-                    have hDec := core.result.Result.Ok.inj (Result.ok_injective h18)
-                    exact ⟨stored, record, hoSnap, hoSb, hPh, hStage, by rw [← hDec]⟩
+        rcases bind_eq_ok h2 with ⟨b1, _, h2a⟩
+        cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h2a
+        · rcases bind_eq_ok h2a with ⟨b1b, _, h3⟩
+          cases b1b <;> simp only [Bool.false_eq_true, ↓reduceIte] at h3
+          · rcases bind_eq_ok h3 with ⟨b2, _, h4⟩
+            cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h4
+            · rcases bind_eq_ok h4 with ⟨b2b, _, h4b⟩
+              cases b2b <;> simp only [Bool.false_eq_true, ↓reduceIte] at h4b
+              · rcases bind_eq_ok h4b with ⟨bPh, hbPh, h5⟩
+                cases bPh <;> simp only [Bool.false_eq_true, ↓reduceIte] at h5
+                have hPh : record.phase = Phase.Pausing := by
+                  cases hp : record.phase <;>
+                    simp [hp, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+                      Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant, bind_tc_ok] at hbPh
+                  rfl
+                cases hvm : record.current_vm with
+                | none => simp [hvm] at h5
+                | some vm =>
+                  simp only [hvm] at h5
+                  rcases bind_eq_ok h5 with ⟨b3a, _, h5b⟩
+                  cases b3a <;> simp only [Bool.false_eq_true, ↓reduceIte] at h5b
+                  rcases bind_eq_ok h5b with ⟨b3, _, h6⟩
+                  cases b3 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h6
+                  rcases bind_eq_ok h6 with ⟨bSt, hbSt, h7⟩
+                  cases bSt <;> simp only [Bool.false_eq_true, ↓reduceIte] at h7
+                  have hStage : stored.stage = SnapshotStage.LocalSealed := by
+                    cases hs : stored.stage <;>
+                      simp [hs, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+                        SnapshotStage.Insts.CoreCmpPartialEqSnapshotStage.eq,
+                        SnapshotStage.read_discriminant, bind_tc_ok] at hbSt
+                    rfl
+                  rcases bind_eq_ok h7 with ⟨rPlan, hrPlan, h8⟩
+                  cases rPlan with
+                  | Err e =>
+                    simp [core.result.Result.Insts.CoreOpsTry.branch,
+                      core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+                      core.convert.FromSame.from] at h8
+                  | Ok p =>
+                    simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h8
+                    rcases bind_eq_ok h8 with ⟨b4, _, h9⟩
+                    cases b4 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h9
+                    rcases bind_eq_ok h9 with ⟨b5, _, h10⟩
+                    cases b5 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h10
+                    rcases bind_eq_ok h10 with ⟨oCap, _, h10b⟩
+                    rcases bind_eq_ok h10b with ⟨oH, _, h11⟩
+                    cases oH with
+                    | none => simp at h11
+                    | some handoff =>
+                      dsimp only at h11
+                      rcases bind_eq_ok h11 with ⟨_, _, h12⟩
+                      rcases bind_eq_ok h12 with ⟨_, _, h13⟩
+                      rcases bind_eq_ok h13 with ⟨_, _, h14⟩
+                      rcases bind_eq_ok h14 with ⟨_, _, h15⟩
+                      rcases bind_eq_ok h15 with ⟨_, _, h16⟩
+                      rcases bind_eq_ok h16 with ⟨bMay, _, h17⟩
+                      cases bMay <;> simp only [Bool.false_eq_true, ↓reduceIte] at h17
+                      · have hDec := core.result.Result.Ok.inj (Result.ok_injective h17)
+                        exact ⟨stored, record, hoSnap, hoSb, hPh, hStage, by rw [← hDec]⟩
+                      · rcases bind_eq_ok h17 with ⟨_, _, h18⟩
+                        have hDec := core.result.Result.Ok.inj (Result.ok_injective h18)
+                        exact ⟨stored, record, hoSnap, hoSb, hPh, hStage, by rw [← hDec]⟩
 
 @[qedup.proof of := StopVmPausingRequiresStopPermit]
 theorem stop_vm_pausing_requires_stop_permit_ok : StopVmPausingRequiresStopPermit := by
@@ -238,8 +245,11 @@ theorem stop_vm_pausing_requires_stop_permit_ok : StopVmPausingRequiresStopPermi
       | none => simp at h2
       | some storedVm =>
         dsimp only at h2
-        split_ifs at h2
-        rcases bind_eq_ok h2 with ⟨b1, _, h3⟩
+        rcases bind_eq_ok h2 with ⟨b0a, _, h2a⟩
+        cases b0a <;> simp only [Bool.false_eq_true, ↓reduceIte] at h2a
+        rcases bind_eq_ok h2a with ⟨b0b, _, h2b⟩
+        cases b0b <;> simp only [Bool.false_eq_true, ↓reduceIte] at h2b
+        rcases bind_eq_ok h2b with ⟨b1, _, h3⟩
         cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h3
         rcases bind_eq_ok h3 with ⟨b2, _, h4⟩
         cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h4
@@ -252,14 +262,16 @@ theorem stop_vm_pausing_requires_stop_permit_ok : StopVmPausingRequiresStopPermi
             cases hp : record.phase <;>
               simp [hp, Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant] at hbRevoking
             rfl
-          split_ifs at h6 with hTerm
-          rcases bind_eq_ok h6 with ⟨_, _, h7⟩
-          rcases bind_eq_ok h7 with ⟨b3, _, h8⟩
-          cases b3 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h8
-          rcases bind_eq_ok h8 with ⟨_, _, h9⟩
-          rcases bind_eq_ok h9 with ⟨_, _, h10⟩
-          have hDec := core.result.Result.Ok.inj (Result.ok_injective h10)
-          exact ⟨record, storedVm, hoSb, hoVm, Or.inr ⟨hRev, by simpa using hTerm⟩, by rw [← hDec]⟩
+          cases hTerm : record.terminal
+          · simp [hTerm] at h6
+          · simp only [hTerm, Bool.not_true, Bool.false_eq_true, ↓reduceIte] at h6
+            rcases bind_eq_ok h6 with ⟨_, _, h7⟩
+            rcases bind_eq_ok h7 with ⟨b3, _, h8⟩
+            cases b3 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h8
+            rcases bind_eq_ok h8 with ⟨_, _, h9⟩
+            rcases bind_eq_ok h9 with ⟨_, _, h10⟩
+            have hDec := core.result.Result.Ok.inj (Result.ok_injective h10)
+            exact ⟨record, storedVm, hoSb, hoVm, Or.inr ⟨hRev, hTerm⟩, by rw [← hDec]⟩
         · simp only [↓reduceIte] at h5
           have hPausing : record.phase = Phase.Pausing := by
             cases hp : record.phase <;>
@@ -267,56 +279,65 @@ theorem stop_vm_pausing_requires_stop_permit_ok : StopVmPausingRequiresStopPermi
             rfl
           rcases bind_eq_ok h5 with ⟨bVm, _, h6⟩
           cases bVm <;> simp only [Bool.false_eq_true, ↓reduceIte] at h6
-          split_ifs at h6 with hTerm
-          have hTermF : record.terminal = false := by
-            cases ht : record.terminal <;> simp [ht] at hTerm ⊢
-          rcases bind_eq_ok h6 with ⟨bFrz, hbFrz, h7⟩
-          cases bFrz <;> simp only [Bool.false_eq_true, ↓reduceIte] at h7
-          have hFrozen : storedVm.status = VmStatus.Frozen := by
-            cases hs : storedVm.status <;>
-              simp [hs, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
-                model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
-                model.VmStatus.read_discriminant, bind_tc_ok] at hbFrz
-            rfl
-          rcases bind_eq_ok h7 with ⟨_, _, h8⟩
-          rcases bind_eq_ok h8 with ⟨b4, _, h9⟩
-          cases b4 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h9
-          rcases bind_eq_ok h9 with ⟨rPlan, hrPlan, h10⟩
-          cases rPlan with
-          | Err _ =>
-            simp [core.result.Result.Insts.CoreOpsTry.branch,
-              core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
-              core.convert.FromSame.from] at h10
-          | Ok _ =>
-            simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h10
-            rcases bind_eq_ok h10 with ⟨b5, _, h11⟩
-            cases b5 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h11
-            rcases bind_eq_ok h11 with ⟨oCap, hoCap, h12⟩
-            rcases bind_eq_ok h12 with ⟨bSome, hbSome, h13⟩
-            cases bSome <;> simp only [Bool.false_eq_true, ↓reduceIte] at h13
-            have hCapOk : ∃ handoff, transition.current_capture world sandbox record = ok (some handoff) ∧
-                CaptureHandoff.may_stop_original handoff = ok true := by
-              cases hO : oCap with
-              | none => simp [hO, core.option.Option.is_some_and] at hbSome
-              | some handoff =>
-                rw [hO] at hoCap hbSome
-                simp only [core.option.Option.is_some_and,
-                  P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once] at hbSome
-                exact ⟨handoff, hoCap, hbSome⟩
-            cases hTgt : _ <;> simp_all
-            all_goals
-              rcases bind_eq_ok h13 with ⟨_, _, h14⟩
-              cases oSn : _ <;> simp_all
-              all_goals
-                rcases bind_eq_ok h14 with ⟨_, _, h15⟩
-                rcases bind_eq_ok h15 with ⟨_, _, h16⟩
-                rcases bind_eq_ok h16 with ⟨_, _, h17⟩
-                rcases bind_eq_ok h17 with ⟨_, _, h18⟩
-                rcases bind_eq_ok h18 with ⟨_, _, h19⟩
-                rcases bind_eq_ok h19 with ⟨_, _, h20⟩
-                rcases bind_eq_ok h20 with ⟨_, _, h21⟩
-                have hDec := core.result.Result.Ok.inj (Result.ok_injective h21)
-                exact ⟨record, storedVm, hoSb, hoVm,
-                  Or.inl ⟨hPausing, hTermF, hFrozen, hCapOk⟩, by rw [← hDec]⟩
+          cases hTerm : record.terminal
+          · simp only [hTerm, Bool.false_eq_true, ↓reduceIte] at h6
+            rcases bind_eq_ok h6 with ⟨bFrz, hbFrz, h7⟩
+            cases bFrz <;> simp only [Bool.false_eq_true, ↓reduceIte] at h7
+            have hFrozen : storedVm.status = VmStatus.Frozen := by
+              cases hs : storedVm.status <;>
+                simp [hs, core.cmp.PartialEq.ne.trait_default, core.cmp.PartialEq.ne.default,
+                  model.VmStatus.Insts.CoreCmpPartialEqVmStatus.eq,
+                  model.VmStatus.read_discriminant, bind_tc_ok] at hbFrz
+              rfl
+            rcases bind_eq_ok h7 with ⟨_, _, h8⟩
+            rcases bind_eq_ok h8 with ⟨b4, _, h9⟩
+            cases b4 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h9
+            rcases bind_eq_ok h9 with ⟨rPlan, hrPlan, h10⟩
+            cases rPlan with
+            | Err _ =>
+              simp [core.result.Result.Insts.CoreOpsTry.branch,
+                core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+                core.convert.FromSame.from] at h10
+            | Ok pair =>
+              simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h10
+              rcases bind_eq_ok h10 with ⟨b5, _, h11⟩
+              cases b5 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h11
+              rcases bind_eq_ok h11 with ⟨oCap, hoCap, h12⟩
+              rcases bind_eq_ok h12 with ⟨bSome, hbSome, h13⟩
+              cases bSome <;> simp only [Bool.false_eq_true, ↓reduceIte] at h13
+              have hCapOk : ∃ handoff, transition.current_capture world sandbox record = ok (some handoff) ∧
+                  CaptureHandoff.may_stop_original handoff = ok true := by
+                cases hO : oCap with
+                | none => simp [hO, core.option.Option.is_some_and] at hbSome
+                | some handoff =>
+                  rw [hO] at hoCap hbSome
+                  simp only [core.option.Option.is_some_and,
+                    P.Insts.CoreOpsFunctionFnOnceTupleCaptureHandoffBool.call_once] at hbSome
+                  exact ⟨handoff, hoCap, hbSome⟩
+              cases hTgt : pair.2.target_snapshot with
+              | none => simp [hTgt] at h13
+              | some target =>
+                simp only [hTgt] at h13
+                rcases bind_eq_ok h13 with ⟨oSn, _, h14⟩
+                cases oSn with
+                | none => simp at h14
+                | some _ =>
+                  dsimp only at h14
+                  rcases bind_eq_ok h14 with ⟨b6, _, h15⟩
+                  cases b6 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h15
+                  rcases bind_eq_ok h15 with ⟨b7, _, h16⟩
+                  cases b7 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h16
+                  rcases bind_eq_ok h16 with ⟨b8, _, h17⟩
+                  cases b8 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h17
+                  rcases bind_eq_ok h17 with ⟨b9, _, h18⟩
+                  cases b9 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h18
+                  rcases bind_eq_ok h18 with ⟨b10, _, h19⟩
+                  cases b10 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h19
+                  rcases bind_eq_ok h19 with ⟨_, _, h20⟩
+                  rcases bind_eq_ok h20 with ⟨_, _, h21⟩
+                  have hDec := core.result.Result.Ok.inj (Result.ok_injective h21)
+                  exact ⟨record, storedVm, hoSb, hoVm,
+                    Or.inl ⟨hPausing, hTerm, hFrozen, hCapOk⟩, by rw [← hDec]⟩
+          · simp [hTerm] at h6
 
 end Proofs.Units.ControllerCore.PauseCommit

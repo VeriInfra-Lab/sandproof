@@ -717,12 +717,23 @@ private theorem option_applied_file_policy_eq_true_iff (a b : Option AppliedFile
 private theorem option_restore_source_eq_true_iff (a b : Option RestoreSource) :
     core.option.Option.Insts.CoreCmpPartialEqOption.eq
       RestoreSource.Insts.CoreCmpPartialEqRestoreSource a b = ok true ↔ a = b := by
-  cases a <;> cases b <;>
-    simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
-      RestoreSource.Insts.CoreCmpPartialEqRestoreSource.eq,
-      ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq,
-      SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
-      ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq, bind_tc_ok]
+  cases a with
+  | none =>
+    cases b <;>
+      simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq]
+  | some v1 =>
+    cases b with
+    | none =>
+      simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq]
+    | some v2 =>
+      cases v1 with | mk s1 m1 =>
+      cases v2 with | mk s2 m2 =>
+      cases m1; cases m2
+      simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+        RestoreSource.Insts.CoreCmpPartialEqRestoreSource.eq,
+        ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq,
+        SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
+        ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq, bind_tc_ok]
 
 private theorem option_worker_fence_ne_self (a : Option WorkerFence) :
     core.cmp.PartialEq.ne.trait_default

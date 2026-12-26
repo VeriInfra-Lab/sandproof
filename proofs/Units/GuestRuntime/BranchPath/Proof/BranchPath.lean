@@ -47,8 +47,7 @@ theorem step_containment_depth_transitions_ok : StepContainmentDepthTransitions 
       | ret r =>
         rw [hsub] at hspec
         simp at hspec
-        rw [hsub, bind_tc_ok]
-        simp only [ok.injEq, PathStepOutcome.Continue.injEq]
+        simp only [bind_tc_ok, ok.injEq, PathStepOutcome.Continue.injEq]
         constructor
         · intro hEq; subst hEq; exact ⟨hpos, by scalar_tac⟩
         · intro ⟨_, hval⟩; apply UScalar.eq_of_val_eq; scalar_tac

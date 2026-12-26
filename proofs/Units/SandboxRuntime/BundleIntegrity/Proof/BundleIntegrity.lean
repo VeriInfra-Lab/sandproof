@@ -194,6 +194,8 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
       have hoffMax : offset.val ≤ Std.U64.max := by
         have hb := offset.hBounds
         scalar_tac
+      have h4M : (4194304#u64 : Std.U64).val = 4194304 := by decide
+      rw [h4M] at hmul
       omega
     | some off =>
       rw [hchk] at hmul
@@ -215,8 +217,7 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
           rw [hsub] at hSubSpec
           simp at hSubSpec
           obtain ⟨hrem_val, _⟩ := hSubSpec
-          have hsub' : (file_len - off : Result Std.U64) = ok rem := hsub
-          rw [hsub', bind_tc_ok]
+          simp only [bind_tc_ok]
           by_cases hrem : rem < 4194304#u64
           · simp only [hrem, ↓reduceIte, ok.injEq, Option.some.injEq, Prod.mk.injEq]
             have hrem_lt : rem.val < 4194304 := by scalar_tac
@@ -234,7 +235,7 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
               · apply UScalar.eq_of_val_eq; omega
           · simp only [hrem, ↓reduceIte, ok.injEq, Option.some.injEq, Prod.mk.injEq]
             have hrem_ge : 4194304 ≤ rem.val := by scalar_tac
-            have h4M : (4194304#u64 : Std.U64).val = 4194304 := by scalar_tac
+            have h4M : (4194304#u64 : Std.U64).val = 4194304 := by decide
             constructor
             · rintro ⟨hoff, hlen⟩
               subst hoff hlen
@@ -264,7 +265,7 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
       have hnotOv : ¬(Std.U64.max < index.val * 4194304) := by simpa using hmax
       by_cases hge : off ≥ file_len
       · simp only [hge, ↓reduceIte]
-        exact iff_of_true rfl (Or.inr (by scalar_tac))
+        exact iff_of_true trivial (Or.inr (by scalar_tac))
       · simp only [hge, ↓reduceIte]
         have hlt : off.val < file_len.val := by scalar_tac
         have hsub_le : off.val ≤ file_len.val := by scalar_tac
@@ -273,8 +274,7 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
         | vis i k => rw [hsub] at hSubSpec; simp at hSubSpec
         | div => rw [hsub] at hSubSpec; simp at hSubSpec
         | ret rem =>
-          have hsub' : (file_len - off : Result Std.U64) = ok rem := hsub
-          rw [hsub', bind_tc_ok]
+          simp only [bind_tc_ok]
           split_ifs <;> simp only [ok.injEq, reduceCtorEq, false_iff] <;> scalar_tac
 
 end Proofs.Units.SandboxRuntime.BundleIntegrity

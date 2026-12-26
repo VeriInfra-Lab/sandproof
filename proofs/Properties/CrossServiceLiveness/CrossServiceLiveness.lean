@@ -80,7 +80,7 @@ private abbrev CenterReadyFacts :=
 private abbrev CenterUnloadOutcome :=
   Extracted.SandproofCenterCore.sandproof_protocol.lifecycle.unload.UnloadOutcome
 private abbrev CenterDecisionError :=
-  Extracted.SandproofCenterCore.lifecycle.DecisionError
+  Extracted.SandproofCenterCore.model.DecisionError
 private abbrev CenterIncId :=
   sandproof_protocol.lifecycle.identity.IncarnationId
 private abbrev CenterCapId :=
@@ -207,7 +207,7 @@ private lemma mirrorHostCapacity_eval
           disk_bytes := fd }
       free_execution_slots := fe }
   refine ⟨mirrored, ?_, hfiVal, hfcVal, hfmVal, hfdVal, hfeVal⟩
-  unfold mirrorHostCapacity
+  dsimp only [mirrorHostCapacity, hostAvailableResource]
   rw [hfi, bind_tc_ok, hfc, bind_tc_ok, hfm, bind_tc_ok, hfd, bind_tc_ok, hfe, bind_tc_ok]
 
 /-- **Full-lane paused host**: when `unused_lanes = 0`, `physical ≥ 1`, and
@@ -783,7 +783,7 @@ theorem cross_service_unload_unloaded_convergence_ok :
         · rintro ⟨hPend, hSaved⟩
           exact hDec.2.2.2.2.mpr ⟨hPend, hSaved, rfl, hAcc, hEnd⟩
       · intro hPend hSaved
-        subst hPend hSaved
+        rw [hPend, hSaved] at hDec ⊢
         exact ⟨fun hSm => hDec.2.1 hSm, fun hSm => hDec.2.2.1 hSm⟩
     · intro hNotLost hOp hNoRun req hRec
       rw [hOutUnl] at hRec
@@ -896,7 +896,7 @@ theorem cross_service_unload_continued_convergence_ok :
       · rintro ⟨hPend, hSaved⟩
         exact hDec.2.2.2.2.mpr ⟨hPend, hSaved, rfl, hAcc, hEnd⟩
     · intro hPend hSaved
-      subst hPend hSaved
+      rw [hPend, hSaved] at hDec ⊢
       exact ⟨fun hSm => hDec.2.1 hSm, fun hSm => hDec.2.2.1 hSm⟩
   · intro hNotLost hOp hNoRun req hRec
     rw [hOutCont] at hRec
@@ -1010,14 +1010,14 @@ theorem cross_service_resume_observation_convergence_ok :
     st.is_resumed_exec with ⟨target, hTgt⟩
   refine ⟨target, hTgt, ?_, ?_, ?_, ?_⟩
   · intro hOp hOk hMatch hCur
-    subst hOp
+    rw [hOp] at hTgt
     have hRoute := (decide_reconcile_target_routing_ok st.record_ok st.record_matches
       st.record_current .Resume st.is_resumed_exec).2 hOk hMatch hCur
     refine ⟨fun hRes => ?_, fun hNotRes => ?_⟩
     · have hEq := hRoute.2.2.2.1 hRes (Or.inr (Or.inr rfl))
       rw [hTgt, ok.injEq] at hEq
       exact hEq
-    · subst hNotRes
+    · rw [hNotRes] at hTgt hRoute
       have hEq := hRoute.2.2.1
       rw [hTgt, ok.injEq] at hEq
       exact hEq
@@ -1046,7 +1046,7 @@ theorem cross_service_resume_observation_convergence_ok :
     · intro hLost hLostOrig
       exact hObs.1 hLost hLostOrig
     · intro hNotLost hCurLost
-      subst hNotLost hCurLost
+      rw [hNotLost, hCurLost]
       exact decide_resume_observation_state_lost_irreversible_ok st.lost_origin_ok st.facts_match
         st.has_saved_running st.saved_lifetime_matches
   · intro hFlag
@@ -1197,7 +1197,7 @@ theorem cross_service_terminal_observation_convergence_ok :
        st.matches_request = true ∧ st.is_cleaned = true) := by
     have hSpec := decide_reconcile_terminal_observation_iff_ok
       (st.host_ok && targetIsTerminal target) (termMatchesRequest st target) st.is_cleaned
-    rw [hObs] at hSpec
+    rw [hObs, ok.injEq] at hSpec
     rw [hSpec]
     constructor
     · rintro ⟨h1, h2, h3⟩
@@ -1215,7 +1215,7 @@ theorem cross_service_terminal_observation_convergence_ok :
        st.host_confirm_matches = true ∧ st.confirm_saved = .Ok) := by
     have hSpec := (decide_reconcile_terminal_confirm_iff_ok (termConfirmObserveSaved st obsDec)
       st.host_confirm_ok st.host_confirm_matches st.confirm_saved).1
-    rw [hConf] at hSpec
+    rw [hConf, ok.injEq] at hSpec
     rw [hSpec]
     constructor
     · rintro ⟨hObsSaved, h1, h2, h3⟩
@@ -1276,7 +1276,7 @@ theorem cross_service_terminal_observation_convergence_ok :
   refine ⟨target, obsDec, confDec, hTgt, hObs, hConf, ?_, hObsIff, ?_, ?_, ?_, hConfIff, hWaitP,
     hWaitA⟩
   · intro hOk hMatch hCur hOp
-    subst hOp
+    rw [hOp] at hTgt
     have hEq := ((decide_reconcile_target_routing_ok st.record_ok st.record_matches
       st.record_current .Destroy st.is_resumed_exec).2 hOk hMatch hCur).2.1
     rw [hTgt, ok.injEq] at hEq

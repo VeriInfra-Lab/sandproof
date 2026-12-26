@@ -698,9 +698,9 @@ private theorem tailOrHelperAction_exhaustive
               simp [hv1, hv2, hn1, hn2, hdl']
             · simp only [↓reduceIte]
               simp only [Bool.and_eq_true, isDestroyedB_eq_true] at hdl
-              have hv2' : ¬∃ vm, vr = some vm ∧ vm.identity_matches = true ∧ vm.reclaimed = true ∧
-                  ((hn = true ∨ hd = true ∨ hc = true) ∨ True) := by
-                intro h; exact hv2 (by simpa [hdl.2] using h)
+              have hv2' : ¬∃ vm, vr = some vm ∧ vm.identity_matches = true ∧ vm.reclaimed = true := by
+                rintro ⟨vm, hvr, hid, hrec⟩
+                exact hv2 ⟨vm, hvr, hid, hrec, Or.inr hdl.2⟩
               simp [hv1, hv2', hn1, hn2, hdl]
           · simp [hv1, hv2, hn1, hn2]
         · simp only [↓reduceIte]
@@ -887,13 +887,15 @@ theorem audit_observed_slot_state_exhaustive_ok :
                 input.prepare_flags.aborted_unlaunched = false) ∧
               (input.sandbox_phase = Phase.Destroyed ∨
                 input.uncertain_prepare = UncertainPrepareStatus.Absent))) := by
-          simpa [hhpF] using h3
+          intro ⟨hnt, hrest⟩
+          exact h3 ⟨hhpF.mp hnt, hrest⟩
         have hc4 : ¬(¬input.helper_pending = true ∧
             ((input.claim_present = true ∧ input.process_state = ObservedProcessState.Absent ∧
                 input.prepare_flags.aborted_unlaunched = false) ∧
               input.sandbox_phase ≠ Phase.Destroyed ∧
               input.uncertain_prepare = UncertainPrepareStatus.NotQueried)) := by
-          simpa [hhpF] using h4
+          intro ⟨hnt, hrest⟩
+          exact h4 ⟨hhpF.mp hnt, hrest⟩
         have hOr : input.helper_pending = true ∨
             (¬((input.claim_present = true ∧ input.process_state = ObservedProcessState.Absent ∧
                 input.prepare_flags.aborted_unlaunched = false) ∧
