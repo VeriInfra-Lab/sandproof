@@ -58,10 +58,10 @@ def RowReadyForUnloadedIff : Prop :=
        row.phase = Phase.Paused ∧
        row.current_vm = none ∧
        (∃ cur, row.current_operation = some cur ∧ cur.id = op) ∧
-       row.durable_snapshot.map Sum.inl =
+       row.durable_snapshot.map (Sum.inl : RestoreSource → RestoreSource ⊕ Unit) =
          (match plan.target_snapshot with
           | some p => some (Sum.inl p)
-          | none => some (Sum.inr PUnit.unit)) ∧
+          | none => some (Sum.inr Unit.unit)) ∧
        (∃ cap, plan.capture = some cap ∧
          cap.commit_val = CaptureHandoffCommitTag.registered ∧
          cap.eligibility_val = CaptureHandoffEligibilityTag.recoverable ∧

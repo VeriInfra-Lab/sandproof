@@ -702,10 +702,11 @@ private theorem applied_file_policy_eq_true_iff (a b : AppliedFilePolicy) :
     unfold AppliedFilePolicy.Insts.CoreCmpPartialEqAppliedFilePolicy.eq
     simp only [ids.SandboxId.Insts.CoreCmpPartialEqSandboxId.eq,
       ids.FsId.Insts.CoreCmpPartialEqFsId.eq,
-      ids.FilePolicyRef.Insts.CoreCmpPartialEqFilePolicyRef.eq,
+      FilePolicyRef.Insts.CoreCmpPartialEqFilePolicyRef.eq,
       ids.PolicyDigest.Insts.CoreCmpPartialEqPolicyDigest.eq, bind_tc_ok]
-    by_cases hs : s1 = s2 <;> by_cases hg : g1 = g2 <;> by_cases hw : w1 = w2 <;> by_cases hp : p1 = p2 <;>
-      simp [hs, hg, hw, hp]
+    cases p1; cases p2
+    by_cases hs : s1 = s2 <;> by_cases hg : g1 = g2 <;> by_cases hw : w1 = w2 <;>
+      simp [hs, hg, hw]
 
 private theorem option_applied_file_policy_eq_true_iff (a b : Option AppliedFilePolicy) :
     core.option.Option.Insts.CoreCmpPartialEqOption.eq
@@ -720,7 +721,7 @@ private theorem option_restore_source_eq_true_iff (a b : Option RestoreSource) :
     simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
       RestoreSource.Insts.CoreCmpPartialEqRestoreSource.eq,
       ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq,
-      ids.SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
+      SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
       ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq, bind_tc_ok]
 
 private theorem option_worker_fence_ne_self (a : Option WorkerFence) :
@@ -1232,7 +1233,10 @@ private theorem handle_publish_running_ok_postconditions
               rcases bind_eq_ok h35 with ⟨bPr, hbPr, h36⟩
               rcases if_not_err_eq_ok h36 with ⟨hbPrT, h37⟩
               rw [hbPrT] at hbPr
-              rcases bind_eq_ok h37 with ⟨_, _, h37b⟩
+              rcases bind_eq_ok h37 with ⟨np, hnp, h37b⟩
+              rw [network_policy_clone_eq] at hnp
+              have hnpEq : np = record.policy := (Result.ok_injective hnp).symm
+              subst hnpEq
               rcases bind_eq_ok h37b with ⟨bCf, hbCf, h38⟩
               rcases if_not_err_eq_ok h38 with ⟨hbCfT, h39⟩
               rw [hbCfT] at hbCf

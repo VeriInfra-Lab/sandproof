@@ -28,7 +28,7 @@ theorem step_containment_depth_transitions_ok : StepContainmentDepthTransitions 
       cases hsub : (d - 1#usize : Result Std.Usize) using Result.cases with
       | ret r =>
         rw [hsub] at hspec
-        simp only [ret_val] at hspec
+        simp at hspec
         simp only [bind_tc_ok, ok.injEq, reduceCtorEq, false_iff]
         scalar_tac
       | vis i k => rw [hsub] at hspec; simp at hspec
@@ -46,7 +46,7 @@ theorem step_containment_depth_transitions_ok : StepContainmentDepthTransitions 
       cases hsub : (d - 1#usize : Result Std.Usize) using Result.cases with
       | ret r =>
         rw [hsub] at hspec
-        simp only [ret_val] at hspec
+        simp at hspec
         rw [hsub, bind_tc_ok]
         simp only [ok.injEq, PathStepOutcome.Continue.injEq]
         constructor
@@ -61,7 +61,7 @@ theorem step_containment_depth_transitions_ok : StepContainmentDepthTransitions 
     cases hadd : Usize.checked_add d 1#usize with
     | none =>
       rw [hadd] at hspec
-      simp only [reduceCtorEq, false_iff, not_and]
+      simp only [ok.injEq, reduceCtorEq, false_iff, not_and]
       intro hle _
       scalar_tac
     | some next =>

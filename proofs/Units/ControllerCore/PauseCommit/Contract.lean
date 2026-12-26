@@ -45,10 +45,12 @@ def CaptureHandoffObserveAfterRevokedCannotStop : Prop :=
          capture_work := true,
          commit := CaptureCommit.Registered,
          eligibility :=
-           if h.eligibility = RestoreEligibility.Capturing then
-             RestoreEligibility.Recoverable
-           else h.eligibility,
-         unload_source := true
+           match h.eligibility with
+           | RestoreEligibility.Capturing => RestoreEligibility.Recoverable
+           | e => e,
+         unload_source := true,
+         original_continuation := h.original_continuation,
+         terminal_drain := h.terminal_drain
        })) ∧
   (∀ (h h' : CaptureHandoff),
     h.eligibility = RestoreEligibility.Revoked →

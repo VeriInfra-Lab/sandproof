@@ -42,7 +42,7 @@ def HandleResumeRejectsWrongPhase : Prop :=
       record.durable_snapshot = some source ∧
       usable_snapshot_check world input.sandbox record source = ok true ∧
       authorized input.actor record.owner = ok true ∧
-      scheduler.slot_releasing world input.sandbox = ok false ∧
+      slot_releasing world input.sandbox = ok false ∧
       decision.event = Event.AcceptResume input.actor input.sandbox input.operation)
 
 /-- Given `world.controller_up = true` and a sandbox in `Phase.Paused`, `handle_resume`

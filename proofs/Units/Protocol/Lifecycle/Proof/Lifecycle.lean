@@ -381,14 +381,13 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
       · simp
       · cases fields.key_deployment_matches_node
         · simp
-        · cases fields.op_kind <;> cases fields.expected <;> simp <;>
-            (try (cases fields.create_valid <;> simp)) <;>
-            (try (rename_i v; by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]))
-          rename_i v
-          by_cases hv1 : v ≥ 1#u64
-          · by_cases hle : fields.target_incarnation ≤ fields.source_incarnation <;>
-              simp [hv1, hle]
-          · simp [hv1]
+        · cases fields.op_kind <;> cases fields.expected <;>
+            (try (cases fields.create_valid <;> simp; done)) <;>
+            (try (simp; done))
+          all_goals
+            simp
+            split <;> simp
+            try (split <;> simp)
     · have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
         simp [bne_iff_ne, hv]
       simp [hNe, hv]
@@ -401,14 +400,13 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
       · cases fields.key_deployment_matches_node
         · simp
         · simp only [↓reduceIte, ok.injEq, reduceCtorEq, and_false, iff_false]
-          cases fields.op_kind <;> cases fields.expected <;> simp <;>
-            (try (cases fields.create_valid <;> simp)) <;>
-            (try (rename_i v; by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]))
-          rename_i v
-          by_cases hv1 : v ≥ 1#u64
-          · by_cases hle : fields.target_incarnation ≤ fields.source_incarnation <;>
-              simp [hv1, hle]
-          · simp [hv1]
+          cases fields.op_kind <;> cases fields.expected <;>
+            (try (cases fields.create_valid <;> simp; done)) <;>
+            (try (simp; done))
+          all_goals
+            simp
+            split <;> simp
+            try (split <;> simp)
     · have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
         simp [bne_iff_ne, hv]
       simp [hNe, hv]
@@ -421,14 +419,13 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
       · cases fields.key_deployment_matches_node
         · simp
         · simp only [↓reduceIte, and_false, iff_false]
-          cases fields.op_kind <;> cases fields.expected <;> simp <;>
-            (try (cases fields.create_valid <;> simp)) <;>
-            (try (rename_i v; by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]))
-          rename_i v
-          by_cases hv1 : v ≥ 1#u64
-          · by_cases hle : fields.target_incarnation ≤ fields.source_incarnation <;>
-              simp [hv1, hle]
-          · simp [hv1]
+          cases fields.op_kind <;> cases fields.expected <;>
+            (try (cases fields.create_valid <;> simp; done)) <;>
+            (try (simp; done))
+          all_goals
+            simp
+            split <;> simp
+            try (split <;> simp)
     · have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
         simp [bne_iff_ne, hv]
       simp [hNe, hv]
@@ -447,9 +444,9 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
-            · simp only [hv1, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff, not_not]
+            · simp [hv1]
               right
-              exact ⟨fun h => nomatch h, v, rfl, by scalar_tac⟩
+              exact ⟨fun h => nomatch h, ⟨v, rfl, by scalar_tac⟩⟩
             · simp only [hv1, ↓reduceIte, true_iff]
               rintro (⟨h, _⟩ | ⟨_, v', heq, hv1'⟩)
               · cases h
@@ -459,12 +456,12 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
             by_cases hv1 : v ≥ 1#u64
             · simp only [hv1, ↓reduceIte]
               by_cases hle : fields.target_incarnation ≤ fields.source_incarnation
-              · simp only [hle, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff, not_not]
+              · simp [hle]
                 right
-                exact ⟨fun h => nomatch h, v, rfl, by scalar_tac⟩
-              · simp only [hle, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff, not_not]
+                exact ⟨fun h => nomatch h, ⟨v, rfl, by scalar_tac⟩⟩
+              · simp [hle]
                 right
-                exact ⟨fun h => nomatch h, v, rfl, by scalar_tac⟩
+                exact ⟨fun h => nomatch h, ⟨v, rfl, by scalar_tac⟩⟩
             · simp only [hv1, ↓reduceIte, true_iff]
               rintro (⟨h, _⟩ | ⟨_, v', heq, hv1'⟩)
               · cases h
@@ -472,49 +469,23 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
-            · simp only [hv1, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff, not_not]
-              right
-              exact ⟨fun h => nomatch h, v, rfl, by scalar_tac⟩
-            · simp only [hv1, ↓reduceIte, true_iff]
-              rintro (⟨h, _⟩ | ⟨_, v', heq, hv1'⟩)
-              · cases h
-              · cases heq; exact hv1 (by scalar_tac)
-          · simp
-          · rename_i v
-            by_cases hv1 : v ≥ 1#u64
-            · simp only [hv1, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff, not_not]
-              right
-              exact ⟨fun h => nomatch h, v, rfl, by scalar_tac⟩
-            · simp only [hv1, ↓reduceIte, true_iff]
-              rintro (⟨h, _⟩ | ⟨_, v', heq, hv1'⟩)
-              · cases h
-              · cases heq; exact hv1 (by scalar_tac)
-    · have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
-        simp [bne_iff_ne, hv]
-      simp [hNe, hv]
-  · intro fields
-    unfold lifecycle.request.validate_lifecycle_request_fields
-    by_cases hv : fields.protocol_version = lifecycle.PROTOCOL_VERSION
-    · simp only [hv, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, true_and]
-      cases fields.node_matches
-      · simp
-      · cases fields.key_deployment_matches_node
-        · simp
-        · simp only [↓reduceIte, true_and]
-          cases fields.op_kind <;> cases fields.expected <;>
-            (try (simp; done))
-          · cases fields.create_valid <;> simp
-          · rename_i v
-            by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]
-          · rename_i v
-            by_cases hv1 : v ≥ 1#u64
-            · by_cases hle : fields.target_incarnation ≤ fields.source_incarnation <;>
-                simp [hv1, hle]
             · simp [hv1]
+              right
+              exact ⟨fun h => nomatch h, ⟨v, rfl, by scalar_tac⟩⟩
+            · simp only [hv1, ↓reduceIte, true_iff]
+              rintro (⟨h, _⟩ | ⟨_, v', heq, hv1'⟩)
+              · cases h
+              · cases heq; exact hv1 (by scalar_tac)
+          · simp
           · rename_i v
-            by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]
-          · rename_i v
-            by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]
+            by_cases hv1 : v ≥ 1#u64
+            · simp [hv1]
+              right
+              exact ⟨fun h => nomatch h, ⟨v, rfl, by scalar_tac⟩⟩
+            · simp only [hv1, ↓reduceIte, true_iff]
+              rintro (⟨h, _⟩ | ⟨_, v', heq, hv1'⟩)
+              · cases h
+              · cases heq; exact hv1 (by scalar_tac)
     · have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
         simp [bne_iff_ne, hv]
       simp [hNe, hv]
@@ -528,10 +499,30 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
         · simp
         · simp only [↓reduceIte, true_and]
           cases fields.op_kind <;> cases fields.expected <;>
+            (try (cases fields.create_valid <;> simp; done)) <;>
             (try (simp; done))
+          all_goals
+            simp
+            split <;> simp
+            try (split <;> simp)
+    · have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
+        simp [bne_iff_ne, hv]
+      simp [hNe, hv]
+  · intro fields
+    unfold lifecycle.request.validate_lifecycle_request_fields
+    by_cases hv : fields.protocol_version = lifecycle.PROTOCOL_VERSION
+    · simp only [hv, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, true_and]
+      cases fields.node_matches
+      · simp
+      · cases fields.key_deployment_matches_node
+        · simp
+        · simp only [↓reduceIte, true_and]
+          cases fields.op_kind <;> cases fields.expected
           · cases fields.create_valid <;> simp
-          · rename_i v
-            by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]
+          · simp
+          · simp
+          · simp; split <;> simp
+          · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
             · simp only [hv1, ↓reduceIte]
@@ -547,10 +538,10 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
               rintro ⟨v', heq, hv1'⟩ _
               cases heq
               exact hv1 (by scalar_tac)
-          · rename_i v
-            by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]
-          · rename_i v
-            by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]
+          · simp
+          · simp; split <;> simp
+          · simp
+          · simp; split <;> simp
     · have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
         simp [bne_iff_ne, hv]
       simp [hNe, hv]

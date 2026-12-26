@@ -325,22 +325,21 @@ theorem reserve_allocation_numbers_monotone_and_safe_ok :
       | none => rw [h1] at hSpec1; omega
       | some v1 =>
         rw [h1] at hSpec1
-        have hv1 : v1 = snum := UScalar.eq_of_val_eq (by omega)
-        subst hv1
         cases h2 : U64.checked_add ohw 1#u64 with
         | none => rw [h2] at hSpec2; omega
         | some v2 =>
           rw [h2] at hSpec2
-          have hv2 : v2 = onum := UScalar.eq_of_val_eq (by omega)
-          subst hv2
           cases h3 : U64.checked_add live 1#u64 with
           | none => rw [h3] at hSpec3; omega
           | some v3 =>
             rw [h3] at hSpec3
-            have hSpec4 := U64.checked_add_bv_spec onum v3
-            cases h4 : U64.checked_add onum v3 with
+            have hSpec4 := U64.checked_add_bv_spec v2 v3
+            cases h4 : U64.checked_add v2 v3 with
             | none => rw [h4] at hSpec4; omega
-            | some v4 => simp [h1, h2, h3, h4]
+            | some v4 =>
+              have hv1 : v1 = snum := UScalar.eq_of_val_eq (by omega)
+              have hv2 : v2 = onum := UScalar.eq_of_val_eq (by omega)
+              simp [h1, h2, h3, h4, hv1, hv2]
   · constructor
     · intro hErr
       unfold reserve_allocation_numbers at hErr

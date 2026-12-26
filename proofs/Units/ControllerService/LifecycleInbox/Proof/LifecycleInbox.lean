@@ -1007,7 +1007,8 @@ theorem available_resource_exact_ok : AvailableResourceExact := by
   rw [hRes]
   constructor
   · intro hEq
-    cases hEq
+    simp only [ok.injEq] at hEq
+    subst hEq
     exact hVal
   · intro hRVal
     have hScalar : res = r := UScalar.eq_of_val_eq (by omega)

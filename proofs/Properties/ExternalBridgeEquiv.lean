@@ -162,7 +162,7 @@ private lemma toSvcCommand_toCoreCommand (c : SvcCommand) :
     | DenyAll => rfl
     | StaticAllowlist eps =>
       simp only [toCoreCommand, toSvcCommand, toCoreNetworkPolicy, toSvcNetworkPolicy]
-      congr 1
+      congr 2
       apply alloc.vec.Vec.ext
       simp only [alloc.vec.Vec.from_val, List.map_map]
       have hId : toSvcEndpoint ∘ toCoreEndpoint = id := by
@@ -171,7 +171,7 @@ private lemma toSvcCommand_toCoreCommand (c : SvcCommand) :
       simp [hId]
     | Ipv4 ia allowOut denyOut =>
       simp only [toCoreCommand, toSvcCommand, toCoreNetworkPolicy, toSvcNetworkPolicy]
-      congr 1
+      congr 2
       · apply alloc.vec.Vec.ext
         simp only [alloc.vec.Vec.from_val, List.map_map]
         have hId : toSvcIpv4Cidr ∘ toCoreIpv4Cidr = id := by
@@ -199,7 +199,7 @@ private lemma toCoreCommand_toSvcCommand (c : CoreCommand) :
     | DenyAll => rfl
     | StaticAllowlist eps =>
       simp only [toSvcCommand, toCoreCommand, toSvcNetworkPolicy, toCoreNetworkPolicy]
-      congr 1
+      congr 2
       apply alloc.vec.Vec.ext
       simp only [alloc.vec.Vec.from_val, List.map_map]
       have hId : toCoreEndpoint ∘ toSvcEndpoint = id := by
@@ -208,7 +208,7 @@ private lemma toCoreCommand_toSvcCommand (c : CoreCommand) :
       simp [hId]
     | Ipv4 ia allowOut denyOut =>
       simp only [toSvcCommand, toCoreCommand, toSvcNetworkPolicy, toCoreNetworkPolicy]
-      congr 1
+      congr 2
       · apply alloc.vec.Vec.ext
         simp only [alloc.vec.Vec.from_val, List.map_map]
         have hId : toCoreIpv4Cidr ∘ toSvcIpv4Cidr = id := by
@@ -243,9 +243,13 @@ def EffectIdCommandBridgeEquiv : Prop :=
 theorem effect_id_command_bridge_equiv : EffectIdCommandBridgeEquiv := by
   refine ⟨?_, ?_, toSvcCommand_toCoreCommand, toCoreCommand_toSvcCommand⟩
   · intro self
-    rfl
+    simp [_root_.sandbox_controller_core.model.EffectId.command,
+      Extracted.SandboxControllerCore.model.EffectId.command,
+      toCoreEffectId, bind_tc_ok]
   · intro self
-    rfl
+    simp [_root_.sandbox_controller_core.model.EffectId.command,
+      Extracted.SandboxControllerCore.model.EffectId.command,
+      toSvcEffectId, bind_tc_ok]
 
 /-! ## 2. `IncarnationId::checked_next` Cross-Crate Bridge (`SandproofControllerService` ↔ `SandproofProtocol`) -/
 
@@ -417,7 +421,9 @@ def UnloadOutcomeContinuedBridgeSpec : Prop :=
 
 @[qedup.proof of := UnloadOutcomeContinuedBridgeSpec]
 theorem unload_outcome_continued_bridge_spec : UnloadOutcomeContinuedBridgeSpec := by
-  refine ⟨rfl, fun _ => rfl, fun facts => ⟨rfl, rfl⟩, ?_, ?_⟩
+  refine ⟨rfl, fun _ => rfl, fun facts =>
+    ⟨rfl, by simp [_root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued, bind_tc_ok]⟩,
+    ?_, ?_⟩
   · intro u facts
     cases u with
     | Pending => simp [_root_.sandproof_protocol.lifecycle.unload.UnloadOutcome.continued]

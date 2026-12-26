@@ -86,7 +86,7 @@ theorem decide_renewal_checkpoint_route_exact_ok :
 theorem decide_create_observation_readiness_fail_closed_ok :
     DecideCreateObservationReadinessFailClosed := by
   intro before_ms after_ms deadline_ok matches_request matches_current readiness
-  refine ⟨?_, ?_, ?_, ?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
   · intro hLt
     have hLt' : after_ms < before_ms := by scalar_tac
     simp [decide_create_observation_readiness, hLt']
@@ -239,7 +239,7 @@ theorem decide_create_observation_finalize_iff_ok :
     DecideCreateObservationFinalizeIff := by
   intro checkpoint_required checkpoint_snapshot_present checkpoint_route_matches
     checkpoint_deadline_ok policy_healthy after_ms end_at_ms
-  constructor
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
   · constructor
     · intro hAcc
       unfold decide_create_observation_finalize at hAcc
@@ -467,7 +467,7 @@ theorem decide_reconcile_target_routing_ok :
 theorem decide_reconcile_unload_observation_iff_ok :
     DecideReconcileUnloadObservationIff := by
   intro host_ok matches_request has_unloaded has_continued deadline_ok
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · constructor
     · intro h
       cases host_ok <;> cases matches_request <;> cases has_unloaded <;>
@@ -576,7 +576,7 @@ theorem decide_wait_running_step_iff_ok :
     DecideWaitRunningStepIff := by
   intro intent_matches is_terminating observed phase has_running_facts
     now_ms end_at_ms post_deadline_ok
-  refine ⟨?_, ?_, ?_⟩
+  refine ⟨?_, ?_, ?_, ?_⟩
   · constructor
     · intro h
       unfold decide_wait_running_step at h

@@ -189,7 +189,7 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
     cases hchk : U64.checked_mul index 4194304#u64 with
     | none =>
       rw [hchk] at hmul
-      simp only [reduceCtorEq, false_iff, not_and]
+      simp only [ok.injEq, reduceCtorEq, false_iff, not_and]
       intro hoff _
       have hoffMax : offset.val ≤ Std.U64.max := by
         have hb := offset.hBounds
@@ -203,7 +203,7 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
       by_cases hge : off ≥ file_len
       · simp only [hge, ↓reduceIte, ok.injEq, reduceCtorEq, false_iff, not_and]
         intro hoff hlt
-        omega
+        scalar_tac
       · simp only [hge, ↓reduceIte]
         have hlt : off.val < file_len.val := by scalar_tac
         have hsub_le : off.val ≤ file_len.val := by scalar_tac
@@ -213,9 +213,10 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
         | div => rw [hsub] at hSubSpec; simp at hSubSpec
         | ret rem =>
           rw [hsub] at hSubSpec
-          simp only [ret_val] at hSubSpec
+          simp at hSubSpec
           obtain ⟨hrem_val, _⟩ := hSubSpec
-          rw [hsub, bind_tc_ok]
+          have hsub' : (file_len - off : Result Std.U64) = ok rem := hsub
+          rw [hsub', bind_tc_ok]
           by_cases hrem : rem < 4194304#u64
           · simp only [hrem, ↓reduceIte, ok.injEq, Option.some.injEq, Prod.mk.injEq]
             have hrem_lt : rem.val < 4194304 := by scalar_tac
@@ -254,8 +255,7 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
     cases hchk : U64.checked_mul index 4194304#u64 with
     | none =>
       rw [hchk] at hmul
-      simp only [iff_true]
-      exact Or.inl (by simpa using hmul)
+      exact iff_of_true rfl (Or.inl (by simpa using hmul))
     | some off =>
       rw [hchk] at hmul
       dsimp only at hmul
@@ -263,8 +263,8 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
       have hoff4 : off.val = index.val * 4194304 := by simpa using hval
       have hnotOv : ¬(Std.U64.max < index.val * 4194304) := by simpa using hmax
       by_cases hge : off ≥ file_len
-      · simp only [hge, ↓reduceIte, true_iff]
-        exact Or.inr (by scalar_tac)
+      · simp only [hge, ↓reduceIte]
+        exact iff_of_true rfl (Or.inr (by scalar_tac))
       · simp only [hge, ↓reduceIte]
         have hlt : off.val < file_len.val := by scalar_tac
         have hsub_le : off.val ≤ file_len.val := by scalar_tac
@@ -273,7 +273,8 @@ theorem merkle_chunk_span_in_bounds_ok : MerkleChunkSpanInBounds := by
         | vis i k => rw [hsub] at hSubSpec; simp at hSubSpec
         | div => rw [hsub] at hSubSpec; simp at hSubSpec
         | ret rem =>
-          rw [hsub, bind_tc_ok]
-          split_ifs <;> simp only [ok.injEq, reduceCtorEq, false_iff] <;> omega
+          have hsub' : (file_len - off : Result Std.U64) = ok rem := hsub
+          rw [hsub', bind_tc_ok]
+          split_ifs <;> simp only [ok.injEq, reduceCtorEq, false_iff] <;> scalar_tac
 
 end Proofs.Units.SandboxRuntime.BundleIntegrity

@@ -380,7 +380,7 @@ theorem checked_record_read_limit_bounds_ok : CheckedRecordReadLimitBounds := by
     cases hchk : U64.checked_add max_bytes 1#u64 with
     | none =>
       rw [hchk] at hspec
-      simp only [reduceCtorEq, false_iff]
+      simp only [ok.injEq, reduceCtorEq, false_iff]
       intro ⟨hmax, _⟩
       omega
     | some v =>
@@ -399,7 +399,7 @@ theorem checked_record_read_limit_bounds_ok : CheckedRecordReadLimitBounds := by
     cases hchk : U64.checked_add max_bytes 1#u64 with
     | none =>
       rw [hchk] at hspec
-      simp only [true_iff]
+      simp only [ok.injEq, true_iff]
       omega
     | some v =>
       rw [hchk] at hspec

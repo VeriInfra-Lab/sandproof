@@ -595,7 +595,7 @@ private theorem tailAction_eq_tailOrHelperAction_false
     (sp : Phase) (hn hd hc live : Bool) :
     tailAction vr nr sp hn hd hc live = tailOrHelperAction false vr nr sp hn hd hc live := by
   unfold tailAction tailOrHelperAction
-  split_ifs <;> rfl
+  simp only [Bool.false_eq_true, ↓reduceIte]
 
 private theorem audit_observed_slot_state_eval (input : ObservedSlotAuditInput) :
     audit_observed_slot_state input = ok (
@@ -698,7 +698,10 @@ private theorem tailOrHelperAction_exhaustive
               simp [hv1, hv2, hn1, hn2, hdl']
             · simp only [↓reduceIte]
               simp only [Bool.and_eq_true, isDestroyedB_eq_true] at hdl
-              simp [hv1, hv2, hn1, hn2, hdl]
+              have hv2' : ¬∃ vm, vr = some vm ∧ vm.identity_matches = true ∧ vm.reclaimed = true ∧
+                  ((hn = true ∨ hd = true ∨ hc = true) ∨ True) := by
+                intro h; exact hv2 (by simpa [hdl.2] using h)
+              simp [hv1, hv2', hn1, hn2, hdl]
           · simp [hv1, hv2, hn1, hn2]
         · simp only [↓reduceIte]
           have hn2 : ∃ net, nr = some net ∧ net.identity_matches = true ∧ net.reclaimed = true ∧ hn = true := by
@@ -815,8 +818,10 @@ theorem audit_observed_slot_state_exhaustive_ok :
         tauto
       rw [if_pos hb3]
       rcases h3 with ⟨hhp, ⟨hc, hp, hab⟩, hd | hu⟩
-      · simp [h2, hhp, hc, hp, hab, hd]
-      · simp [h2, hhp, hc, hp, hab, hu]
+      · simp only [h2, not_false_eq_true, true_and]
+        simp [hhp, hc, hp, hab, hd]
+      · simp only [h2, not_false_eq_true, true_and]
+        simp [hhp, hc, hp, hab, hu]
     · have hb3 :
           (!input.helper_pending && input.claim_present && isAbsentB input.process_state &&
             !input.prepare_flags.aborted_unlaunched &&
@@ -847,7 +852,9 @@ theorem audit_observed_slot_state_exhaustive_ok :
             isDestroyedB_eq_false, isUncertainNotQueriedB_eq_true]
           tauto
         rw [if_pos hb4]
-        simp [h2, h3, h4]
+        simp only [h2, not_false_eq_true, true_and]
+        rcases h4 with ⟨hhp, ⟨hc, hp, hab⟩, hnd, hun⟩
+        simp [hhp, hc, hp, hab, hnd, hun]
       · have hb4 :
             (!input.helper_pending && input.claim_present && isAbsentB input.process_state &&
               !input.prepare_flags.aborted_unlaunched &&

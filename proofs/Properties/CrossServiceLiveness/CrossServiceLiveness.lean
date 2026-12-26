@@ -1015,14 +1015,12 @@ theorem cross_service_resume_observation_convergence_ok :
       st.record_current .Resume st.is_resumed_exec).2 hOk hMatch hCur
     refine ⟨fun hRes => ?_, fun hNotRes => ?_⟩
     · have hEq := hRoute.2.2.2.1 hRes (Or.inr (Or.inr rfl))
-      rw [hTgt] at hEq
-      cases hEq
-      rfl
+      rw [hTgt, ok.injEq] at hEq
+      exact hEq
     · subst hNotRes
       have hEq := hRoute.2.2.1
-      rw [hTgt] at hEq
-      cases hEq
-      rfl
+      rw [hTgt, ok.injEq] at hEq
+      exact hEq
   · intro hNotRes
     have hCurFalse : resumeCurrentMatches st target = false := by
       cases target <;> simp [resumeCurrentMatches, resumeTargetRouted] at hNotRes ⊢
@@ -1281,9 +1279,8 @@ theorem cross_service_terminal_observation_convergence_ok :
     subst hOp
     have hEq := ((decide_reconcile_target_routing_ok st.record_ok st.record_matches
       st.record_current .Destroy st.is_resumed_exec).2 hOk hMatch hCur).2.1
-    rw [hTgt] at hEq
-    cases hEq
-    rfl
+    rw [hTgt, ok.injEq] at hEq
+    exact hEq
   · intro hBad
     have hMatchFalse : termMatchesRequest st target = false := by
       rcases hBad with hNotT | hNotM
