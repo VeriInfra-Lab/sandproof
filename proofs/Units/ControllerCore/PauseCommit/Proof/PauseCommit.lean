@@ -272,7 +272,8 @@ theorem stop_vm_pausing_requires_stop_permit_ok : StopVmPausingRequiresStopPermi
             · simp only [Bool.false_eq_true, ↓reduceIte] at h3
               rcases bind_eq_ok h3 with ⟨b2, _, h4⟩
               cases b2
-              · simp only [Bool.false_eq_true, ↓reduceIte] at h4
+              · simp at h4
+              · simp only [↓reduceIte] at h4
                 rcases bind_eq_ok h4 with ⟨bPausing, hbPausing, h5⟩
                 cases bPausing
                 · simp only [Bool.false_eq_true, ↓reduceIte] at h5
@@ -359,7 +360,6 @@ theorem stop_vm_pausing_requires_stop_permit_ok : StopVmPausingRequiresStopPermi
                           exact ⟨record, storedVm, hoSb, hoVm,
                             Or.inl ⟨hPausing, hTerm, hFrozen, hCapOk⟩, by rw [← hDec]⟩
                   · simp [hTerm] at h6
-              · simp at h4
             · simp at h3
 
 end Proofs.Units.ControllerCore.PauseCommit

@@ -351,7 +351,7 @@ theorem handle_resume_rejects_terminal_ok : HandleResumeRejectsTerminal := by
   intro world input record hUp hGet hPhase
   constructor
   · intro hErr
-    rcases handle_resume_err_after_up world input Reject.Terminal hUp (by decide) hErr with
+    rcases handle_resume_err_after_up world input Reject.Terminal hUp (fun h => nomatch h) hErr with
       ⟨rec', hoSb, hCases⟩
     have hEq : rec' = record := Option.some.inj (Result.ok_injective (hoSb.symm.trans hGet))
     subst hEq
@@ -373,7 +373,7 @@ theorem handle_resume_rejects_missing_snapshot_ok : HandleResumeRejectsMissingSn
   intro world input record hUp hGet hPhase hTerm
   constructor
   · intro hErr
-    rcases handle_resume_err_after_up world input Reject.SnapshotUnavailable hUp (by decide) hErr with
+    rcases handle_resume_err_after_up world input Reject.SnapshotUnavailable hUp (fun h => nomatch h) hErr with
       ⟨rec', hoSb, hCases⟩
     have hEq : rec' = record := Option.some.inj (Result.ok_injective (hoSb.symm.trans hGet))
     subst hEq
