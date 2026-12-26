@@ -1,10 +1,13 @@
 //! Observe an existing initialized node without granting execution capability.
 use super::{
-    BTreeMap, CreateOptions, HostInventory, HostSlotContext, LinuxWorker, NODE_STATE_DIRECTORIES,
-    NodeConfig, NodeResult, check_trusted_path, core, fs, host_lease, host_slots,
-    validate_worker_configuration,
+    BTreeMap, CreateOptions, HostInventory, HostSlotContext, LinuxWorker, MAX_PREWARM_POOL_SIZE,
+    NODE_STATE_DIRECTORIES, NodeConfig, NodeResult, check_trusted_path, core, fs, host_lease,
+    host_slots, prewarm_pool, validate_worker_configuration,
 };
-use std::{os::unix::fs::MetadataExt, sync::Mutex};
+use std::{
+    os::unix::fs::MetadataExt,
+    sync::{Mutex, atomic::AtomicU64},
+};
 
 /// Holds the existing host's exclusive observation lease. This wrapper has no
 /// initialize, execute, stop, release, credential write or recovery methods.
@@ -35,10 +38,21 @@ impl LinuxWorker {
                 return Err("node state subdirectory must be root-only".into());
             }
         }
+        let prewarm_pool = prewarm_pool::PrewarmPool::new(
+            config.namespace.clone(),
+            config.chroot_base.clone(),
+            config.prewarm_pool_size,
+            MAX_PREWARM_POOL_SIZE,
+            0,
+            prewarm_pool::read_host_boot_id()?,
+        );
         let worker = Self {
             config,
             host_lease,
             validated_artifacts: Mutex::new(BTreeMap::new()),
+            prewarm_pool,
+            cached_image_digests: Mutex::new(None),
+            seal_seq: AtomicU64::new(0),
         };
         // The SAME original reader rejects Initializing and validates every
         // fixed position/gate and recognized stage, without completing it.

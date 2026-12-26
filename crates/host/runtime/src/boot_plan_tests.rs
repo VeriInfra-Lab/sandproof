@@ -51,6 +51,7 @@ fn actual_boot_requests_preserve_original_wire_values_and_order() {
                 "/drives/rootfs".to_owned(),
                 json!({"drive_id":"rootfs", "path_on_host":"/rootfs.ext4", "is_root_device":true, "is_read_only":false}),
             ),
+            ("/entropy".to_owned(), json!({})),
         ];
         if networked {
             original.push((

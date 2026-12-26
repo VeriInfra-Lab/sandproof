@@ -60,6 +60,26 @@ pub(crate) fn provision_bootstrap(path: &Path) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+/// Explicit operator action to seal the base template Firecracker snapshot
+/// into `native.template_snapshot_dir` and print its manifest JSON.
+pub(crate) fn prewarm_template(path: &Path) -> Result<(), Box<dyn Error>> {
+    let config = read_configuration(path)?;
+    let (contract, _) = config.validate_static()?;
+    let snapshot_dir = config
+        .native
+        .template_snapshot_dir
+        .clone()
+        .ok_or("native.template_snapshot_dir must be configured for prewarm-template")?;
+    let node_config = node_configuration(&config.native, contract.bounded);
+    let node = LinuxWorker::new(node_config)?;
+    let manifest =
+        node.seal_base_template_snapshot(&snapshot_dir, std::time::Duration::from_mins(1))?;
+    let mut output = std::io::stdout().lock();
+    serde_json::to_writer(&mut output, &manifest)?;
+    writeln!(output)?;
+    Ok(())
+}
+
 /// First deployment only; never called by initialize/serve/restart recovery.
 /// Quota activation/hardcap readback is the independently approved OS setup.
 pub(crate) fn provision_capture_layout(path: &Path) -> Result<(), Box<dyn Error>> {
@@ -324,6 +344,8 @@ struct ActivatedHost {
     receiver: receiver::RegisteredHost,
     templates: Arc<TemplateCache>,
     driver: DriverConfig,
+    worker: Arc<LinuxWorker>,
+    prewarm_pool_size: u32,
     node: NodeIdentity,
     bind: SocketAddr,
     tls: ServerTls,
@@ -334,13 +356,13 @@ struct ActivatedHost {
 fn application(
     config: &HostConfig,
     journal: ControllerJournal,
-    node: LinuxWorker,
+    node: Arc<LinuxWorker>,
     physical: sandproof_node::PhysicalProfileLease,
     disk_bytes: u64,
 ) -> Result<Arc<ControllerApplication<NodeHost>>, Box<dyn Error>> {
     let managed = application_config(&config.native, disk_bytes)?;
     let original_epoch = journal.host_epoch_requirement()?;
-    let host = NodeHost::new(node, physical, std::env::current_exe()?)
+    let host = NodeHost::from_shared_worker(node, physical, std::env::current_exe()?)
         .with_host_epoch_source(ProtectedHostEpochSource::at(
             config.protected_bootstrap_path.clone(),
         )?)
@@ -411,7 +433,7 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
     let limits = config.internal.limits()?;
     let node_config = node_configuration(&config.native, contract.bounded.clone());
     let physical = validate_physical_storage(&config.native, &node_config)?;
-    let node = LinuxWorker::new(node_config)?;
+    let node = Arc::new(LinuxWorker::new(node_config)?);
     let journal = open_journal(
         config.native.database.clone(),
         &config.native.namespace,
@@ -429,7 +451,7 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
         );
     }
     audit_host_inventory(&node, &journal)?;
-    let application = application(&config, journal, node, physical, disk_bytes)?;
+    let application = application(&config, journal, Arc::clone(&node), physical, disk_bytes)?;
     // Re-establish against the registration already stored by initialize.
     // Reading today's file is never permission to replace that registration.
     application.check_lifecycle_authority(&config.inbox)?;
@@ -481,12 +503,46 @@ fn assemble(path: &Path) -> Result<ActivatedHost, Box<dyn Error>> {
         receiver,
         templates,
         driver,
+        worker: node,
+        prewarm_pool_size: config.native.prewarm_pool_size,
         node: config.inbox.node,
         bind: config.internal.bind,
         tls,
         limits,
         center_peer,
     })
+}
+
+struct PrewarmPoolAdapter {
+    worker: Arc<LinuxWorker>,
+}
+
+impl sandproof_host_service::PrewarmPoolPort for PrewarmPoolAdapter {
+    fn snapshot(&self) -> sandproof_node::PrewarmPoolSnapshot {
+        self.worker.prewarm_snapshot()
+    }
+
+    fn free_exec_slots(&self) -> u32 {
+        self.worker.free_execution_slots()
+    }
+
+    fn spawn_one_fresh(&self) -> Result<(), String> {
+        self.worker
+            .create_fresh_prewarm_shell()
+            .map_err(|error| error.to_string())
+    }
+
+    fn trim_one_excess(&self) -> Result<bool, String> {
+        self.worker
+            .trim_excess_prewarm_shell()
+            .map_err(|error| error.to_string())
+    }
+
+    fn reclaim_all_unbound(&self) -> Result<u32, String> {
+        self.worker
+            .reclaim_idle_ready_shells_on_shutdown()
+            .map_err(|error| error.to_string())
+    }
 }
 
 /// Internal HTTPS and autonomous recovery share the same original application
@@ -502,19 +558,47 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
     let listener = tokio::net::TcpListener::bind(host.bind).await?;
     let (stop_server, server_shutdown) = oneshot::channel();
     let (stop_driver, driver_shutdown) = watch::channel(false);
+    let (stop_prewarm, prewarm_shutdown) = watch::channel(false);
     let server_work = server.serve(listener, server_shutdown);
     let driver_work =
         lifecycle.run_driver(host.driver, Arc::clone(&host.templates), driver_shutdown);
-    tokio::pin!(server_work, driver_work);
+    let prewarm_enabled = host.prewarm_pool_size > 0;
+    let prewarm_wakeup = Arc::new(tokio::sync::Notify::new());
+    let prewarm_port = if prewarm_enabled {
+        let w = Arc::clone(&prewarm_wakeup);
+        host.worker
+            .set_prewarm_wakeup(Arc::new(move || w.notify_one()));
+        Some(Arc::new(PrewarmPoolAdapter {
+            worker: Arc::clone(&host.worker),
+        }))
+    } else {
+        None
+    };
+    let prewarm_work = async move {
+        match prewarm_port {
+            Some(port) => {
+                sandproof_host_service::run_prewarm_driver(
+                    port,
+                    sandproof_host_service::PrewarmDriverConfig::default(),
+                    prewarm_wakeup,
+                    prewarm_shutdown,
+                )
+                .await;
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(server_work, driver_work, prewarm_work);
     let (result, finished) = tokio::select! {
         result = &mut server_work => (result.map_err(|error| Box::new(error) as Box<dyn Error>), 0),
         result = &mut driver_work => (result.map_err(|_| "original host driver halted".into()), 1),
         result = shutdown_signal() => (result, 2),
+        () = &mut prewarm_work => (Err("prewarm driver halted unexpectedly".into()), 3),
     };
     let _ = stop_driver.send(true);
     let _ = stop_server.send(());
-    // Join remaining work; no detached second scanner. Accepted native work
-    // retains its original permit and deadline until the actual helper exits.
+    // Join server and lifecycle driver BEFORE stopping the prewarm pool so no
+    // in-flight Create claims or deletes against a shutting-down prewarm pool.
     let server_result = if finished == 0 {
         Ok(())
     } else {
@@ -529,11 +613,19 @@ pub(crate) async fn serve(path: &Path) -> Result<(), Box<dyn Error>> {
             .await
             .map_err(|_| "original host driver halted".into())
     };
+    let _ = stop_prewarm.send(true);
+    let prewarm_result: Result<(), Box<dyn Error>> = if prewarm_enabled && finished != 3 {
+        prewarm_work.await;
+        Ok(())
+    } else {
+        Ok(())
+    };
     let cache_result = host.templates.drain().await;
     // A sibling error cannot skip actual cache-worker drain or its lease.
     result
         .and(server_result)
         .and(driver_result)
+        .and(prewarm_result)
         .and(cache_result)
 }
 

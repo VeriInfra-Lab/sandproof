@@ -643,7 +643,7 @@ class VeriNestClient:
         timeout: float = 30.0,
         retry_config: RetryConfig | None = None,
         transport: HttpTransport | None = None,
-        poll_interval: float = 0.1,
+        poll_interval: float = 0.02,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:

@@ -448,3 +448,128 @@ async fn exact_retained_budget_includes_metadata_environment_entries() {
         Err(ServiceError::Unauthenticated)
     ));
 }
+
+#[tokio::test]
+async fn entropy_seed_hex_and_timestamp_unix_ms_validation_and_backward_compat() {
+    let source = Source::new("token");
+    let session = Session::new(source.clone(), limits()).unwrap();
+
+    // Omitting timestampUnixMs and entropySeedHex remains valid.
+    source.allow();
+    session.initialize(&body("token")).await.unwrap();
+    assert!(session.authorize(Some("token")).await.is_ok());
+
+    // Valid 64-char entropySeedHex and non-zero timestampUnixMs succeed.
+    let valid_req = serde_json::to_vec(&json!({
+        "accessToken": "token",
+        "timestampUnixMs": 1_700_000_000_123_u64,
+        "entropySeedHex": "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF",
+    }))
+    .unwrap();
+    session.initialize(&valid_req).await.unwrap();
+
+    // Bad length or non-hex entropySeedHex -> InvalidArgument.
+    for bad_hex in [
+        "",
+        "abcd",
+        &"aa".repeat(31),
+        &"aa".repeat(33),
+        &"zz".repeat(32),
+    ] {
+        let req = serde_json::to_vec(&json!({
+            "accessToken": "token",
+            "entropySeedHex": bad_hex,
+        }))
+        .unwrap();
+        assert_eq!(
+            session.initialize(&req).await,
+            Err(ServiceError::InvalidArgument)
+        );
+    }
+
+    // timestampUnixMs: 0 -> InvalidArgument.
+    let zero_ts = serde_json::to_vec(&json!({
+        "accessToken": "token",
+        "timestampUnixMs": 0,
+    }))
+    .unwrap();
+    assert_eq!(
+        session.initialize(&zero_ts).await,
+        Err(ServiceError::InvalidArgument)
+    );
+}
+
+#[tokio::test]
+async fn wall_clock_date_args_helper_and_non_zero_init_behave_cleanly() {
+    assert_eq!(
+        sandproof_guest_service::wall_clock_date_args(1_700_000_000_007),
+        ("@1700000000.007".to_owned(), "@1700000000".to_owned())
+    );
+    assert_eq!(
+        sandproof_guest_service::wall_clock_date_args(999),
+        ("@0.999".to_owned(), "@0".to_owned())
+    );
+
+    let source = Source::new("token");
+    let session = Session::new(source.clone(), limits()).unwrap();
+    source.allow();
+    let req = serde_json::to_vec(&json!({
+        "accessToken": "token",
+        "timestampUnixMs": 1_700_000_000_007_u64,
+    }))
+    .unwrap();
+    session.initialize(&req).await.unwrap();
+    assert!(session.authorize(Some("token")).await.is_ok());
+}
+
+#[derive(Clone)]
+struct CustomMetadataSource {
+    instance_id: String,
+    template_id: String,
+    hash: [u8; 64],
+}
+
+impl MetadataSource for CustomMetadataSource {
+    async fn fetch(&self) -> Result<Metadata, ServiceError> {
+        Ok(Metadata {
+            instance_id: self.instance_id.clone(),
+            template_id: self.template_id.clone(),
+            access_token_sha512: self.hash,
+        })
+    }
+}
+
+#[tokio::test]
+async fn session_rejects_template_seal_sentinel_and_zero_token_hash() {
+    let real_hash: [u8; 64] = Sha512::digest(b"token").into();
+
+    let sentinel_src = CustomMetadataSource {
+        instance_id: sandproof_guest_service::startup::TEMPLATE_SEAL_INSTANCE_ID.into(),
+        template_id: "sandproof-base".into(),
+        hash: real_hash,
+    };
+    let sentinel_session = Session::new(sentinel_src, limits()).unwrap();
+    assert_eq!(
+        sentinel_session.initialize(&body("token")).await,
+        Err(ServiceError::Unauthenticated)
+    );
+    assert!(matches!(
+        sentinel_session.authorize(Some("token")).await,
+        Err(ServiceError::Unauthenticated)
+    ));
+
+    let zero_hash_src = CustomMetadataSource {
+        instance_id: "sb-real-1".into(),
+        template_id: "sandproof-base".into(),
+        hash: [0_u8; 64],
+    };
+    let zero_hash_session = Session::new(zero_hash_src, limits()).unwrap();
+    assert_eq!(
+        zero_hash_session.initialize(&body("token")).await,
+        Err(ServiceError::Unauthenticated)
+    );
+    assert!(matches!(
+        zero_hash_session.authorize(Some("token")).await,
+        Err(ServiceError::Unauthenticated)
+    ));
+}

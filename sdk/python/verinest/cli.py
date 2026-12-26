@@ -127,6 +127,24 @@ def _add_deployment_init_args(subparser: argparse.ArgumentParser) -> None:
     subparser.add_argument("--tls-days", type=int, default=None, help="mTLS certificate validity days (default: 365)")
     subparser.add_argument("--template-user", default=None, help="Default guest user in template rootfs (default: root)")
     subparser.add_argument("--template-workdir", default=None, help="Default guest workdir in template rootfs (default: /root)")
+    subparser.add_argument(
+        "--prewarm-pool-size",
+        type=int,
+        default=None,
+        help="Target fresh-empty prewarmed VM shell pool size (default: 0, or 2 with --template-snapshot-dir)",
+    )
+    subparser.add_argument(
+        "--template-snapshot-dir",
+        type=Path,
+        default=None,
+        help="Absolute directory for base template Firecracker snapshot (enables memory diff tracking)",
+    )
+    subparser.add_argument(
+        "--prewarm-template",
+        action="store_true",
+        default=None,
+        help="Seal base template snapshot before starting host daemon (auto-configures snapshot dir if unset)",
+    )
 
 
 def _collect_init_kwargs(args: argparse.Namespace) -> dict[str, Any]:
@@ -173,6 +191,12 @@ def _collect_init_kwargs(args: argparse.Namespace) -> dict[str, Any]:
         kwargs["template_user"] = args.template_user
     if args.template_workdir is not None:
         kwargs["template_workdir"] = args.template_workdir
+    if args.prewarm_pool_size is not None:
+        kwargs["prewarm_pool_size"] = args.prewarm_pool_size
+    if args.template_snapshot_dir is not None:
+        kwargs["template_snapshot_dir"] = args.template_snapshot_dir
+    if args.prewarm_template:
+        kwargs["prewarm_template"] = True
     return kwargs
 
 
@@ -366,6 +390,7 @@ def main(argv: list[str] | None = None) -> int:
                 center_bin=args.center_bin,
                 host_bin=args.host_bin,
                 redis_bin=args.redis_bin,
+                prewarm_template=args.prewarm_template,
             )
             _emit(result, as_json=as_json)
             return 0

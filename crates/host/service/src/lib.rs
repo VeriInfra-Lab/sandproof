@@ -32,6 +32,8 @@ mod observation;
 mod promote;
 mod status_admission;
 pub use driver::{DriveReport, DriverConfig, TemplateSource};
+#[cfg(target_os = "linux")]
+pub use driver::{PrewarmDriverConfig, PrewarmPoolPort, run_prewarm_driver};
 pub use facade::HostFacade;
 
 // Closed categories only; the finite sink never controls admission or retries.

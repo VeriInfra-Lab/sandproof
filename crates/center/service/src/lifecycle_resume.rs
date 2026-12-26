@@ -162,14 +162,17 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .map_err(|_| PortError::OutcomeUnknown)?
             .accept_lifecycle_resume_observation(&observation);
         match result {
-            Ok(()) => match self.confirm_pending_sdk_renewal_before(
-                &intent.request.binding.key.owner,
-                &intent.request.binding.session,
-                deadline,
-            ) {
-                Err(CurrentObservationError::Shared(error)) => Err(error),
-                Ok(_) | Err(_) => Ok(true),
-            },
+            Ok(()) => {
+                self.notify_lifecycle_state_changed();
+                match self.confirm_pending_sdk_renewal_before(
+                    &intent.request.binding.key.owner,
+                    &intent.request.binding.session,
+                    deadline,
+                ) {
+                    Err(CurrentObservationError::Shared(error)) => Err(error),
+                    Ok(_) | Err(_) => Ok(true),
+                }
+            }
             Err(AuthorityError::Decision(
                 DecisionError::Stale
                 | DecisionError::Conflict

@@ -46,7 +46,11 @@ pub(super) struct NativeSettings {
     pub(super) vcpu_count: u8,
     pub(super) memory_mib: u32,
     #[serde(default)]
-    pub(super) enable_memory_diff: bool,
+    pub(super) enable_memory_diff: Option<bool>,
+    #[serde(default)]
+    pub(super) template_snapshot_dir: Option<PathBuf>,
+    #[serde(default)]
+    pub(super) prewarm_pool_size: u32,
     #[serde(default)]
     pub(super) host_resources: Option<sandbox_runtime::HostResources>,
     pub(super) file_policy_digest: u64,
@@ -158,6 +162,16 @@ impl DeploymentContract {
         {
             return Err("invalid deployment admission limits".into());
         }
+        if config.prewarm_pool_size > sandproof_node::MAX_PREWARM_POOL_SIZE {
+            return Err("prewarm_pool_size exceeds MAX_PREWARM_POOL_SIZE".into());
+        }
+        if config
+            .template_snapshot_dir
+            .as_ref()
+            .is_some_and(|dir| !dir.is_absolute())
+        {
+            return Err("template_snapshot_dir must be an absolute path".into());
+        }
         Ok(Self {
             bounded,
             maintenance,
@@ -186,8 +200,11 @@ pub(super) fn node_configuration(
         bounded_host,
         vcpu_count: config.vcpu_count,
         memory_mib: config.memory_mib,
-        enable_memory_diff: config.enable_memory_diff,
-        template_snapshot_dir: None,
+        enable_memory_diff: config
+            .enable_memory_diff
+            .unwrap_or(config.template_snapshot_dir.is_some()),
+        template_snapshot_dir: config.template_snapshot_dir.clone(),
+        prewarm_pool_size: config.prewarm_pool_size,
         host_resources: config.host_resources.clone(),
         file_policy_digest: core::PolicyDigest(config.file_policy_digest),
         hot_fanout_template: config.hot_fanout.as_ref().map(|hot| hot.template.clone()),

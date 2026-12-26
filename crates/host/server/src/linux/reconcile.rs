@@ -92,6 +92,21 @@ pub(super) fn audit_host_inventory(
         }
         audit_host_slot(journal, &world, &uncertain, slot)?;
     }
+    // Reclaim unbound prewarm shells only after all read-only inventory and
+    // host-slot audits succeed.
+    let ns = journal.deployment_namespace();
+    let mut active_bound_names = std::collections::BTreeSet::new();
+    for (context, phase) in durable_slots.iter().chain(host_slots.iter()) {
+        if *phase != HostSlotPhase::Free {
+            active_bound_names.insert(format!("vm-{ns}-{}", context.binding.vm.0));
+        }
+    }
+    for slot in &inventory.slots {
+        active_bound_names.insert(format!("vm-{ns}-{}", slot.vm.0));
+    }
+    let active_bound_netns_ids =
+        collect_active_bound_netns_ids(std::path::Path::new("/run/netns"), &active_bound_names)?;
+    node.reclaim_unbound_prewarm_shells(&active_bound_names, &active_bound_netns_ids)?;
     // No credential exception skips a physical slot or an orphan census. Only
     // after the complete audit may a trusted original binding isolate a leaf
     // credential failure; all original occupancy and unknown actions remain.
@@ -111,6 +126,32 @@ pub(super) fn audit_host_inventory(
         }
     }
     Ok(())
+}
+
+fn collect_active_bound_netns_ids(
+    netns_dir: &std::path::Path,
+    active_bound_names: &std::collections::BTreeSet<String>,
+) -> Result<std::collections::BTreeSet<(u64, u64)>, Box<dyn Error>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut ids = std::collections::BTreeSet::new();
+    for name in active_bound_names {
+        let path = netns_dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(metadata)
+                if !metadata.file_type().is_symlink()
+                    && metadata.is_file()
+                    && metadata.uid() == 0 =>
+            {
+                ids.insert((metadata.dev(), metadata.ino()));
+            }
+            Ok(_) => {
+                return Err(format!("untrusted active network namespace handle {name}").into());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(ids)
 }
 
 /// Select durable host slots whose physical position is still `Occupied` and

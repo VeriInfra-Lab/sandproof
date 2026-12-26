@@ -41,7 +41,7 @@ pub(crate) use file_clone::{clone_template_file, clone_whole_file, require_same_
 mod completion;
 pub(crate) use completion::MAX_COMPLETION_BYTES;
 #[path = "snapshot_material_retirement.rs"]
-pub(crate) mod material_retirement;
+pub mod material_retirement;
 #[path = "snapshot_store/merkle.rs"]
 pub mod merkle;
 pub use merkle::DigestScheme;

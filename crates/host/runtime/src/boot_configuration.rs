@@ -21,9 +21,22 @@ struct FullConfiguration {
     mmds_config: Option<Mmds>,
     network_interfaces: Vec<Network>,
     vsock: VisibleVsock,
-    entropy: (),
+    entropy: VisibleEntropy,
     pmem: Vec<()>,
     memory_hotplug: (),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Entropy {
+    rate_limiter: (),
+}
+
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+enum VisibleEntropy {
+    Absent(()),
+    Enabled(Entropy),
 }
 
 #[derive(Debug, PartialEq, Eq, Deserialize)]
@@ -171,7 +184,11 @@ impl BootPlan {
                 .vsock
                 .clone()
                 .map_or(VisibleVsock::Absent(()), VisibleVsock::Enabled),
-            entropy: (),
+            entropy: if self.entropy.is_some() {
+                VisibleEntropy::Enabled(Entropy { rate_limiter: () })
+            } else {
+                VisibleEntropy::Absent(())
+            },
             pmem: Vec::new(),
             memory_hotplug: (),
         };
@@ -236,7 +253,7 @@ mod balloon_tests {
                 "io_engine": "Sync",
                 "socket": null
             }],
-            "entropy": null,
+            "entropy": {"rate_limiter": null},
             "logger": null,
             "machine-config": {
                 "vcpu_count": 2,

@@ -21,6 +21,7 @@ import Proofs.Units.ControllerService.DeltaBoxGuard.Proof.DeltaBoxGuard
 import Proofs.Units.ControllerService.LifecycleInbox.Proof.LifecycleInbox
 import Proofs.Units.ControllerService.StartupInventory.Proof.StartupInventory
 import Proofs.Units.HostNode.Inventory.Proof.Inventory
+import Proofs.Units.HostNode.PrewarmPool.Proof.PrewarmPool
 import Proofs.Units.HostService.Scheduler.Proof.Scheduler
 import Proofs.Units.Protocol.Lifecycle.Proof.Lifecycle
 import Proofs.Units.SandboxRuntime.RetirementPlan.Proof.RetirementPlan
@@ -77,6 +78,7 @@ open Proofs.Units.ControllerService.DeltaBoxGuard
 open Proofs.Units.ControllerService.LifecycleInbox
 open Proofs.Units.ControllerService.StartupInventory
 open Proofs.Units.HostNode.Inventory
+open Proofs.Units.HostNode.PrewarmPool
 open Proofs.Units.HostService.Scheduler
 open Proofs.Units.Protocol.Lifecycle
 open Proofs.Units.SandboxRuntime.RetirementPlan
@@ -398,7 +400,8 @@ and observation completeness invariants (`L3:KernelProved`, 0 external axioms). 
     "unit:sandbox_runtime::retirement_plan#retirement_observation_ok_iff",
     "unit:sandbox_runtime::retirement_plan#permits_released_save_backing_iff",
     "unit:sandbox_runtime::retirement_plan#checked_record_read_limit_bounds",
-    "unit:sandbox_runtime::retirement_plan#checked_u64_from_usize_bounds"
+    "unit:sandbox_runtime::retirement_plan#checked_u64_from_usize_bounds",
+    "unit:sandbox_runtime::retirement_plan#base_template_never_retired"
   ],
   stack := "pure_lean"]
 def V9RuntimeRetirementSafety : Prop :=
@@ -413,7 +416,8 @@ def V9RuntimeRetirementSafety : Prop :=
   RetirementObservationOkIff ∧
   PermitsReleasedSaveBackingIff ∧
   CheckedRecordReadLimitBounds ∧
-  CheckedU64FromUsizeBounds
+  CheckedU64FromUsizeBounds ∧
+  BaseTemplateNeverRetired
 
 @[qedup.proof of := V9RuntimeRetirementSafety]
 theorem v9_runtime_retirement_safety_ok : V9RuntimeRetirementSafety :=
@@ -428,7 +432,8 @@ theorem v9_runtime_retirement_safety_ok : V9RuntimeRetirementSafety :=
    retirement_observation_ok_iff_ok,
    permits_released_save_backing_iff_ok,
    checked_record_read_limit_bounds_ok,
-   checked_u64_from_usize_bounds_ok⟩
+   checked_u64_from_usize_bounds_ok,
+   base_template_never_retired_ok⟩
 
 /-- Cross-layer Mode 2 -> Mode 1 `Promote` pure state-machine safety, deletion-order
 enforcement, exhaustive crash recovery, and zero-loss inductive invariant (`L3:KernelProved`,
@@ -891,6 +896,38 @@ theorem v9_host_scheduler_safety_ok : V9HostSchedulerSafety :=
    decide_worker_wake_exhaustive_ok,
    maintenance_never_self_wakes_ok⟩
 
+/-- `sandproof-node` fresh-empty prewarmed slot pool & template fast-create eligibility
+invariants (`L3:KernelProved`, 0 external axioms). -/
+@[qedup.property id := "v9_host_prewarm_pool_safety",
+  uses := [
+    "unit:host_node::prewarm_pool#prewarm_claim_exhaustive",
+    "unit:host_node::prewarm_pool#prewarm_never_reuses_dirty_tenant_slot",
+    "unit:host_node::prewarm_pool#prewarm_rejects_stale_boot_or_epoch",
+    "unit:host_node::prewarm_pool#prewarm_replenish_bounded_and_quiescent",
+    "unit:host_node::prewarm_pool#prewarm_startup_reclaim_safety",
+    "unit:host_node::prewarm_pool#prewarm_and_durable_inventory_disjoint",
+    "unit:host_node::prewarm_pool#template_fast_create_eligibility_iff"
+  ],
+  stack := "pure_lean"]
+def V9HostPrewarmPoolSafety : Prop :=
+  PrewarmClaimExhaustive ∧
+  PrewarmNeverReusesDirtyTenantSlot ∧
+  PrewarmRejectsStaleBootOrEpoch ∧
+  PrewarmReplenishBoundedAndQuiescent ∧
+  PrewarmStartupReclaimSafety ∧
+  PrewarmAndDurableInventoryDisjoint ∧
+  TemplateFastCreateEligibilityIff
+
+@[qedup.proof of := V9HostPrewarmPoolSafety]
+theorem v9_host_prewarm_pool_safety_ok : V9HostPrewarmPoolSafety :=
+  ⟨prewarm_claim_exhaustive_ok,
+   prewarm_never_reuses_dirty_tenant_slot_ok,
+   prewarm_rejects_stale_boot_or_epoch_ok,
+   prewarm_replenish_bounded_and_quiescent_ok,
+   prewarm_startup_reclaim_safety_ok,
+   prewarm_and_durable_inventory_disjoint_ok,
+   template_fast_create_eligibility_iff_ok⟩
+
 /-- Top-level pure `L3:KernelProved` master theorem covering Mode 1 crash-resilient
 pause/unload/restore (`LC-G1..G4`, bounded transition-state liveness, M1–M3, V1/V2/V3/V4/V5/V6/V8,
 center dispatch routing, protocol invariants, main controller state machine, cross-layer `Promote`,
@@ -926,7 +963,8 @@ isolation across 11 verified crates. -/
     "prop:system_composition_v9#v9_startup_inventory_completeness_safety",
     "prop:system_composition_v9#v9_crash_dispatch_routing_safety",
     "prop:cross_service_liveness::cross_service_liveness#cross_service_liveness_master",
-    "prop:system_composition_v9#v9_host_scheduler_safety"
+    "prop:system_composition_v9#v9_host_scheduler_safety",
+    "prop:system_composition_v9#v9_host_prewarm_pool_safety"
   ],
   stack := "pure_lean"]
 def V9SystemCompositionMaster : Prop :=
@@ -960,7 +998,8 @@ def V9SystemCompositionMaster : Prop :=
   V9StartupInventoryCompletenessSafety ∧
   V9CrashDispatchRoutingSafety ∧
   CrossServiceLivenessMaster ∧
-  V9HostSchedulerSafety
+  V9HostSchedulerSafety ∧
+  V9HostPrewarmPoolSafety
 
 @[qedup.proof of := V9SystemCompositionMaster]
 theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
@@ -994,6 +1033,7 @@ theorem v9_system_composition_master_ok : V9SystemCompositionMaster :=
    v9_startup_inventory_completeness_safety_ok,
    v9_crash_dispatch_routing_safety_ok,
    cross_service_liveness_master_ok,
-   v9_host_scheduler_safety_ok⟩
+   v9_host_scheduler_safety_ok,
+   v9_host_prewarm_pool_safety_ok⟩
 
 end Proofs.Properties.SystemCompositionV9

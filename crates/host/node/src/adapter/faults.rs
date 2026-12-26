@@ -141,9 +141,21 @@ pub(crate) fn hit_promote_stage(stage: &str) {
     }
 }
 
+#[cfg(debug_assertions)]
+pub(crate) fn hit_prewarm_stage(stage: &str) {
+    if matches!(stage, "after_netns_create" | "after_meta_ready")
+        && std::env::var("SANDPROOF_TEST_EXIT_PREWARM_STAGE")
+            .ok()
+            .as_deref()
+            == Some(stage)
+    {
+        std::process::exit(86);
+    }
+}
+
 #[cfg(all(test, debug_assertions))]
 mod tests {
-    use super::hit_promote_stage;
+    use super::{hit_prewarm_stage, hit_promote_stage};
 
     #[test]
     fn promote_stage_exit_child() {
@@ -173,6 +185,34 @@ mod tests {
                 status.code(),
                 Some(86),
                 "expected exit code 86 for promote fault stage {stage}"
+            );
+        }
+    }
+
+    #[test]
+    fn prewarm_stage_exit_child() {
+        if std::env::var("SANDPROOF_TEST_RUN_PREWARM_CHILD").as_deref() == Ok("1") {
+            let stage = std::env::var("SANDPROOF_TEST_EXIT_PREWARM_STAGE").unwrap_or_default();
+            hit_prewarm_stage(&stage);
+            panic!("expected hit_prewarm_stage({stage}) to exit with 86");
+        }
+    }
+
+    #[test]
+    fn prewarm_fault_stages_exit_with_86_in_subprocess() {
+        let exe = std::env::current_exe().expect("current_exe");
+        let child_test = "adapter::faults::tests::prewarm_stage_exit_child";
+        for stage in ["after_netns_create", "after_meta_ready"] {
+            let status = std::process::Command::new(&exe)
+                .args(["--exact", child_test, "--nocapture"])
+                .env("SANDPROOF_TEST_RUN_PREWARM_CHILD", "1")
+                .env("SANDPROOF_TEST_EXIT_PREWARM_STAGE", stage)
+                .status()
+                .expect("spawn child test process");
+            assert_eq!(
+                status.code(),
+                Some(86),
+                "expected exit code 86 for prewarm fault stage {stage}"
             );
         }
     }

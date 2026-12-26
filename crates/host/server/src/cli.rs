@@ -11,6 +11,7 @@ pub(crate) enum Command {
     Serve(PathBuf),
     Audit(PathBuf),
     ObserveCenter(PathBuf),
+    PrewarmTemplate(PathBuf),
     RetireCheckpointCache(PathBuf, PathBuf),
     Relay,
     #[cfg(target_os = "linux")]
@@ -75,7 +76,8 @@ pub(crate) fn parse(
             | "provision-capture-layout"
             | "serve"
             | "audit"
-            | "observe-center",
+            | "observe-center"
+            | "prewarm-template",
         ) => {
             if arguments.next().as_deref() != Some(std::ffi::OsStr::new("--config")) {
                 return Err("host command requires --config /absolute/protected/config.json");
@@ -90,6 +92,7 @@ pub(crate) fn parse(
                 Some("provision-capture-layout") => Command::ProvisionCaptureLayout(path),
                 Some("serve") => Command::Serve(path),
                 Some("observe-center") => Command::ObserveCenter(path),
+                Some("prewarm-template") => Command::PrewarmTemplate(path),
                 _ => Command::Audit(path),
             }
         }
@@ -117,6 +120,7 @@ mod tests {
             "serve",
             "audit",
             "observe-center",
+            "prewarm-template",
         ] {
             assert!(parse(arguments(&[command, "--config", "/private/config"])).is_ok());
         }
