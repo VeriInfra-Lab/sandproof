@@ -321,15 +321,14 @@ theorem stop_vm_pausing_requires_stop_permit_ok : StopVmPausingRequiresStopPermi
                         cases b5
                         · simp only [Bool.false_eq_true, ↓reduceIte] at h8
                           rcases bind_eq_ok h8 with ⟨rPlan, _, h9⟩
-                          rcases bind_eq_ok h9 with ⟨cf, hcf, h10⟩
-                          cases cf with
-                          | Break residual =>
-                            cases residual
-                            simp [core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
-                              core.convert.FromSame.from] at h10
-                          | Continue pair =>
-                            dsimp only at h10
-                            rcases bind_eq_ok h10 with ⟨b6, _, h11⟩
+                          cases rPlan with
+                          | Err _ =>
+                            simp [core.result.Result.Insts.CoreOpsTry.branch,
+                              core.result.Result.Insts.CoreOpsTryTraitFromResidualResultInfallible.from_residual,
+                              core.convert.FromSame.from] at h9
+                          | Ok pair =>
+                            simp only [core.result.Result.Insts.CoreOpsTry.branch, bind_tc_ok] at h9
+                            rcases bind_eq_ok h9 with ⟨b6, _, h11⟩
                             cases b6
                             · simp only [Bool.false_eq_true, ↓reduceIte] at h11
                               rcases bind_eq_ok h11 with ⟨oCap, hoCap, h12⟩

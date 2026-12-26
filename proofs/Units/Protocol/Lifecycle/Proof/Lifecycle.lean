@@ -1228,10 +1228,11 @@ theorem resume_observation_guards_ok : ResumeObservationGuards := by
               UScalar.eq_of_val_eq (by rw [hCast]; exact hEnd)
             simp [hNotNeg, hCf, hExt, hEqEnd, lift, bind_tc_ok]
           · simp only [hExt, ↓reduceIte] at hEnd
-            have hLeEnd : facts.end_at_ms ≥ IScalar.hcast .U64 fields.current_renew_end_at_ms := by
-              change (IScalar.hcast .U64 fields.current_renew_end_at_ms).val ≤ facts.end_at_ms.val
-              rw [hCast]; exact hEnd
-            simp [hNotNeg, hCf, hExt, hLeEnd, lift, bind_tc_ok]
+            have hMod : fields.current_renew_end_at_ms.val % 18446744073709551616 =
+                fields.current_renew_end_at_ms.val :=
+              Int.emod_eq_of_lt hGe (by scalar_tac)
+            simp [hNotNeg, hCf, hExt, hMod, lift, bind_tc_ok]
+            omega
       · have hNc := hOther (fun h => by cases hOp.symm.trans h) (fun h => by cases hOp.symm.trans h)
         subst hNc
         simp [hGt, hKd]
@@ -1793,16 +1794,21 @@ theorem create_observation_guards_ok : CreateObservationGuards := by
                 have hMax1Eq : max1 = facts.max_end_at_ms := UScalar.eq_of_val_eq (by omega)
                 cases hExt : fields.current_renew_extend_only
                 · simp only [hExt, Bool.false_eq_true, ↓reduceIte] at hEnd
+                  have hMod : fields.current_renew_end_at_ms.val % 18446744073709551616 =
+                      fields.current_renew_end_at_ms.val :=
+                    Int.emod_eq_of_lt hGe (by scalar_tac)
                   have hEqEnd : facts.end_at_ms = IScalar.hcast .U64 fields.current_renew_end_at_ms :=
                     UScalar.eq_of_val_eq (by rw [hCast]; exact hEnd)
                   simp [hHist, hNotNeg, hD, hS1', hAdd, hMax1Eq, hS2', hObs', hMax', hExt,
-                    hEqEnd, inc_eq_spec, option_u64_eq_spec, lift, bind_tc_ok]
+                    hMod, hEqEnd, inc_eq_spec, option_u64_eq_spec, lift, bind_tc_ok]
+                  split_ifs <;> omega
                 · simp only [hExt, ↓reduceIte] at hEnd
-                  have hLeEnd : facts.end_at_ms ≥ IScalar.hcast .U64 fields.current_renew_end_at_ms := by
-                    change (IScalar.hcast .U64 fields.current_renew_end_at_ms).val ≤ facts.end_at_ms.val
-                    rw [hCast]; exact hEnd
+                  have hMod : fields.current_renew_end_at_ms.val % 18446744073709551616 =
+                      fields.current_renew_end_at_ms.val :=
+                    Int.emod_eq_of_lt hGe (by scalar_tac)
                   simp [hHist, hNotNeg, hD, hS1', hAdd, hMax1Eq, hS2', hObs', hMax', hExt,
-                    hLeEnd, inc_eq_spec, option_u64_eq_spec, lift, bind_tc_ok]
+                    hMod, inc_eq_spec, option_u64_eq_spec, lift, bind_tc_ok]
+                  omega
           · have hNc := hOther (fun h => by cases hOp.symm.trans h) (fun h => by cases hOp.symm.trans h)
             subst hNc
             simp [hGt, hKd]
