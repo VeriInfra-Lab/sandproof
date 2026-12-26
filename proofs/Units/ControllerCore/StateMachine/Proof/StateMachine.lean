@@ -729,11 +729,12 @@ private theorem option_restore_source_eq_true_iff (a b : Option RestoreSource) :
       cases v1 with | mk s1 m1 =>
       cases v2 with | mk s2 m2 =>
       cases m1; cases m2
-      simp [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
+      simp only [core.option.Option.Insts.CoreCmpPartialEqOption.eq,
         RestoreSource.Insts.CoreCmpPartialEqRestoreSource.eq,
         ids.SnapshotId.Insts.CoreCmpPartialEqSnapshotId.eq,
         SnapshotManifestRef.Insts.CoreCmpPartialEqSnapshotManifestRef.eq,
         ids.ManifestDigest.Insts.CoreCmpPartialEqManifestDigest.eq, bind_tc_ok]
+      by_cases hs : s1 = s2 <;> simp [hs]
 
 private theorem option_worker_fence_ne_self (a : Option WorkerFence) :
     core.cmp.PartialEq.ne.trait_default

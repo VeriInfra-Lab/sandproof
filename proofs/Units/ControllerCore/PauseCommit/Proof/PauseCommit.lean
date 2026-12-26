@@ -101,11 +101,15 @@ theorem commit_snapshot_rejects_wrong_phase_ok : CommitSnapshotRejectsWrongPhase
       | none => simp at h2
       | some record =>
         dsimp only at h2
-        rcases bind_eq_ok h2 with ⟨b1, _, h2a⟩
-        cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h2a
-        · rcases bind_eq_ok h2a with ⟨b1b, _, h3⟩
-          cases b1b <;> simp only [Bool.false_eq_true, ↓reduceIte] at h3
-          · rcases bind_eq_ok h3 with ⟨b2, _, h4⟩
+        by_cases h1 : (epoch != record.epoch) = true
+        · simp only [h1, ↓reduceIte, ok.injEq, core.result.Result.Ok.injEq] at h2
+          cases h2
+        · simp only [h1, ↓reduceIte] at h2
+          by_cases h1b : (gen != record.generation) = true
+          · simp only [h1b, ↓reduceIte, ok.injEq, core.result.Result.Ok.injEq] at h2
+            cases h2
+          · simp only [h1b, ↓reduceIte] at h2
+            rcases bind_eq_ok h2 with ⟨b2, _, h4⟩
             cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h4
             · rcases bind_eq_ok h4 with ⟨b2b, _, h4b⟩
               cases b2b <;> simp only [Bool.false_eq_true, ↓reduceIte] at h4b
@@ -245,19 +249,23 @@ theorem stop_vm_pausing_requires_stop_permit_ok : StopVmPausingRequiresStopPermi
       | none => simp at h2
       | some storedVm =>
         dsimp only at h2
-        rcases bind_eq_ok h2 with ⟨b0a, _, h2a⟩
-        cases b0a <;> simp only [Bool.false_eq_true, ↓reduceIte] at h2a
-        rcases bind_eq_ok h2a with ⟨b0b, _, h2b⟩
-        cases b0b <;> simp only [Bool.false_eq_true, ↓reduceIte] at h2b
-        rcases bind_eq_ok h2b with ⟨b1, _, h3⟩
-        cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h3
-        rcases bind_eq_ok h3 with ⟨b2, _, h4⟩
-        cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h4
-        rcases bind_eq_ok h4 with ⟨bPausing, hbPausing, h5⟩
-        cases bPausing
-        · simp only [Bool.false_eq_true, ↓reduceIte] at h5
-          rcases bind_eq_ok h5 with ⟨bRevoking, hbRevoking, h6⟩
-          cases bRevoking <;> simp only [Bool.false_eq_true, ↓reduceIte] at h6
+        by_cases h0a : (epoch != record.epoch) = true
+        · simp only [h0a, ↓reduceIte, ok.injEq, core.result.Result.Ok.injEq] at h2
+          cases h2
+        · simp only [h0a, ↓reduceIte] at h2
+          by_cases h0b : (gen != storedVm.generation) = true
+          · simp only [h0b, ↓reduceIte, ok.injEq, core.result.Result.Ok.injEq] at h2
+            cases h2
+          · simp only [h0b, ↓reduceIte] at h2
+            rcases bind_eq_ok h2 with ⟨b1, _, h3⟩
+            cases b1 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h3
+            rcases bind_eq_ok h3 with ⟨b2, _, h4⟩
+            cases b2 <;> simp only [Bool.false_eq_true, ↓reduceIte] at h4
+            rcases bind_eq_ok h4 with ⟨bPausing, hbPausing, h5⟩
+            cases bPausing
+            · simp only [Bool.false_eq_true, ↓reduceIte] at h5
+              rcases bind_eq_ok h5 with ⟨bRevoking, hbRevoking, h6⟩
+              cases bRevoking <;> simp only [Bool.false_eq_true, ↓reduceIte] at h6
           have hRev : record.phase = Phase.Revoking := by
             cases hp : record.phase <;>
               simp [hp, Phase.Insts.CoreCmpPartialEqPhase.eq, Phase.read_discriminant] at hbRevoking

@@ -170,14 +170,14 @@ private theorem handle_resume_err_after_record
       | none =>
         simp only [hSnap] at h2
         have he := core.result.Result.Err.inj (Result.ok_injective h2)
-        exact Or.inr (Or.inr (Or.inl ⟨hPaused, hTerm, Or.inl hSnap, he.symm⟩))
+        exact Or.inr (Or.inr (Or.inl ⟨hPaused, rfl, Or.inl rfl, he.symm⟩))
       | some src =>
         simp only [hSnap] at h2
         rcases bind_eq_ok h2 with ⟨bUse, hbUse, h3⟩
         cases bUse
         · simp only [Bool.false_eq_true, ↓reduceIte] at h3
           have he := core.result.Result.Err.inj (Result.ok_injective h3)
-          exact Or.inr (Or.inr (Or.inl ⟨hPaused, hTerm, Or.inr ⟨src, hSnap, hbUse⟩, he.symm⟩))
+          exact Or.inr (Or.inr (Or.inl ⟨hPaused, rfl, Or.inr ⟨src, rfl, hbUse⟩, he.symm⟩))
         · simp only [↓reduceIte] at h3
           rcases bind_eq_ok h3 with ⟨_, _, h4⟩
           rcases bind_eq_ok h4 with ⟨bEx1, _, h5⟩
@@ -191,7 +191,7 @@ private theorem handle_resume_err_after_record
               · simp only [Bool.false_eq_true, ↓reduceIte] at h7
                 have he := core.result.Result.Err.inj (Result.ok_injective h7)
                 subst he
-                exact Or.inr (Or.inr (Or.inr ⟨fun hc => by cases hc, fun hc => by cases hc, fun hc => by cases hc⟩))
+                exact Or.inr (Or.inr (Or.inr ⟨fun hc => nomatch hc, fun hc => nomatch hc, fun hc => nomatch hc⟩))
               · simp only [↓reduceIte] at h7
                 rcases bind_eq_ok h7 with ⟨bRel, _, h8⟩
                 cases bRel
@@ -199,7 +199,7 @@ private theorem handle_resume_err_after_record
                   split_ifs at h8
                   · have he := core.result.Result.Err.inj (Result.ok_injective h8)
                     subst he
-                    exact Or.inr (Or.inr (Or.inr ⟨fun hc => by cases hc, fun hc => by cases hc, fun hc => by cases hc⟩))
+                    exact Or.inr (Or.inr (Or.inr ⟨fun hc => nomatch hc, fun hc => nomatch hc, fun hc => nomatch hc⟩))
                   · rcases bind_eq_ok h8 with ⟨_, _, h9⟩
                     rcases bind_eq_ok h9 with ⟨_, _, h10⟩
                     rcases bind_eq_ok h10 with ⟨_, _, h11⟩
@@ -207,11 +207,11 @@ private theorem handle_resume_err_after_record
                 · simp only [↓reduceIte] at h8
                   have he := core.result.Result.Err.inj (Result.ok_injective h8)
                   subst he
-                  exact Or.inr (Or.inr (Or.inr ⟨fun hc => by cases hc, fun hc => by cases hc, fun hc => by cases hc⟩))
+                  exact Or.inr (Or.inr (Or.inr ⟨fun hc => nomatch hc, fun hc => nomatch hc, fun hc => nomatch hc⟩))
             · simp only [↓reduceIte] at h6
               have he := core.result.Result.Err.inj (Result.ok_injective h6)
               subst he
-              exact Or.inr (Or.inr (Or.inr ⟨fun hc => by cases hc, fun hc => by cases hc, fun hc => by cases hc⟩))
+              exact Or.inr (Or.inr (Or.inr ⟨fun hc => nomatch hc, fun hc => nomatch hc, fun hc => nomatch hc⟩))
           · simp only [↓reduceIte] at h5
             have he := core.result.Result.Err.inj (Result.ok_injective h5)
             subst he

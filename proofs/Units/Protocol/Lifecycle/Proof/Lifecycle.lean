@@ -407,7 +407,7 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
       · simp
       · cases fields.key_deployment_matches_node
         · simp
-        · simp only [↓reduceIte, ok.injEq, reduceCtorEq, and_false, iff_false]
+        · simp only [↓reduceIte, reduceCtorEq, iff_false]
           cases fields.op_kind <;> cases fields.expected
           · cases fields.create_valid <;> simp
           · simp
@@ -468,65 +468,31 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
-            · simp only [hv1, ↓reduceIte]
-              constructor
-              · intro h; cases h
-              · intro hNot; exact False.elim (hNot (Or.inr ⟨fun h => nomatch h, ⟨v, rfl, by scalar_tac⟩⟩))
-            · simp only [hv1, ↓reduceIte]
-              constructor
-              · intro _
-                rintro (⟨h, _⟩ | ⟨_, ⟨v', heq, hv1'⟩⟩)
-                · cases h
-                · cases heq; exact hv1 (by scalar_tac)
-              · intro _; rfl
+            · simp [hv1]
+              exact ⟨v, rfl, by scalar_tac⟩
+            · simp [hv1]
+              intro hv1'; exact hv1 (by scalar_tac)
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
-            · simp only [hv1, ↓reduceIte]
-              by_cases hle : fields.target_incarnation ≤ fields.source_incarnation
-              · simp only [hle, ↓reduceIte]
-                constructor
-                · intro h; cases h
-                · intro hNot; exact False.elim (hNot (Or.inr ⟨fun h => nomatch h, ⟨v, rfl, by scalar_tac⟩⟩))
-              · simp only [hle, ↓reduceIte]
-                constructor
-                · intro h; cases h
-                · intro hNot; exact False.elim (hNot (Or.inr ⟨fun h => nomatch h, ⟨v, rfl, by scalar_tac⟩⟩))
-            · simp only [hv1, ↓reduceIte]
-              constructor
-              · intro _
-                rintro (⟨h, _⟩ | ⟨_, ⟨v', heq, hv1'⟩⟩)
-                · cases h
-                · cases heq; exact hv1 (by scalar_tac)
-              · intro _; rfl
+            · by_cases hle : fields.target_incarnation ≤ fields.source_incarnation <;>
+                (simp [hv1, hle]; exact ⟨v, rfl, by scalar_tac⟩)
+            · simp [hv1]
+              intro hv1'; exact hv1 (by scalar_tac)
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
-            · simp only [hv1, ↓reduceIte]
-              constructor
-              · intro h; cases h
-              · intro hNot; exact False.elim (hNot (Or.inr ⟨fun h => nomatch h, ⟨v, rfl, by scalar_tac⟩⟩))
-            · simp only [hv1, ↓reduceIte]
-              constructor
-              · intro _
-                rintro (⟨h, _⟩ | ⟨_, ⟨v', heq, hv1'⟩⟩)
-                · cases h
-                · cases heq; exact hv1 (by scalar_tac)
-              · intro _; rfl
+            · simp [hv1]
+              exact ⟨v, rfl, by scalar_tac⟩
+            · simp [hv1]
+              intro hv1'; exact hv1 (by scalar_tac)
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
-            · simp only [hv1, ↓reduceIte]
-              constructor
-              · intro h; cases h
-              · intro hNot; exact False.elim (hNot (Or.inr ⟨fun h => nomatch h, ⟨v, rfl, by scalar_tac⟩⟩))
-            · simp only [hv1, ↓reduceIte]
-              constructor
-              · intro _
-                rintro (⟨h, _⟩ | ⟨_, ⟨v', heq, hv1'⟩⟩)
-                · cases h
-                · cases heq; exact hv1 (by scalar_tac)
-              · intro _; rfl
+            · simp [hv1]
+              exact ⟨v, rfl, by scalar_tac⟩
+            · simp [hv1]
+              intro hv1'; exact hv1 (by scalar_tac)
     · have hNe : (fields.protocol_version != lifecycle.PROTOCOL_VERSION) = true := by
         simp [bne_iff_ne, hv]
       simp [hNe, hv]
@@ -574,24 +540,13 @@ theorem validate_lifecycle_request_guards_ok : ValidateLifecycleRequestGuards :=
           · simp
           · rename_i v
             by_cases hv1 : v ≥ 1#u64
-            · simp only [hv1, ↓reduceIte]
-              by_cases hle : fields.target_incarnation ≤ fields.source_incarnation
-              · have hle' : fields.target_incarnation.val ≤ fields.source_incarnation.val := by
-                  scalar_tac
-                simp only [hle, ↓reduceIte]
-                constructor
-                · intro _; exact ⟨rfl, ⟨v, rfl, by scalar_tac⟩, hle'⟩
-                · intro _; rfl
-              · simp only [hle, ↓reduceIte]
-                constructor
-                · intro h; cases h
-                · rintro ⟨_, _, hbad⟩; exact hle (by scalar_tac)
-            · simp only [hv1, ↓reduceIte]
-              constructor
-              · intro h; cases h
-              · rintro ⟨_, ⟨v', heq, hv1'⟩, _⟩
-                cases heq
-                exact hv1 (by scalar_tac)
+            · by_cases hle : fields.target_incarnation ≤ fields.source_incarnation
+              · simp [hv1, hle]
+                exact ⟨by scalar_tac, by scalar_tac⟩
+              · simp [hv1, hle]
+                intro _ hbad; exact hle (by scalar_tac)
+            · simp [hv1]
+              intro hv1' _; exact hv1 (by scalar_tac)
           · simp
           · rename_i v; by_cases hv1 : v ≥ 1#u64 <;> simp [hv1]
           · simp

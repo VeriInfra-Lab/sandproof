@@ -336,7 +336,8 @@ theorem reserve_allocation_numbers_monotone_and_safe_ok :
             | some v4 =>
               have hv1 : v1 = snum := UScalar.eq_of_val_eq (by scalar_tac)
               have hv2 : v2 = onum := UScalar.eq_of_val_eq (by scalar_tac)
-              simp [h1, h2, h3, h4, hv1, hv2]
+              subst hv1; subst hv2
+              simp [h1, h2, h3, h4, bind_tc_ok]
   · constructor
     · intro hErr
       unfold reserve_allocation_numbers at hErr

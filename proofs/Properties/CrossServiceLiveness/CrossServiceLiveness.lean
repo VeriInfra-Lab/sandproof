@@ -868,6 +868,7 @@ theorem cross_service_unload_continued_convergence_ok :
     simpa [hSvc] using (decide_reconcile_unload_observation_iff_ok st.host_ok st.matches_request
       st.has_unloaded st.has_continued st.deadline_ok).1
   refine ⟨svcDec, hSvc, hAccCont, ?_⟩
+  dsimp only
   intro hCont hS hE hM hD hObsGe hObsLt hAcc hEnd
   have hGuards := hAccCont.mp hCont
   have hMatchTrue : unloadServiceMatchesRequest st svcDec = true := by

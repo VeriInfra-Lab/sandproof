@@ -925,16 +925,18 @@ theorem audit_observed_slot_state_exhaustive_ok :
           · intro h
             rcases hdes.mp h with ⟨hf, h1, h2', h3', h4', h5⟩
             have hnt : ¬input.helper_pending = true := by simp [hf]
-            simp only [hnt, not_false_eq_true, true_and] at hc3 hc4
-            exact ⟨hnt, hc3, hc4, h1, h2', h3', h4', h5⟩
+            have hc3' := hc3; have hc4' := hc4
+            simp only [hnt, not_false_eq_true, true_and] at hc3' hc4'
+            exact ⟨hnt, hc3', hc4', h1, h2', h3', h4', h5⟩
           · rintro ⟨hnt, _, _, h1, h2', h3', h4', h5⟩
             exact hdes.mpr ⟨hhpF.mp hnt, h1, h2', h3', h4', h5⟩
         · constructor
           · intro h
             rcases hacc.mp h with ⟨hf, h1, h2', h3', h4', h5⟩
             have hnt : ¬input.helper_pending = true := by simp [hf]
-            simp only [hnt, not_false_eq_true, true_and] at hc3 hc4
-            exact ⟨hnt, hc3, hc4, h1, h2', h3', h4', h5⟩
+            have hc3' := hc3; have hc4' := hc4
+            simp only [hnt, not_false_eq_true, true_and] at hc3' hc4'
+            exact ⟨hnt, hc3', hc4', h1, h2', h3', h4', h5⟩
           · rintro ⟨hnt, _, _, h1, h2', h3', h4', h5⟩
             exact hacc.mpr ⟨hhpF.mp hnt, h1, h2', h3', h4', h5⟩
 
