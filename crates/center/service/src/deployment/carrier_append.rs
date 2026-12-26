@@ -153,13 +153,14 @@ impl CenterAssemblyInputs {
         let revision = if already_registered {
             // Reaffirm the exact verified snapshot through CenterAuthority::attach_observed
             // so attachment bounds, fencing checks, and the CAS revision pin all hold.
-            let authority =
-                CenterAuthority::attach_observed(ledger, observed).map_err(|error| match error {
+            let authority = CenterAuthority::attach_observed(ledger, observed).map_err(
+                |error| match error {
                     AuthorityError::Store(store) => store,
                     AuthorityError::Decision(DecisionError::Capacity) => StoreError::Capacity,
                     AuthorityError::Decision(_) => StoreError::Conflict,
                     AuthorityError::RecoveryRequired => StoreError::WriteFenced,
-                })?;
+                },
+            )?;
             authority.revision().map_err(|_| StoreError::WriteFenced)?
         } else {
             if !original.metadata.registration_matches(expected) {
