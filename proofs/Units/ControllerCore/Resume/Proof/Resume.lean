@@ -237,7 +237,7 @@ private theorem handle_resume_err_after_record
 private theorem handle_resume_err_after_up
     (world : World) (input : ResumeRequest) (e : Reject)
     (hUp : world.controller_up = true)
-    (hNe : e ≠ Reject.ResourceNotFound)
+    (hNe : e ≠ Reject.SandboxNotFound)
     (hErr : handle_resume world input = ok (core.result.Result.Err e)) :
     ∃ record,
       store.Store.get SandboxId.Insts.CoreCmpPartialEqSandboxId world.sandboxes input.sandbox =
