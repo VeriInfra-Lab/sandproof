@@ -2,7 +2,7 @@
 
 [English](README.md) · **简体中文**
 
-[![Lean 4.31](https://img.shields.io/badge/Lean%204.31-322%2F322%20L3%20Proved-2ea44f)](#机器检查的形式化验证)
+[![Lean 4.31](https://img.shields.io/badge/Lean%204.31-385%2F385%20L3%20Proved-2ea44f)](#机器检查的形式化验证)
 [![Zero Sorry](https://img.shields.io/badge/Proof%20Integrity-0%20sorry%20%C2%B7%200%20Rust%20TCB%20Placeholders-0969da)](#显式经删除反证的-tcb-边界)
 [![Mode 1 KVM](https://img.shields.io/badge/Mode%201%20Launch-94.7%20ms%20(33x%20vs%20Cold)-6f42c1)](#实机评测与故障注入结果)
 [![Mode 2 Rollouts](https://img.shields.io/badge/Mode%202%20Density-425.9%20rollouts%2Fmin%20%C2%B7%200.31%20MiB-d97706)](#实机评测与故障注入结果)
@@ -13,9 +13,9 @@
 
 ## 核心亮点
 
-- **跨 9 个生产 Rust Crate 的 322 / 322 `L3:KernelProved` 定理**：通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接抽取**真实生产 Rust 代码（641 个函数 / 27,890 行抽取 Lean）**，配合 **87 份手写 Lean 证明（29,670 行）** 经 Lean 4.31 内核完整检查：**0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`、0 条 Rust 占位边界、0 死绑定**。
-- **真实抽取状态机滞步精化、有界活性与闭环可达性**：顶层证明串联 `LC-G1..G4`（状态连续性、唯一执行权威、安全材料回收、不可逆销毁）、过渡态有界活性、直接驱动真实抽取 Rust 函数的滞步精化（含显式 `crash` + `recover` + `Promote`），以及机器检查的全生命周期可达性见证（`V9EndToEndReachabilityWitness`）。
-- **捕获并根除 31 项真实生产 Bug**：覆盖全部证明规约与外围 Rust 调用点的对抗审计捕获 **29 项缺陷（7 Critical / 13 High / 9 Medium）**（PR #1307/#1308，补齐 **73 项回归单测**），真机长程 Agent 实测另挖出 **2 项运行期缺陷**（PR #1323：满槽暂停 `Resume` 429 死锁与空闲暂停 SQLite 自旋）——**31/31 全部修复**并同步收紧为精确双向 `↔` Lean 4 契约。
+- **跨 11 个生产 Rust Crate 的 385 / 385 `L3:KernelProved` 定理**：通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接抽取**真实生产 Rust 代码（657 个函数 / 31,897 行抽取 Lean）**，配合 **96 份手写 Lean 证明（33,684 行）** 经 Lean 4.31 内核完整检查：**0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`、0 条 Rust 占位边界、0 死绑定**。
+- **真实抽取状态机滞步精化、有界活性与闭环可达性**：顶层证明串联 `LC-G1..G4`（状态连续性、唯一执行权威、安全材料回收、不可逆销毁）、过渡态有界活性、直接驱动真实抽取 Rust 函数的滞步精化（含显式 `crash` + `recover` + `Promote`）、`Center ↔ Host` 跨服务活性、冷启动槽位盘点完备性、全 12 指令崩溃路由总表、宿主调度器静止无空转，以及机器检查的全生命周期可达性见证（`V9EndToEndReachabilityWitness`）。
+- **捕获并根除 33 项真实生产 Bug**：覆盖全部证明规约与外围 Rust 调用点的对抗审计捕获 **29 项缺陷（7 Critical / 13 High / 9 Medium）**（PR #1307/#1308，补齐 **73 项回归单测**），真机长程 Agent 实测挖出 **2 项运行期缺陷**（PR #1323：满槽暂停 `Resume` 429 死锁与空闲暂停 SQLite 自旋），全窗口随机 Mid-Pause `SIGKILL` 压测再挖出 **2 项崩溃恢复缺陷**（PR #1333/#1335）——**33/33 全部修复**并配套 12 指令确定性崩溃矩阵（PR #1336）与精确双向 `↔` Lean 4 契约。
 - **零重依赖 Python SDK、统一 CLI 与原生 stdio MCP（`sdk/python/`）**：完全构建在已验证 Rust 内核之外（零 TCB 膨胀），提供 `verinest doctor`/`init`/`up`/`down`/`tls renew` 本地运维编排、支持 Mode 1 + Mode 2 + `Promote` 的 Python 3.11+ 客户端，以及面向 `agy`/Claude Code/Codex 的 10 工具原生 stdio MCP 服务。
 - **33.0× 加速 MicroVM 启动与 0 字节崩溃丢失（Mode 1）**：在 XFS 上，2 GiB Firecracker 启动由 **3,121.5 ms 降至 94.7 ms**（File Lazy），UFFD 按需分页将单 VM 宿主内存由 **159.7 MiB 压至 9.85 MiB（降低 16.2×）**；4 GiB 模板 XFS `FICLONE` 暂存仅需 **10.22 ms**，10 GiB 稀疏 `Merkle4M` 校验仅需 **32.21 ms**；实机 KVM **6 组强制崩溃故障注入（`DK01–DK06`）6/6 通过**且全部 `exact_cleanup: passed`。
 - **零内核补丁 425.9 Rollouts/min 与崩溃安全 `Promote`（Mode 2）**：基于原生内核 Btrfs COW + Linux Namespace + `sandproof-branchd`，在真实 Python 仓库（`bottlepy/bottle`，206 项单测/胜出分支）`G=64` 并发探索下达到 **425.9 rollouts/min**，单分支来宾 PSS 仅 **0.31 MiB**（含完整 KVM 宿主内存仅 **17.1 MiB/rollout**）——吞吐为调优 MicroVM-per-branch 基线的 **2.38×**、宿主内存低 **12.5×**，吞吐为 Docker 容器沙箱的 **7.5×**；经形式化验证的 `Promote` 将胜出分支晋升至持久 Mode 1 在 `G=64` 下仅引入 **6.3% 均摊开销**，且 `SIGKILL` 下 **100% 0 字节丢失**。
@@ -146,21 +146,23 @@ VeriNest 将全局权威协调与本地宿主执行彻底解耦，且**不假设
 
 VeriNest 通过 **`qedup` v1.0** 编排 **Charon + Aeneas** 直接将**真实生产 Rust 代码**抽取为 Lean 4.31 并完成内核级证明（[proofs/](proofs/README.md)）。全仓全部性质均经 Lean 4 内核检查：**0 `sorry`、0 `admit`、0 `native_decide`、0 未登记 `axiom`、0 死绑定 `have _h`**。
 
-### 分 Crate 证明覆盖总览（`322 / 322 own_L3`，`320 / 322 eff_L3`）
+### 分 Crate 证明覆盖总览（`385 / 385 own_L3`，`383 / 385 eff_L3`）
 
 | 层次 / 生产 Rust Crate | 非测试 / 总 Rust LoC | 抽取函数 / 抽取 Lean LoC | 手写 Lean 文件 / 行数 | 已证定理 (`L3`) | 核心机器检查保障 |
 |---|---:|---:|---:|---:|---|
-| `sandproof-protocol` (V3) | 3,549 / 5,294 | 33 / 2,243 | 3 / 1,884 | 14 | 代次单调递增、拒 `Version(0)`/`Absent`、Create/Unload/Destroy/Resume 精确观测与清单上界 |
-| `sandproof-center-core` (V1) | 4,295 / 6,064 | 37 / 2,007 | 12 / 3,008 | 45 | 生命周期版本单调、幂等重放、`StateLost` 不可逆、全量状态/配额与分拆执行槽恢复门禁、续期压缩 |
-| `sandproof-center-store` (V2) | 1,701 / 2,137 | 12 / 305 | 4 / 283 | 10 | `BoundedWriter` 帧长防溢出、不确定 CAS 写围栏、重放耐久确认、三步恢复解围栏 |
-| `sandproof-center-service` (V1) | 22,465 / 28,856 | 14 / 704 | 2 / 771 | 14 | 续期检查点路由、Create fail-closed 就绪、Unload 准入/重试、协调与等待轮询分发 |
-| `sandbox-controller-core` (V4) | 16,089 / 30,727 | 392 / 14,528 | 20 / 10,008 | 78 | 完整 `&World` 主状态机（暂停/恢复/销毁/发布/效应/调度/中止/工作流）、全访问门禁、清理与跨层 `Promote` |
-| `sandproof-controller-service` (V5/V8) | 45,450 / 89,450 | 90 / 5,850 | 18 / 4,064 | 68 | 写一次恢复认领、退役 Pin 闭包、`DataDrain` 冻结前排空、4 处 `DeltaBoxGuard`、SQLite 收件箱、分拆执行槽与已完成卸载守卫、协调流 |
-| `sandbox-runtime` (V6) | 11,450 / 31,005 | 47 / 1,896 | 10 / 1,617 | 42 | 快照与 `Merkle4M` 完整性、`RestoreIntent`/`diff_parent` 血统、`TemplateRestorePhase` 严格定序、防 PID 复用与物理退役 |
-| `sandproof-guest-service` (Mode 2) | 12,780 / 61,335 | 9 / 190 | 2 / 216 | 10 | 分支注销后全路由无条件 401（含 `/health`）、常量时间 SHA-512 鉴权、跨分支 PID 信号隔离 |
-| `sandproof-guest-runtime` (Mode 2) | 11,256 / 20,396 | 7 / 167 | 2 / 199 | 5 | `root_fd` 拦截 `.`/`..`、`pid <= i32::MAX`、40 跳绝对与相对符号链接重锚定 |
-| `Models + Contracts + Properties` (V9) | — | — | 14 / 7,620 | 36 | `LC-G1..G4`、有界活性、真实抽取状态机滞步精化、`V9SystemCompositionMaster`、12 边界 TCB 包络与全生命周期可达性见证 |
-| **合计（9 被验 Crate + 顶层总装）** | **129,035 / 275,264** | **641 / 27,890** | **87 / 29,670** | **322 / 322** | **320 条纯 `eff_L3` + 2 条显式 12 边界端到端定理 · 0 `sorry`** |
+| `sandproof-protocol` (V3) | 3,549 / 7,994 | 33 / 2,243 | 3 / 1,884 | 14 | 代次单调递增、拒 `Version(0)`/`Absent`、Create/Unload/Destroy/Resume 精确观测与清单上界 |
+| `sandproof-center-core` (V1) | 4,299 / 9,904 | 38 / 2,021 | 12 / 3,063 | 46 | 生命周期版本单调、幂等重放、`StateLost` 不可逆、全量状态/配额、分拆执行槽恢复、续期压缩与销毁槽位恒保留 |
+| `sandproof-center-store` (V2) | 1,703 / 6,223 | 12 / 305 | 4 / 283 | 10 | `BoundedWriter` 帧长防溢出、不确定 CAS 写围栏、重放耐久确认、三步恢复解围栏 |
+| `sandproof-center-service` (V1) | 22,465 / 48,074 | 14 / 704 | 2 / 771 | 14 | 续期检查点路由、Create fail-closed 就绪、Unload 准入/重试、协调与等待轮询分发 |
+| `sandbox-controller-core` (V4) | 16,087 / 31,205 | 392 / 14,528 | 20 / 10,008 | 78 | 完整 `&World` 主状态机（暂停/恢复/销毁/发布/效应/调度/中止/工作流）、全访问门禁、清理与跨层 `Promote` |
+| `sandproof-controller-service` (V5/V8) | 46,303 / 101,493 | 99 / 9,500 | 22 / 6,329 | 100 | 写一次恢复认领、退役 Pin 闭包、`DataDrain` 冻结前排空、4 处 `DeltaBoxGuard`、SQLite 收件箱、分拆执行槽与已完成卸载守卫、协调流、`StartupInventory`（9）、全 12 指令 `CrashDispatch`（21） |
+| `sandbox-runtime` (V6) | 11,402 / 31,348 | 47 / 1,896 | 10 / 1,617 | 42 | 快照与 `Merkle4M` 完整性、`RestoreIntent`/`diff_parent` 血统、`TemplateRestorePhase` 严格定序、防 PID 复用与物理退役 |
+| `sandproof-node` (V6) | 15,870 / 30,011 | 2 / 137 | 2 / 347 | 5 | 冷启动宿主槽位盘点分类与全部合法 WAL 滞后对 `CrashStartupAdmissionCompleteness` |
+| `sandproof-host-service` (V6) | 6,603 / 17,453 | 4 / 206 | 2 / 339 | 10 | 调度器候选过滤、`SchedulerQuiescence`、`SchedulerProgress`、释放优先与维护不自激 |
+| `sandproof-guest-service` (Mode 2) | 12,780 / 62,616 | 9 / 190 | 2 / 216 | 10 | 分支注销后全路由无条件 401（含 `/health`）、常量时间 SHA-512 鉴权、跨分支 PID 信号隔离 |
+| `sandproof-guest-runtime` (Mode 2) | 11,256 / 37,032 | 7 / 167 | 2 / 199 | 5 | `root_fd` 拦截 `.`/`..`、`pid <= i32::MAX`、40 跳绝对与相对符号链接重锚定 |
+| `Models + Contracts + Properties` (V9) | — | — | 15 / 8,628 | 51 | `LC-G1..G4`、有界活性、真实抽取状态机滞步精化、`CrossServiceLiveness`（12）、`V9SystemCompositionMaster`（16 子组合）、12 边界 TCB 包络与全生命周期可达性见证 |
+| **合计（11 被验 Crate + 顶层总装）** | **152,317 / 383,353** | **657 / 31,897** | **96 / 33,684** | **385 / 385** | **383 条纯 `eff_L3` + 2 条显式 12 边界端到端定理 · 0 `sorry`** |
 
 ### 对抗式形式化审计与真机实测捕获的典型真实缺陷
 
@@ -185,7 +187,7 @@ VeriNest 不隐藏任何信任假设，所有剩余可信计算基（TCB）分�
    - **Mode 2 内核隔离原语（2 条）**：Linux Namespace（`setns`/`pidfd`）隔离与 Btrfs COW 子卷写隔离。
    - **存储引擎原语（4 条）**：Redis `scripts::CAS`、`store::check_health` AOF、`WriterLease` `flock`（3 条）与 SQLite `WorldTransaction::commit` WAL ACID（1 条）。
 2. **被验 Crate 内的未抽取异步/I/O 胶水**：Tokio 异步调度、锁序、SQL/Redis/Firecracker 驱动封装以及约 3.9 万行 DeltaBox 扩展路径（Mode 1 内核态已由 `DeltaBoxGuard` 证明确定性 `NoOp`），通过 73+ 项审计回归单测与实机 KVM `DK01–DK06` 故障注入守卫。
-3. **9 个未验证外围外壳 Crate（39,624 行非测试 Rust，占全仓 168,278 行的 23.5%）**：HTTP/gRPC/CLI 进程入口、节点守护与数据流转发外壳（`sandproof-node`、`sandproof-server`、`sandproof-host-service`、`sandproof-internal`、`sandproof-center`、`sandproof-api`、`sandproof-data-transport`、`sandproof-stream-codec`、`sandproof-guest-core`）。
+3. **7 个未验证外围外壳 Crate（17,644 行非测试 Rust，占全仓 169,961 行非测试 Rust 的 10.4%）**：HTTP/gRPC/CLI 进程入口、节点守护与数据流转发外壳（`sandproof-server`、`sandproof-internal`、`sandproof-center`、`sandproof-api`、`sandproof-data-transport`、`sandproof-stream-codec`、`sandproof-guest-core`）。
 4. **编译与证明工具链**：`rustc`/LLVM、Charon + Aeneas（及 4 份 0 公理 `proofs/External/` 桥接定义）、Lean 4.31 内核。
 
 精确提交绑定、钉住的 `qedup` 清单哈希与实机验收证据见 [证明覆盖记录](docs/proof-coverage.md#current-status)。
@@ -196,7 +198,7 @@ VeriNest 不隐藏任何信任假设，所有剩余可信计算基（TCB）分�
 
 | 目录 | 职责 |
 |---|---|
-| [proofs/](proofs/README.md) | 现役 `qedup` v1.0 四空间验证工作区（`Models/`、`Contracts/`、`Units/`、`Properties/`），覆盖 9 个 Rust crate（322/322 `own_L3`） |
+| [proofs/](proofs/README.md) | 现役 `qedup` v1.0 四空间验证工作区（`Models/`、`Contracts/`、`Units/`、`Properties/`），覆盖 11 个 Rust crate（385/385 `own_L3`） |
 | [sdk/python/](sdk/python/) | 零重依赖 Python 3.11+ SDK、统一 `verinest` CLI、本地运维编排（`doctor`/`init`/`up`/`down`/`tls renew`）与 10 工具原生 stdio MCP 服务（位于已验证 Rust TCB 之外） |
 | [crates/center/](crates/center/) | 中心控制面：`core`（V1 生命周期与校验）、`store`（V2 Redis CAS/AOF/围栏）、`service`（V1 调度与协调）、`server`（入口） |
 | [crates/host/](crates/host/) | 宿主栈：`controller/{core,service}`（V4/V5/V8 状态机、SQLite 收件箱、`Promote`、写排空、`DeltaBoxGuard`）、`runtime`（V6 Firecracker/XFS/Merkle4M/物理退役）、`node`、`service`、`server` |
@@ -222,14 +224,14 @@ PYTHONPATH=sdk/python bash scripts/python-entry.sh -m unittest discover -s sdk/p
 bash scripts/check-function.sh
 ```
 
-### 2. 复现全部 322 条 Lean 4 内核证明（`qedup` v1.0）
+### 2. 复现全部 385 条 Lean 4 内核证明（`qedup` v1.0）
 配置好固定版本的 Lean 4.31、Charon、Aeneas 与 `qedup` v1.0 工具链后（详见 [证明操作流程](docs/proof-workflow.md) 与 [proofs/README.md](proofs/README.md)）：
 ```sh
 qedup sync --json
 qedup verify --full --pin --base origin/integration --jobs 8 --json
 qedup bounds --json
 ```
-*（`ning` 证明机实测：8 路冷态全量检查全部 43 组证明单元 + Tier-0 Rust 边界测试耗时 **411 s**；`qedup bounds` 耗时 **< 1 s**。）*
+*（`ning` 证明机实测：8 路全量检查全部 48 组证明单元 + Tier-0 Rust 边界测试耗时 **421 s**；`qedup bounds` 耗时 **< 1 s**。）*
 
 ### 3. 运行实机 KVM 与 XFS 微基准（Linux KVM + XFS 宿主）
 ```sh
