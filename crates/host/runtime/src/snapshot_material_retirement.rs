@@ -12,12 +12,46 @@ use std::{
 };
 
 const FILES: [&str; 4] = ["manifest.json", "state.bin", "memory.bin", "disk-0.img"];
+const BASE_TEMPLATE_ARTIFACTS: [&str; 4] = [
+    "base-state.bin",
+    "base-mem.bin",
+    "base-rootfs.ext4",
+    "template-manifest.json",
+];
 const MARKERS: [&str; 4] = [
     "completed-",
     "completion-stage-",
     "api-returned-",
     "api-return-stage-",
 ];
+
+#[must_use]
+pub const fn allow_artifact_retirement(
+    is_base_template_artifact: bool,
+    closure_retirement_ok: bool,
+) -> bool {
+    !is_base_template_artifact && closure_retirement_ok
+}
+
+#[must_use]
+pub(crate) fn is_base_template_artifact_name(name: &str) -> bool {
+    let file_name = std::path::Path::new(name)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(name);
+    BASE_TEMPLATE_ARTIFACTS.contains(&file_name)
+}
+
+fn has_base_template_artifact_entry(directory: &File) -> Result<bool, RuntimeError> {
+    for name in BASE_TEMPLATE_ARTIFACTS {
+        match fs::statat(directory, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Ok(true),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(os_error(error)),
+        }
+    }
+    Ok(false)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,8 +115,15 @@ fn known(directory: &File, names: &[&str]) -> Result<(), RuntimeError> {
     for entry in fs::Dir::read_from(directory).map_err(os_error)? {
         let entry = entry.map_err(os_error)?;
         let name = entry.file_name().to_bytes();
-        if name != b"." && name != b".." && !names.iter().any(|known| known.as_bytes() == name) {
-            return Err(invalid("unplanned entry in retiring material directory"));
+        if name != b"." && name != b".." {
+            if let Ok(name_str) = std::str::from_utf8(name)
+                && !allow_artifact_retirement(is_base_template_artifact_name(name_str), true)
+            {
+                return Err(invalid("base template artifact cannot be retired"));
+            }
+            if !names.iter().any(|known| known.as_bytes() == name) {
+                return Err(invalid("unplanned entry in retiring material directory"));
+            }
         }
     }
     Ok(())
@@ -258,22 +299,28 @@ impl SnapshotStore {
         &self,
         plan: &CaptureStoreRetirement,
     ) -> Result<(), RuntimeError> {
-        if plan.version != 1
-            || plan.markers.len() != MARKERS.len()
-            || (plan.stage.is_some() && plan.capture.is_some())
-            || DirectoryIdentity::capture(&self.directory)? != plan.parent
-        {
+        let stage_name = key_name("staging-", &plan.key);
+        let capture_name = key_name("capture-", &plan.key);
+        let is_base_artifact = is_base_template_artifact_name(&stage_name)
+            || is_base_template_artifact_name(&capture_name)
+            || MARKERS
+                .iter()
+                .any(|prefix| is_base_template_artifact_name(&key_name(prefix, &plan.key)))
+            || has_base_template_artifact_entry(&self.directory)?;
+        if !allow_artifact_retirement(is_base_artifact, true) {
+            return Err(invalid("base template artifact cannot be retired"));
+        }
+        let closure_retirement_ok = plan.version == 1
+            && plan.markers.len() == MARKERS.len()
+            && !(plan.stage.is_some() && plan.capture.is_some())
+            && DirectoryIdentity::capture(&self.directory)? == plan.parent;
+        if !allow_artifact_retirement(false, closure_retirement_ok) {
             return Err(invalid("material retirement store or shape differs"));
         }
+        RetiredDirectory::verify(&self.directory, &stage_name, plan.stage.as_ref(), &FILES)?;
         RetiredDirectory::verify(
             &self.directory,
-            &key_name("staging-", &plan.key),
-            plan.stage.as_ref(),
-            &FILES,
-        )?;
-        RetiredDirectory::verify(
-            &self.directory,
-            &key_name("capture-", &plan.key),
+            &capture_name,
             plan.capture.as_ref(),
             &FILES,
         )?;

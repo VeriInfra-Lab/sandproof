@@ -8,14 +8,17 @@
 //! runs as a Diff Pause.
 
 use super::super::{
-    Runtime, RuntimeError, SnapshotLayout, check_trusted_path, validate_id, validate_socket_path,
+    PrewarmedNetworkHandoff, Runtime, RuntimeError, SnapshotLayout, check_trusted_path, log_timing,
+    timing_log_enabled, validate_id, validate_socket_path,
 };
 use super::{
     LoadedRecord, LoadedSnapshotObservation, LoadedSnapshotState, RestoreIntent,
     require_snapshot_version,
     uffd::{MemBackend, SnapshotLoadRequest, advise_lazy_file_backing},
 };
-use crate::snapshot_store::{FileStamp, clone_template_file, matches_entry};
+use crate::snapshot_store::{
+    FileStamp, clone_template_file, matches_entry, require_same_xfs_mount,
+};
 use rustix::{
     fs::{self, Mode, OFlags},
     process::{Gid, Uid},
@@ -24,19 +27,193 @@ use sha2::{Digest, Sha256};
 use std::{
     ffi::OsStr,
     fs::File,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    io::{Read as _, Write as _},
+    os::unix::fs::{DirBuilderExt as _, MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
 pub const BASE_STATE_FILE: &str = "base-state.bin";
 pub const BASE_MEMORY_FILE: &str = "base-mem.bin";
 pub const BASE_ROOTFS_FILE: &str = "base-rootfs.ext4";
+pub const TEMPLATE_MANIFEST_FILE: &str = "template-manifest.json";
+/// Non-secret MMDS instance ID used only while sealing a tenant-free Base Template Snapshot.
+pub const TEMPLATE_SEAL_INSTANCE_ID: &str = "verinest-template-seal";
+/// Unmatchable 128-hex all-zero SHA-512 token hash used only during tenant-free template sealing.
+pub const TEMPLATE_SEAL_ZERO_HASH: &str = "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000";
 
+const MAX_TEMPLATE_MANIFEST_BYTES: u64 = 64 * 1024;
 const RESTORE_STATE_FILE: &str = "restore-state.bin";
 const RESTORE_MEMORY_FILE: &str = "restore-memory.bin";
 const ROOTFS_FILE: &str = "rootfs.ext4";
 const TEMPLATE_SENTINEL_DIGEST: [u8; 32] = [0x54; 32];
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TemplateSnapshotManifest {
+    pub version: u32,
+    pub vcpu_count: u8,
+    pub memory_mib: u32,
+    pub kernel_sha256: String,
+    pub rootfs_sha256: String,
+    pub state_bytes: u64,
+    pub memory_bytes: u64,
+    pub disk_bytes: u64,
+    pub tenant_free_sealed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_sha256: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct TemplateBundleInspection {
+    pub vcpus_match: bool,
+    pub memory_match: bool,
+    pub kernel_digest_match: bool,
+    pub rootfs_digest_match: bool,
+    pub stamps_valid: bool,
+}
+
+impl TemplateBundleInspection {
+    const fn failed() -> Self {
+        Self {
+            vcpus_match: false,
+            memory_match: false,
+            kernel_digest_match: false,
+            rootfs_digest_match: false,
+            stamps_valid: false,
+        }
+    }
+}
+
+/// Inspect a sealed Base Template Snapshot bundle without panicking on missing,
+/// corrupt, or untrusted entries.
+#[must_use]
+pub fn inspect_template_snapshot_bundle(
+    template_dir: &Path,
+    expected_owner: u32,
+    expected_vcpus: u8,
+    expected_memory_mib: u32,
+    expected_kernel_sha256: &str,
+    expected_rootfs_sha256: &str,
+) -> TemplateBundleInspection {
+    let trusted_ancestors = if expected_owner == 0 {
+        check_trusted_path(template_dir)
+    } else {
+        super::super::check_trusted_path_for_owner(template_dir, expected_owner)
+    };
+    if trusted_ancestors.is_err() {
+        return TemplateBundleInspection::failed();
+    }
+    inspect_template_snapshot_bundle_open(
+        template_dir,
+        expected_owner,
+        expected_vcpus,
+        expected_memory_mib,
+        expected_kernel_sha256,
+        expected_rootfs_sha256,
+    )
+}
+
+fn inspect_template_snapshot_bundle_open(
+    template_dir: &Path,
+    expected_owner: u32,
+    expected_vcpus: u8,
+    expected_memory_mib: u32,
+    expected_kernel_sha256: &str,
+    expected_rootfs_sha256: &str,
+) -> TemplateBundleInspection {
+    let Ok(dir_fd) = fs::open(
+        template_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return TemplateBundleInspection::failed();
+    };
+    let dir = File::from(dir_fd);
+    let Ok(dir_meta) = dir.metadata() else {
+        return TemplateBundleInspection::failed();
+    };
+    if !dir_meta.is_dir() || dir_meta.uid() != expected_owner || dir_meta.mode() & 0o022 != 0 {
+        return TemplateBundleInspection::failed();
+    }
+
+    let Ok(manifest_fd) = fs::openat(
+        &dir,
+        TEMPLATE_MANIFEST_FILE,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return TemplateBundleInspection::failed();
+    };
+    let manifest_file = File::from(manifest_fd);
+    let Ok(manifest_meta) = manifest_file.metadata() else {
+        return TemplateBundleInspection::failed();
+    };
+    if !manifest_meta.is_file()
+        || manifest_meta.nlink() != 1
+        || manifest_meta.uid() != expected_owner
+        || manifest_meta.mode() & 0o022 != 0
+        || manifest_meta.len() == 0
+        || manifest_meta.len() > MAX_TEMPLATE_MANIFEST_BYTES
+    {
+        return TemplateBundleInspection::failed();
+    }
+    if matches_entry(&dir, OsStr::new(TEMPLATE_MANIFEST_FILE), &manifest_file).is_err() {
+        return TemplateBundleInspection::failed();
+    }
+
+    let mut manifest_bytes = Vec::new();
+    if (&manifest_file)
+        .take(MAX_TEMPLATE_MANIFEST_BYTES + 1)
+        .read_to_end(&mut manifest_bytes)
+        .is_err()
+    {
+        return TemplateBundleInspection::failed();
+    }
+    if manifest_bytes.len() as u64 != manifest_meta.len()
+        || manifest_bytes.len() as u64 > MAX_TEMPLATE_MANIFEST_BYTES
+    {
+        return TemplateBundleInspection::failed();
+    }
+    let Ok(manifest) = serde_json::from_slice::<TemplateSnapshotManifest>(&manifest_bytes) else {
+        return TemplateBundleInspection::failed();
+    };
+
+    let state_ok = open_verified_template_file(&dir, BASE_STATE_FILE, expected_owner).is_ok_and(
+        |(mut state_file, state_stamp, len)| {
+            len > 0
+                && len == manifest.state_bytes
+                && manifest.state_sha256.as_deref().is_none_or(|expected| {
+                    sha256_bounded_file(&mut state_file, &state_stamp)
+                        .is_ok_and(|actual| actual == expected)
+                })
+        },
+    );
+    let mem_len = open_verified_template_file(&dir, BASE_MEMORY_FILE, expected_owner)
+        .ok()
+        .map(|(_, _, len)| len);
+    let mem_ok = mem_len.is_some_and(|len| len > 0 && len == manifest.memory_bytes);
+    let disk_ok = open_verified_template_file(&dir, BASE_ROOTFS_FILE, expected_owner)
+        .is_ok_and(|(_, _, len)| len > 0 && len == manifest.disk_bytes);
+
+    let expected_memory_bytes = u64::from(expected_memory_mib).checked_mul(1_048_576);
+    TemplateBundleInspection {
+        vcpus_match: manifest.vcpu_count == expected_vcpus,
+        memory_match: manifest.memory_mib == expected_memory_mib
+            && expected_memory_bytes.is_some_and(|expected| {
+                manifest.memory_bytes == expected && mem_len == Some(expected)
+            }),
+        kernel_digest_match: manifest.kernel_sha256 == expected_kernel_sha256,
+        rootfs_digest_match: manifest.rootfs_sha256 == expected_rootfs_sha256,
+        stamps_valid: manifest.version == 1
+            && manifest.tenant_free_sealed
+            && state_ok
+            && mem_ok
+            && disk_ok,
+    }
+}
 
 /// Specification for fast-creating a sandbox from a pre-warmed read-only Base
 /// Template Snapshot.
@@ -745,11 +922,39 @@ impl Runtime {
         resume_vm: bool,
         timeout: Duration,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
+        self.create_from_template_snapshot_with_handoff(
+            id,
+            template_dir,
+            layout,
+            track_dirty_pages,
+            resume_vm,
+            timeout,
+            None,
+        )
+    }
+
+    /// Fast-create a sandbox from a pre-warmed read-only Base Template Snapshot,
+    /// optionally adopting a prewarmed network namespace handoff.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if validation, network adoption, cloning,
+    /// jail launch, or `/snapshot/load` fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_from_template_snapshot_with_handoff(
+        &self,
+        id: &str,
+        template_dir: &Path,
+        layout: Option<&SnapshotLayout>,
+        track_dirty_pages: bool,
+        resume_vm: bool,
+        timeout: Duration,
+        prewarm_net: Option<&PrewarmedNetworkHandoff>,
+    ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         let mut spec =
             TemplateSnapshotSpec::for_fast_create(template_dir, self.config.memory_mib, timeout);
         spec.track_dirty_pages = track_dirty_pages;
         spec.resume_vm = resume_vm;
-        self.create_from_template_snapshot_with_spec(id, &spec, layout)
+        self.create_from_template_snapshot_inner(id, &spec, layout, prewarm_net, |_, _| Ok(()))
     }
 
     /// Fast-create a sandbox from a Base Template Snapshot using a host
@@ -778,16 +983,17 @@ impl Runtime {
         };
         spec.track_dirty_pages = track_dirty_pages;
         spec.resume_vm = resume_vm;
-        self.create_from_template_snapshot_inner(id, &spec, layout, prepare_uffd)
+        self.create_from_template_snapshot_inner(id, &spec, layout, None, prepare_uffd)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn create_from_template_snapshot_with_spec(
         &self,
         id: &str,
         spec: &TemplateSnapshotSpec,
         layout: Option<&SnapshotLayout>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
-        self.create_from_template_snapshot_inner(id, spec, layout, |_, _| Ok(()))
+        self.create_from_template_snapshot_inner(id, spec, layout, None, |_, _| Ok(()))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -799,12 +1005,17 @@ impl Runtime {
         layout: Option<&SnapshotLayout>,
         spec: &TemplateSnapshotSpec,
         start: Instant,
+        prewarm_net: Option<&PrewarmedNetworkHandoff>,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<(Option<crate::RuntimeHelperGuard>, StagedLaunchOutcome), RuntimeError> {
         self.reserve_jail(id, 0)?;
         self.prepare_cgroup(id)?;
         if self.config.private_netns.is_some() {
-            self.prepare_private_network(id, claim)?;
+            if let Some(handoff) = prewarm_net {
+                self.adopt_prewarmed_network(id, claim, handoff)?;
+            } else {
+                self.prepare_private_network(id, claim)?;
+            }
         }
         let gate = self.acquire_helper_gate()?;
         let record = self.spawn_jailer(id, claim)?;
@@ -820,6 +1031,7 @@ impl Runtime {
             .map_err(std::io::Error::from)?,
         );
         self.stage_restore_kernel(id, &root, false)?;
+        let staging_start = timing_log_enabled().then(Instant::now);
         let staged = stage_verified_template_files(
             source,
             &root,
@@ -829,6 +1041,9 @@ impl Runtime {
             matches!(spec.mem_backend, MemBackend::File { .. }),
             start,
         )?;
+        if let Some(t0) = staging_start {
+            log_timing("template_staging", id, t0.elapsed());
+        }
         let diff_parent = if spec.track_dirty_pages {
             let (memory, stamp) = self.restored_memory_backing(&staged.backing_dir)?;
             StagedLaunchOutcome::WithFiles(StagedDiffParent {
@@ -855,12 +1070,28 @@ impl Runtime {
         id: &str,
         spec: &TemplateSnapshotSpec,
         layout: Option<&SnapshotLayout>,
+        prewarm_net: Option<&PrewarmedNetworkHandoff>,
         prepare_uffd: impl FnOnce(&Path, &Path) -> Result<(), RuntimeError>,
     ) -> Result<LoadedSnapshotObservation, RuntimeError> {
         let creator = TemplateSnapshotCreate::new(spec.clone())?;
         validate_id(id)?;
         self.validate_network_id(id)?;
         validate_socket_path(&self.socket_path(id))?;
+        if self.config.guest_instance_id == TEMPLATE_SEAL_INSTANCE_ID
+            || self.config.access_token_hash.as_deref() == Some(TEMPLATE_SEAL_ZERO_HASH)
+        {
+            return Err(RuntimeError::InvalidConfiguration(
+                "template sandbox cannot use template seal sentinel identity or zero token hash",
+            ));
+        }
+        if let Some(handoff) = prewarm_net {
+            if self.config.private_netns.is_none() {
+                return Err(RuntimeError::InvalidConfiguration(
+                    "prewarmed network handoff requires private_netns",
+                ));
+            }
+            handoff.validate()?;
+        }
         if let Some(layout) = layout {
             layout.store_for_runtime(&self.config.chroot_base)?;
         }
@@ -905,14 +1136,27 @@ impl Runtime {
                         .take()
                         .ok_or(invalid("duplicate template UFFD setup"))?;
                     let (gate, outcome) = self.launch_and_stage_template_vm(
-                        id, &claim, &source, layout, spec, start, cb,
+                        id,
+                        &claim,
+                        &source,
+                        layout,
+                        spec,
+                        start,
+                        prewarm_net,
+                        cb,
                     )?;
                     _gate = gate;
                     Ok(outcome)
                 },
                 verify_diff_parent: &mut verify_staged_diff_parent,
                 api_call: &mut |method, path, body, timeout| {
-                    self.api_with_timeout(id, method, path, body, timeout)
+                    let t0 = (method == "PUT" && path == "/snapshot/load" && timing_log_enabled())
+                        .then(Instant::now);
+                    let res = self.api_with_timeout(id, method, path, body, timeout);
+                    if let Some(start) = t0 {
+                        log_timing("snapshot_load", id, start.elapsed());
+                    }
+                    res
                 },
                 observe_loaded: &mut || {
                     self.observe_loaded_snapshot(id, TEMPLATE_SENTINEL_DIGEST, work_sha256)
@@ -925,6 +1169,459 @@ impl Runtime {
             },
         )
     }
+
+    /// Cold-boot a temporary VM with `eth0` + non-secret sentinel MMDS configured
+    /// (`TEMPLATE_SEAL_INSTANCE_ID` and unmatchable all-zero `TEMPLATE_SEAL_ZERO_HASH`,
+    /// without any tenant secret or `POST /init`), wait for guest `/health` (`204`),
+    /// pause, capture a tenant-free Base Template Snapshot into `output_dir`, and clean
+    /// up the temporary VM, jail, cgroup, netns, and claim with zero residue.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError`] if validation, VM launch, health probe, snapshot
+    /// creation, XFS cloning, or manifest sealing fails.
+    pub fn seal_base_template_snapshot(
+        &self,
+        id: &str,
+        output_dir: &Path,
+        timeout: Duration,
+    ) -> Result<TemplateSnapshotManifest, RuntimeError> {
+        let timing_start = timing_log_enabled().then(Instant::now);
+        validate_id(id)?;
+        self.validate_network_id(id)?;
+        validate_socket_path(&self.socket_path(id))?;
+        if self.config.guest_instance_id != TEMPLATE_SEAL_INSTANCE_ID
+            || self.config.access_token_hash.as_deref() != Some(TEMPLATE_SEAL_ZERO_HASH)
+        {
+            return Err(RuntimeError::InvalidConfiguration(
+                "template seal requires tenant-free sentinel MMDS identity and zero token hash",
+            ));
+        }
+        if !super::restore_timeout_valid(timeout.as_secs(), timeout.subsec_nanos()) {
+            return Err(RuntimeError::InvalidConfiguration(
+                "seal template timeout out of range",
+            ));
+        }
+        if !output_dir.is_absolute() {
+            return Err(RuntimeError::InvalidConfiguration(
+                "template output_dir must be absolute",
+            ));
+        }
+        if self.config.private_netns.is_none() {
+            return Err(RuntimeError::InvalidConfiguration(
+                "seal template requires private_netns",
+            ));
+        }
+        Self::validate_images(&self.config)?;
+        check_trusted_path(Path::new("/usr/bin/ip"))?;
+        check_trusted_path(Path::new("/usr/bin/curl"))?;
+
+        let claim_path = self.config.chroot_base.join(".claims").join(id);
+        if claim_path.exists() {
+            return Err(RuntimeError::AlreadyClaimed);
+        }
+
+        let (output_dir_fd, created_output_dir) = prepare_seal_output_dir(output_dir)?;
+
+        let result = self.seal_base_template_inner(id, output_dir, &output_dir_fd, timeout);
+
+        let mut cleanup_err: Option<RuntimeError> = None;
+        if claim_path.exists() {
+            if claim_path.join("record.json").exists() {
+                if let Err(err) = self.stop(id) {
+                    cleanup_err = Some(err);
+                }
+                if cleanup_err.is_none()
+                    && let Err(err) = self.cleanup(id)
+                {
+                    cleanup_err = Some(err);
+                }
+            } else if let Err(err) = self.reclaim_unlaunched(id) {
+                cleanup_err = Some(err);
+            }
+            if cleanup_err.is_none()
+                && let Err(err) = std::fs::remove_dir_all(&claim_path)
+            {
+                cleanup_err = Some(err.into());
+            }
+        }
+
+        match result {
+            Ok(manifest) => {
+                if let Some(err) = cleanup_err {
+                    return Err(err);
+                }
+                if let Some(start) = timing_start {
+                    log_timing("seal_base_template_snapshot", id, start.elapsed());
+                }
+                Ok(manifest)
+            }
+            Err(err) => {
+                if let Some(cleanup_err) = cleanup_err {
+                    eprintln!(
+                        "sandproof_error phase=seal_base_template_cleanup id={id} error={cleanup_err}"
+                    );
+                }
+                cleanup_partial_seal_output(output_dir, created_output_dir);
+                Err(err)
+            }
+        }
+    }
+
+    fn seal_base_template_inner(
+        &self,
+        id: &str,
+        output_dir: &Path,
+        output_dir_fd: &File,
+        timeout: Duration,
+    ) -> Result<TemplateSnapshotManifest, RuntimeError> {
+        if self.config.guest_instance_id != TEMPLATE_SEAL_INSTANCE_ID
+            || self.config.access_token_hash.as_deref() != Some(TEMPLATE_SEAL_ZERO_HASH)
+        {
+            return Err(RuntimeError::InvalidConfiguration(
+                "template seal requires tenant-free sentinel MMDS identity and zero token hash",
+            ));
+        }
+        let (mut kernel_file, kernel_stamp) = open_trusted_source_file(&self.config.kernel)?;
+        let (mut disk_file, disk_stamp) = open_trusted_source_file(&self.config.rootfs)?;
+        let chroot_dir = File::from(
+            fs::open(
+                &self.config.chroot_base,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        require_same_xfs_mount(&disk_file, &chroot_dir)?;
+        require_same_xfs_mount(&disk_file, output_dir_fd)?;
+
+        let kernel_sha256 = sha256_bounded_file(&mut kernel_file, &kernel_stamp)?;
+        let rootfs_sha256 = sha256_bounded_file(&mut disk_file, &disk_stamp)?;
+
+        let plan = super::super::boot_plan::BootPlan::for_template_seal(&self.config);
+        let record = self.claim_and_spawn(id)?;
+        self.stage_and_boot_inner(id, record.pid, &disk_file, &disk_stamp, &plan, true)?;
+
+        self.wait_seal_guest_health(id, timeout)?;
+
+        let pause_body = serde_json::to_vec(&serde_json::json!({ "state": "Paused" }))?;
+        self.api(id, "PATCH", "/vm", Some(&pause_body))?;
+        let status_body = self.api(id, "GET", "/", None)?;
+        let status_json: serde_json::Value = serde_json::from_slice(&status_body)?;
+        if status_json.get("state").and_then(serde_json::Value::as_str) != Some("Paused") {
+            return Err(invalid("template seal VM did not enter Paused"));
+        }
+
+        let jail_root = File::from(
+            fs::open(
+                self.root_path(id).as_path(),
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        fs::mkdirat(&jail_root, "template-stage", Mode::RWXU).map_err(std::io::Error::from)?;
+        let stage_dir = File::from(
+            fs::openat(
+                &jail_root,
+                "template-stage",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        fs::fchown(
+            &stage_dir,
+            Some(Uid::from_raw(self.config.vm_uid)),
+            Some(Gid::from_raw(self.config.vm_gid)),
+        )
+        .map_err(std::io::Error::from)?;
+
+        let snapshot_req = serde_json::to_vec(&serde_json::json!({
+            "snapshot_type": "Full",
+            "snapshot_path": format!("/template-stage/{BASE_STATE_FILE}"),
+            "mem_file_path": format!("/template-stage/{BASE_MEMORY_FILE}"),
+        }))?;
+        self.api_with_timeout(id, "PUT", "/snapshot/create", Some(&snapshot_req), timeout)?;
+        self.write_sealed_template_bundle(
+            &jail_root,
+            &stage_dir,
+            output_dir,
+            output_dir_fd,
+            kernel_sha256,
+            rootfs_sha256,
+        )
+    }
+
+    fn write_sealed_template_bundle(
+        &self,
+        jail_root: &File,
+        stage_dir: &File,
+        output_dir: &Path,
+        output_dir_fd: &File,
+        kernel_sha256: String,
+        rootfs_sha256: String,
+    ) -> Result<TemplateSnapshotManifest, RuntimeError> {
+        let mut src_state = open_seal_vm_artifact(stage_dir, BASE_STATE_FILE, self.config.vm_uid)?;
+        let src_mem = open_seal_vm_artifact(stage_dir, BASE_MEMORY_FILE, self.config.vm_uid)?;
+        let src_rootfs = open_seal_vm_artifact(jail_root, ROOTFS_FILE, self.config.vm_uid)?;
+        let expected_mem_bytes = u64::from(self.config.memory_mib) * 1_048_576;
+        if src_mem.metadata()?.len() != expected_mem_bytes {
+            return Err(invalid(
+                "sealed base-mem.bin length differs from memory_mib",
+            ));
+        }
+        let state_stamp = FileStamp::from_metadata(&src_state.metadata()?);
+        let state_sha256 = sha256_bounded_file(&mut src_state, &state_stamp)?;
+
+        let state_bytes = clone_sealed_artifact(&src_state, output_dir_fd, BASE_STATE_FILE)?;
+        let memory_bytes = clone_sealed_artifact(&src_mem, output_dir_fd, BASE_MEMORY_FILE)?;
+        let disk_bytes = clone_sealed_artifact(&src_rootfs, output_dir_fd, BASE_ROOTFS_FILE)?;
+
+        let manifest = TemplateSnapshotManifest {
+            version: 1,
+            vcpu_count: self.config.vcpu_count,
+            memory_mib: self.config.memory_mib,
+            kernel_sha256,
+            rootfs_sha256,
+            state_bytes,
+            memory_bytes,
+            disk_bytes,
+            tenant_free_sealed: true,
+            state_sha256: Some(state_sha256),
+        };
+        let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        let manifest_file = File::from(
+            fs::openat(
+                output_dir_fd,
+                TEMPLATE_MANIFEST_FILE,
+                OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::RUSR | Mode::WUSR,
+            )
+            .map_err(std::io::Error::from)?,
+        );
+        (&manifest_file).write_all(&manifest_bytes)?;
+        manifest_file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+        manifest_file.sync_all()?;
+
+        match fs::syncfs(output_dir_fd) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+                output_dir_fd.sync_all()?;
+            }
+            Err(err) => return Err(std::io::Error::from(err).into()),
+        }
+        output_dir_fd.set_permissions(std::fs::Permissions::from_mode(0o500))?;
+        if let Some(parent) = output_dir.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(manifest)
+    }
+
+    fn wait_seal_guest_health(&self, id: &str, timeout: Duration) -> Result<(), RuntimeError> {
+        let deadline = Instant::now() + timeout;
+        loop {
+            let obs = self.observe(id)?;
+            if obs.state == super::super::VmState::Stopped {
+                return Err(RuntimeError::Protocol(
+                    "temporary seal VM exited before guest health",
+                ));
+            }
+            let output = Command::new("/usr/bin/ip")
+                .args([
+                    "netns",
+                    "exec",
+                    id,
+                    "/usr/bin/curl",
+                    "-q",
+                    "--noproxy",
+                    "*",
+                    "-s",
+                    "-o",
+                    "/dev/null",
+                    "-w",
+                    "%{http_code}",
+                    "--max-time",
+                    "2",
+                    "http://172.16.0.2:49983/health",
+                ])
+                .env_clear()
+                .stdin(Stdio::null())
+                .output()?;
+            if output.status.success() && output.stdout.trim_ascii() == b"204" {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(RuntimeError::TimedOut(
+                    "guest health check during template seal",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+}
+
+fn prepare_seal_output_dir(output_dir: &Path) -> Result<(File, bool), RuntimeError> {
+    let parent = output_dir
+        .parent()
+        .ok_or(RuntimeError::InvalidConfiguration(
+            "template output_dir must have parent",
+        ))?;
+    check_trusted_path(parent)?;
+    let created = match std::fs::symlink_metadata(output_dir) {
+        Ok(_) => {
+            check_trusted_path(output_dir)?;
+            let meta = std::fs::symlink_metadata(output_dir)?;
+            if !meta.is_dir() || meta.uid() != 0 {
+                return Err(RuntimeError::InvalidConfiguration(
+                    "template output_dir must be a root-owned directory",
+                ));
+            }
+            if std::fs::read_dir(output_dir)?.next().is_some() {
+                return Err(RuntimeError::InvalidConfiguration(
+                    "template output_dir must be empty",
+                ));
+            }
+            std::fs::set_permissions(output_dir, std::fs::Permissions::from_mode(0o700))?;
+            false
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::DirBuilder::new().mode(0o700).create(output_dir)?;
+            true
+        }
+        Err(err) => return Err(err.into()),
+    };
+    let dir_fd = File::from(
+        fs::open(
+            output_dir,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    Ok((dir_fd, created))
+}
+
+fn cleanup_partial_seal_output(output_dir: &Path, created_output_dir: bool) {
+    for name in [
+        BASE_STATE_FILE,
+        BASE_MEMORY_FILE,
+        BASE_ROOTFS_FILE,
+        TEMPLATE_MANIFEST_FILE,
+    ] {
+        let _ = std::fs::remove_file(output_dir.join(name));
+    }
+    if created_output_dir {
+        let _ = std::fs::remove_dir(output_dir);
+    }
+}
+
+fn open_trusted_source_file(path: &Path) -> Result<(File, FileStamp), RuntimeError> {
+    check_trusted_path(path)?;
+    let file = File::from(
+        fs::open(
+            path,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.uid() != 0
+        || meta.mode() & 0o022 != 0
+        || meta.nlink() != 1
+        || meta.len() == 0
+    {
+        return Err(RuntimeError::InvalidConfiguration(
+            "template source image must be root-owned read-only regular file",
+        ));
+    }
+    Ok((file, FileStamp::from_metadata(&meta)))
+}
+
+fn sha256_bounded_file(
+    file: &mut File,
+    expected_stamp: &FileStamp,
+) -> Result<String, RuntimeError> {
+    use std::fmt::Write as _;
+    use std::io::Seek as _;
+
+    let before = file.metadata()?;
+    if &FileStamp::from_metadata(&before) != expected_stamp {
+        return Err(invalid("source image changed before hashing"));
+    }
+    file.rewind()?;
+    let expected_len = before.len();
+    let mut reader = file.take(expected_len.saturating_add(1));
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0_u8; 64 * 1024];
+    let mut read_total = 0_u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        read_total = read_total.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    if read_total != expected_len
+        || &FileStamp::from_metadata(&reader.get_ref().metadata()?) != expected_stamp
+    {
+        return Err(invalid("source image changed while hashing"));
+    }
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn open_seal_vm_artifact(dir: &File, name: &str, expected_uid: u32) -> Result<File, RuntimeError> {
+    let file = File::from(
+        fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != expected_uid || meta.nlink() != 1 || meta.len() == 0 {
+        return Err(invalid(
+            "sealed VM artifact owner, links, or length invalid",
+        ));
+    }
+    matches_entry(dir, OsStr::new(name), &file)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+    Ok(file)
+}
+
+fn clone_sealed_artifact(
+    source: &File,
+    output_dir: &File,
+    name: &str,
+) -> Result<u64, RuntimeError> {
+    let dest = File::from(
+        fs::openat(
+            output_dir,
+            name,
+            OFlags::CREATE | OFlags::EXCL | OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
+        .map_err(std::io::Error::from)?,
+    );
+    dest.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    clone_template_file(source, &dest)?;
+    dest.set_permissions(std::fs::Permissions::from_mode(0o400))?;
+    dest.sync_all()?;
+    matches_entry(output_dir, OsStr::new(name), &dest)?;
+    let meta = dest.metadata()?;
+    if meta.nlink() != 1 || meta.mode() & 0o777 != 0o400 || meta.len() == 0 {
+        return Err(invalid("sealed artifact destination mode or links invalid"));
+    }
+    Ok(meta.len())
 }
 
 fn verify_staged_diff_parent(outcome: &StagedLaunchOutcome) -> Result<(), RuntimeError> {
@@ -947,7 +1644,6 @@ fn verify_staged_diff_parent(outcome: &StagedLaunchOutcome) -> Result<(), Runtim
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
 
     fn create_sparse_template_file(dir: &Path, name: &str, len: u64, head: &[u8], mode: u32) {
         let path = dir.join(name);
@@ -1389,5 +2085,304 @@ mod tests {
             true,
             false,
         )
+    }
+
+    fn write_template_manifest(dir: &Path, manifest: &TemplateSnapshotManifest, mode: u32) {
+        let path = dir.join(TEMPLATE_MANIFEST_FILE);
+        let bytes = serde_json::to_vec(manifest).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn template_snapshot_manifest_round_trip_and_denies_unknown_fields() {
+        let manifest = TemplateSnapshotManifest {
+            version: 1,
+            vcpu_count: 2,
+            memory_mib: 512,
+            kernel_sha256: "a".repeat(64),
+            rootfs_sha256: "b".repeat(64),
+            state_bytes: 1024,
+            memory_bytes: 512 * 1_048_576,
+            disk_bytes: 4096,
+            tenant_free_sealed: true,
+            state_sha256: Some("c".repeat(64)),
+        };
+        let encoded = serde_json::to_vec(&manifest).unwrap();
+        let decoded: TemplateSnapshotManifest = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(decoded, manifest);
+
+        // Backward compatibility when optional state_sha256 is omitted.
+        let legacy_json = serde_json::json!({
+            "version": 1,
+            "vcpu_count": 2,
+            "memory_mib": 512,
+            "kernel_sha256": "a".repeat(64),
+            "rootfs_sha256": "b".repeat(64),
+            "state_bytes": 1024,
+            "memory_bytes": 512 * 1_048_576,
+            "disk_bytes": 4096,
+            "tenant_free_sealed": true
+        });
+        let legacy_decoded: TemplateSnapshotManifest = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy_decoded.state_sha256, None);
+
+        let extra = serde_json::json!({
+            "version": 1,
+            "vcpu_count": 2,
+            "memory_mib": 512,
+            "kernel_sha256": "a".repeat(64),
+            "rootfs_sha256": "b".repeat(64),
+            "state_bytes": 1024,
+            "memory_bytes": 512 * 1_048_576,
+            "disk_bytes": 4096,
+            "tenant_free_sealed": true,
+            "extra": 1
+        });
+        assert!(serde_json::from_value::<TemplateSnapshotManifest>(extra).is_err());
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers valid, mismatch, unsealed, missing, writable, and corrupt bundle variants"
+    )]
+    fn inspect_template_snapshot_bundle_validates_all_dimensions() {
+        let root_tmp = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(root_tmp.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let kernel_sha = "1".repeat(64);
+        let rootfs_sha = "2".repeat(64);
+        let mem_mib = 128_u32;
+        let mem_bytes = u64::from(mem_mib) * 1_048_576;
+
+        let build_bundle = |dir: &Path, manifest: &TemplateSnapshotManifest| {
+            std::fs::create_dir(dir).unwrap();
+            create_sparse_template_file(dir, BASE_STATE_FILE, 4096, b"ST", 0o400);
+            create_sparse_template_file(dir, BASE_MEMORY_FILE, mem_bytes, b"MM", 0o400);
+            create_sparse_template_file(dir, BASE_ROOTFS_FILE, 8192, b"RD", 0o400);
+            let mut state_file = File::open(dir.join(BASE_STATE_FILE)).unwrap();
+            let state_stamp = FileStamp::from_metadata(&state_file.metadata().unwrap());
+            let mut m = manifest.clone();
+            if m.state_sha256.is_some() {
+                m.state_sha256 = Some(sha256_bounded_file(&mut state_file, &state_stamp).unwrap());
+            }
+            write_template_manifest(dir, &m, 0o400);
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        };
+
+        let valid_manifest = TemplateSnapshotManifest {
+            version: 1,
+            vcpu_count: 2,
+            memory_mib: mem_mib,
+            kernel_sha256: kernel_sha.clone(),
+            rootfs_sha256: rootfs_sha.clone(),
+            state_bytes: 4096,
+            memory_bytes: mem_bytes,
+            disk_bytes: 8192,
+            tenant_free_sealed: true,
+            state_sha256: Some(String::new()),
+        };
+
+        let valid_dir = root_tmp.path().join("valid");
+        build_bundle(&valid_dir, &valid_manifest);
+        let inspect = |dir: &Path, vcpus: u8, mib: u32, k: &str, r: &str| {
+            if super::super::super::check_trusted_path_for_owner(root_tmp.path(), uid).is_ok() {
+                inspect_template_snapshot_bundle(dir, uid, vcpus, mib, k, r)
+            } else {
+                // On hosts where TMPDIR=/tmp (mode 01777), public entry must fail closed on untrusted ancestor.
+                assert_eq!(
+                    inspect_template_snapshot_bundle(dir, uid, vcpus, mib, k, r),
+                    TemplateBundleInspection::failed()
+                );
+                inspect_template_snapshot_bundle_open(dir, uid, vcpus, mib, k, r)
+            }
+        };
+
+        assert_eq!(
+            inspect(&valid_dir, 2, mem_mib, &kernel_sha, &rootfs_sha),
+            TemplateBundleInspection {
+                vcpus_match: true,
+                memory_match: true,
+                kernel_digest_match: true,
+                rootfs_digest_match: true,
+                stamps_valid: true,
+            }
+        );
+
+        // Same-length byte corruption of base-state.bin fails stamps_valid via state_sha256.
+        let corrupt_dir = root_tmp.path().join("corrupt-state");
+        build_bundle(&corrupt_dir, &valid_manifest);
+        std::fs::set_permissions(&corrupt_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(
+            corrupt_dir.join(BASE_STATE_FILE),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        {
+            use std::io::{Seek as _, Write as _};
+            let mut f = File::options()
+                .write(true)
+                .open(corrupt_dir.join(BASE_STATE_FILE))
+                .unwrap();
+            f.seek(std::io::SeekFrom::Start(0)).unwrap();
+            f.write_all(b"XX").unwrap();
+            assert_eq!(f.metadata().unwrap().len(), 4096);
+        }
+        std::fs::set_permissions(
+            corrupt_dir.join(BASE_STATE_FILE),
+            std::fs::Permissions::from_mode(0o400),
+        )
+        .unwrap();
+        std::fs::set_permissions(&corrupt_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(!inspect(&corrupt_dir, 2, mem_mib, &kernel_sha, &rootfs_sha).stamps_valid);
+
+        // Mismatched vcpus, memory, kernel, rootfs
+        assert_eq!(
+            inspect(&valid_dir, 4, 256, &"9".repeat(64), &"8".repeat(64)),
+            TemplateBundleInspection {
+                vcpus_match: false,
+                memory_match: false,
+                kernel_digest_match: false,
+                rootfs_digest_match: false,
+                stamps_valid: true,
+            }
+        );
+
+        // tenant_free_sealed: false
+        let unsealed_dir = root_tmp.path().join("unsealed");
+        let mut unsealed_manifest = valid_manifest.clone();
+        unsealed_manifest.tenant_free_sealed = false;
+        build_bundle(&unsealed_dir, &unsealed_manifest);
+        assert!(!inspect(&unsealed_dir, 2, mem_mib, &kernel_sha, &rootfs_sha).stamps_valid);
+
+        // Missing file (base-state.bin absent)
+        let missing_dir = root_tmp.path().join("missing");
+        build_bundle(&missing_dir, &valid_manifest);
+        std::fs::set_permissions(&missing_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_file(missing_dir.join(BASE_STATE_FILE)).unwrap();
+        std::fs::set_permissions(&missing_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(!inspect(&missing_dir, 2, mem_mib, &kernel_sha, &rootfs_sha).stamps_valid);
+
+        // Writable file mode (0o620) -> stamps_valid: false
+        let writable_file_dir = root_tmp.path().join("writable-file");
+        build_bundle(&writable_file_dir, &valid_manifest);
+        std::fs::set_permissions(&writable_file_dir, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::set_permissions(
+            writable_file_dir.join(BASE_MEMORY_FILE),
+            std::fs::Permissions::from_mode(0o620),
+        )
+        .unwrap();
+        std::fs::set_permissions(&writable_file_dir, std::fs::Permissions::from_mode(0o500))
+            .unwrap();
+        let writable_file = inspect(&writable_file_dir, 2, mem_mib, &kernel_sha, &rootfs_sha);
+        assert!(!writable_file.stamps_valid);
+        assert!(!writable_file.memory_match);
+
+        // Writable directory mode (0o720) -> all false
+        let writable_dir = root_tmp.path().join("writable-dir");
+        build_bundle(&writable_dir, &valid_manifest);
+        std::fs::set_permissions(&writable_dir, std::fs::Permissions::from_mode(0o720)).unwrap();
+        assert_eq!(
+            inspect(&writable_dir, 2, mem_mib, &kernel_sha, &rootfs_sha),
+            TemplateBundleInspection::failed()
+        );
+    }
+
+    #[test]
+    fn template_seal_and_create_enforce_sentinel_mmds_contract() {
+        assert_eq!(TEMPLATE_SEAL_ZERO_HASH.len(), 128);
+        assert!(TEMPLATE_SEAL_ZERO_HASH.bytes().all(|b| b == b'0'));
+        assert_eq!(TEMPLATE_SEAL_INSTANCE_ID, "verinest-template-seal");
+
+        let root_tmp = tempfile::tempdir().unwrap();
+        let make_runtime = |guest_id: &str, hash: &str| Runtime {
+            config: crate::RuntimeConfig {
+                guest_instance_id: guest_id.into(),
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                console_policy: None,
+                host_slot: None,
+                jailer: PathBuf::from("/usr/bin/jailer"),
+                firecracker: PathBuf::from("/usr/bin/firecracker"),
+                chroot_base: root_tmp.path().join("chroot"),
+                kernel: root_tmp.path().join("vmlinux"),
+                rootfs: root_tmp.path().join("rootfs.ext4"),
+                vm_uid: 65000,
+                vm_gid: 65000,
+                vcpu_count: 1,
+                memory_mib: 128,
+                host_resources: None,
+                private_netns: Some(PathBuf::from("/run/netns/vm-test")),
+                access_token_hash: Some(hash.into()),
+            },
+        };
+        let real_hash = "a".repeat(128);
+        let spec = TemplateSnapshotSpec::for_fast_create(
+            root_tmp.path().join("tpl"),
+            128,
+            Duration::from_secs(5),
+        );
+
+        for (bad_id, bad_hash) in [
+            (TEMPLATE_SEAL_INSTANCE_ID, real_hash.as_str()),
+            ("sb-real-1", TEMPLATE_SEAL_ZERO_HASH),
+            (TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH),
+        ] {
+            let err = make_runtime(bad_id, bad_hash)
+                .create_from_template_snapshot_with_handoff(
+                    "vm-test",
+                    &spec.template_dir,
+                    None,
+                    true,
+                    true,
+                    spec.timeout,
+                    None,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::InvalidConfiguration(_)),
+                "create must reject ({bad_id}, hash), got {err:?}"
+            );
+        }
+
+        // Both public seal_base_template_snapshot and inner enforce exact sentinel identity AND all-zero hash.
+        let out_dir = root_tmp.path().join("out");
+        std::fs::create_dir(&out_dir).unwrap();
+        let out_fd = File::open(&out_dir).unwrap();
+        for (bad_id, bad_hash) in [
+            ("sb-real-1", TEMPLATE_SEAL_ZERO_HASH),
+            (TEMPLATE_SEAL_INSTANCE_ID, real_hash.as_str()),
+            ("sb-real-1", real_hash.as_str()),
+        ] {
+            let err_pub = make_runtime(bad_id, bad_hash)
+                .seal_base_template_snapshot("sp-seal-1", &out_dir, Duration::from_secs(5))
+                .unwrap_err();
+            assert!(
+                matches!(err_pub, RuntimeError::InvalidConfiguration(_)),
+                "public seal_base_template_snapshot must reject ({bad_id}, hash), got {err_pub:?}"
+            );
+            let err = make_runtime(bad_id, bad_hash)
+                .seal_base_template_inner("sp-seal-1", &out_dir, &out_fd, Duration::from_secs(5))
+                .unwrap_err();
+            assert!(
+                matches!(err, RuntimeError::InvalidConfiguration(_)),
+                "seal_base_template_inner must reject ({bad_id}, hash), got {err:?}"
+            );
+        }
+        // Valid sentinel config MUST pass the public guard (failing later on missing test image, not sentinel check).
+        let valid_err = make_runtime(TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH)
+            .seal_base_template_snapshot("sp-seal-1", &out_dir, Duration::from_secs(5))
+            .unwrap_err();
+        assert!(
+            !matches!(
+                valid_err,
+                RuntimeError::InvalidConfiguration(
+                    "template seal requires tenant-free sentinel MMDS identity and zero token hash"
+                )
+            ),
+            "valid sentinel config must not fail sentinel guard, got {valid_err:?}"
+        );
     }
 }

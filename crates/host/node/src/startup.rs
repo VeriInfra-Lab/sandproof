@@ -3,10 +3,21 @@ use sandproof_controller_service::templates::{TemplateBinding, TemplateStartup};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, io::Read};
 
+#[cfg(test)]
 pub(crate) fn init_payload(
     token: &str,
     overrides: &BTreeMap<String, String>,
     startup: Option<&TemplateStartup>,
+) -> serde_json::Value {
+    init_payload_with_reseed(token, overrides, startup, None, None)
+}
+
+pub(crate) fn init_payload_with_reseed(
+    token: &str,
+    overrides: &BTreeMap<String, String>,
+    startup: Option<&TemplateStartup>,
+    timestamp_unix_ms: Option<u64>,
+    entropy_seed_hex: Option<&str>,
 ) -> serde_json::Value {
     let mut env = startup.map_or_else(BTreeMap::new, |value| value.env_vars.clone());
     env.extend(overrides.clone());
@@ -17,6 +28,12 @@ pub(crate) fn init_payload(
     });
     if let Some(startup) = startup {
         result["defaultWorkdir"] = serde_json::json!(startup.workdir);
+    }
+    if let Some(timestamp_unix_ms) = timestamp_unix_ms {
+        result["timestampUnixMs"] = serde_json::json!(timestamp_unix_ms);
+    }
+    if let Some(entropy_seed_hex) = entropy_seed_hex {
+        result["entropySeedHex"] = serde_json::json!(entropy_seed_hex);
     }
     result
 }
@@ -159,6 +176,19 @@ mod tests {
         assert_eq!(selected["defaultUser"], "app");
         assert_eq!(selected["defaultWorkdir"], "/workspace");
         assert_eq!(selected["envVars"]["VALUE"], "create");
+        assert!(selected.get("timestampUnixMs").is_none());
+        assert!(selected.get("entropySeedHex").is_none());
+
+        let seed = "ab".repeat(32);
+        let reseeded = init_payload_with_reseed(
+            "token",
+            &env,
+            Some(&defaults()),
+            Some(1_735_000_000_123),
+            Some(&seed),
+        );
+        assert_eq!(reseeded["timestampUnixMs"], 1_735_000_000_123_u64);
+        assert_eq!(reseeded["entropySeedHex"], seed);
         let request = start_request(&defaults()).unwrap();
         assert_eq!(request[0], 0);
         assert_eq!(

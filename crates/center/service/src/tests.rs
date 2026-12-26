@@ -1520,3 +1520,25 @@ fn data_token_is_stable_on_same_deployment_restart_but_not_another_key_or_node_g
         assert!(!same.verify(&identity, invalid));
     }
 }
+
+#[test]
+fn poll_pause_wakes_immediately_on_notify_lifecycle_state_changed() {
+    let mut f = fixture();
+    let app = Arc::get_mut(&mut f.app).unwrap();
+    app.config.poll_interval = Duration::from_secs(5);
+    app.config.reply_timeout = Duration::from_secs(5);
+    let waiter_app = Arc::clone(&f.app);
+    let started = std::time::Instant::now();
+    let waiter = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        waiter_app.poll_pause(deadline);
+    });
+    std::thread::sleep(Duration::from_millis(15));
+    f.app.notify_lifecycle_state_changed();
+    waiter.join().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "poll_pause did not wake on notify_lifecycle_state_changed (elapsed={:?})",
+        started.elapsed()
+    );
+}

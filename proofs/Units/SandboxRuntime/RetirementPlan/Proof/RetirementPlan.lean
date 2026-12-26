@@ -410,4 +410,10 @@ theorem checked_u64_from_usize_bounds_ok : CheckedU64FromUsizeBounds := by
     exact ⟨Nat.le_antisymm h1 h2, hmax⟩
   · simp at hres
 
+@[qedup.proof of := BaseTemplateNeverRetired]
+theorem base_template_never_retired_ok : BaseTemplateNeverRetired := by
+  intro is_base_template_artifact closure_retirement_ok
+  cases is_base_template_artifact <;> cases closure_retirement_ok <;>
+    simp [Extracted.SandboxRuntime.snapshot_store.material_retirement.allow_artifact_retirement]
+
 end Proofs.Units.SandboxRuntime.RetirementPlan

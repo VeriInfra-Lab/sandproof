@@ -31,6 +31,7 @@ pub struct CenterApplication<A: AuthorityPort, H: HostPort, T: TemplateProvider>
     /// Execution-only budget, never an authoritative pending-work queue.
     pub(crate) lifecycle_dispatch_slots: Arc<tokio::sync::Semaphore>,
     lifecycle_wakeup: Arc<tokio::sync::Notify>,
+    lifecycle_state_changed: Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>,
     branch_wakeup: Arc<tokio::sync::Notify>,
     checkpoint_wakeup: Arc<tokio::sync::Notify>,
     material_wakeup: Arc<tokio::sync::Notify>,
@@ -60,6 +61,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             lifecycle_observation_policy: None,
             lifecycle_dispatch_slots: Arc::new(tokio::sync::Semaphore::new(4)),
             lifecycle_wakeup: Arc::new(tokio::sync::Notify::new()),
+            lifecycle_state_changed: Arc::new((Mutex::new(0), std::sync::Condvar::new())),
             branch_wakeup: Arc::new(tokio::sync::Notify::new()),
             checkpoint_wakeup: Arc::new(tokio::sync::Notify::new()),
             material_wakeup: Arc::new(tokio::sync::Notify::new()),
@@ -86,8 +88,16 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         &self.material_wakeup
     }
 
+    pub fn notify_lifecycle_state_changed(&self) {
+        if let Ok(mut seq) = self.lifecycle_state_changed.0.lock() {
+            *seq = seq.wrapping_add(1);
+            self.lifecycle_state_changed.1.notify_all();
+        }
+    }
+
     pub fn wake_lifecycle(&self) {
         self.lifecycle_wakeup.notify_one();
+        self.notify_lifecycle_state_changed();
     }
 
     pub fn wake_branches(&self) {
@@ -365,11 +375,18 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .ok_or(PortError::OutcomeUnknown)
     }
     pub(crate) fn poll_pause(&self, deadline: Instant) {
-        std::thread::sleep(
-            self.config
-                .poll_interval
-                .min(deadline.saturating_duration_since(Instant::now())),
-        );
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return;
+        }
+        let wait_for = self.config.poll_interval.min(remaining);
+        let (lock, condvar) = &*self.lifecycle_state_changed;
+        if let Ok(guard) = lock.lock() {
+            let seq = *guard;
+            let _ = condvar.wait_timeout_while(guard, wait_for, |current| *current == seq);
+        } else {
+            std::thread::sleep(wait_for);
+        }
     }
     /// Trusted assembly explicitly stops new creates; public callers never
     /// choose a host or issue a retention lane.

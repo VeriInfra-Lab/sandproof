@@ -39,6 +39,7 @@ fn config() -> NodeConfig {
         host_resources: None,
         enable_memory_diff: false,
         template_snapshot_dir: None,
+        prewarm_pool_size: 0,
         file_policy_digest: PolicyDigest(1),
         hot_fanout_template: None,
         retained_hot_fanout_templates: Vec::new(),

@@ -11,10 +11,26 @@ use initial_listener::InitialBinding;
 use sandproof_controller_service::application::fault::{FaultContext, FaultRecord, FaultStage};
 use std::{
     error::Error,
-    fmt,
-    io::{self, Write},
+    fmt::{self, Write as _},
+    io::{self, Read as _, Write},
     time::{SystemTime, UNIX_EPOCH},
 };
+
+fn generate_entropy_seed_hex() -> NodeResult<String> {
+    let mut bytes = [0_u8; 32];
+    let mut urandom = File::open("/dev/urandom")?;
+    urandom.read_exact(&mut bytes)?;
+    let mut hex = String::with_capacity(64);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    Ok(hex)
+}
+
+fn current_unix_ms() -> NodeResult<u64> {
+    let duration = SystemTime::now().duration_since(UNIX_EPOCH)?;
+    Ok(u64::try_from(duration.as_millis())?)
+}
 
 const DONOR_PROBE: &[u8] = br#"{"operation":"probe"}"#;
 const DONOR_ATTEMPT: Duration = Duration::from_secs(2);
@@ -295,9 +311,27 @@ impl LinuxWorker {
                 self.write_node_json(&self.slot_path(*slot), &binding)?;
                 let runtime = self.runtime(*sandbox, *vm)?;
                 let name = self.vm_name(*vm);
+                let inspection = match (
+                    hot_parent.is_some(),
+                    self.config.template_snapshot_dir.as_deref(),
+                ) {
+                    (false, Some(template_dir)) => {
+                        let (kernel_sha256, rootfs_sha256) = self.image_sha256_digests()?;
+                        Some(sandbox_runtime::inspect_template_snapshot_bundle(
+                            template_dir,
+                            0,
+                            self.config.vcpu_count,
+                            self.config.memory_mib,
+                            &kernel_sha256,
+                            &rootfs_sha256,
+                        ))
+                    }
+                    _ => None,
+                };
                 prepare_vm_launch(
                     hot_parent,
                     self.config.template_snapshot_dir.as_deref(),
+                    inspection,
                     self.config.enable_memory_diff,
                     || {
                         let template = template.ok_or("missing sealed hot fan-out template")?;
@@ -306,14 +340,45 @@ impl LinuxWorker {
                         })?)
                     },
                     |template_dir, track_dirty_pages| {
-                        Ok(runtime.create_from_template_snapshot(
+                        let started = Instant::now();
+                        let claimed_shell = self.prewarm_pool.claim_prewarm_shell();
+                        let handoff = claimed_shell.as_ref().map(|shell| {
+                            sandbox_runtime::PrewarmedNetworkHandoff {
+                                source_netns: shell.netns_name.clone(),
+                                expected_inode: shell.netns_inode,
+                                expected_device: shell.netns_device,
+                            }
+                        });
+                        let result = runtime.create_from_template_snapshot_with_handoff(
                             &name,
                             template_dir,
                             None,
                             track_dirty_pages,
                             true,
                             Duration::from_secs(30),
-                        )?)
+                            handoff.as_ref(),
+                        );
+                        match result {
+                            Ok(loaded) => {
+                                if let Some(shell) = claimed_shell.as_ref() {
+                                    self.prewarm_pool.retire_claimed_shell(shell);
+                                }
+                                if sandbox_runtime::timing_log_enabled() {
+                                    eprintln!(
+                                        "[sandproof-timing] stage=prepare_template vm={name} prewarmed={} elapsed_ms={:.3}",
+                                        handoff.is_some(),
+                                        started.elapsed().as_secs_f64() * 1_000.0
+                                    );
+                                }
+                                Ok(loaded)
+                            }
+                            Err(err) => {
+                                if let Some(shell) = claimed_shell.as_ref() {
+                                    self.prewarm_pool.retire_claimed_shell(shell);
+                                }
+                                Err(err.into())
+                            }
+                        }
                     },
                     || {
                         Ok(runtime.launch_verified(&name, |disk| match template {
@@ -654,7 +719,9 @@ impl LinuxWorker {
         name: &str,
         secret: &super::GuestSecret,
     ) -> NodeResult<()> {
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let total_started = Instant::now();
+        let deadline = total_started + Duration::from_secs(30);
+        let mut poll_index: u32 = 0;
         loop {
             let status = self
                 .guest_status(name, "GET", "/health", None)
@@ -665,13 +732,32 @@ impl LinuxWorker {
             if Instant::now() >= deadline {
                 return Err(guest_status_error(ActivationCheck::EnvdHealth, &status));
             }
-            thread::sleep(Duration::from_millis(100));
+            let backoff_ms = if poll_index < 40 {
+                5
+            } else if poll_index < 80 {
+                25
+            } else {
+                100
+            };
+            poll_index = poll_index.saturating_add(1);
+            thread::sleep(Duration::from_millis(backoff_ms));
         }
+        let health_elapsed = total_started.elapsed();
+
+        let init_started = Instant::now();
         let startup = secret
             .template
             .as_ref()
             .and_then(|value| value.startup.as_ref());
-        let init = crate::startup::init_payload(&secret.token, &secret.env_vars, startup);
+        let timestamp_unix_ms = current_unix_ms().during(ActivationCheck::EnvdInit)?;
+        let entropy_seed_hex = generate_entropy_seed_hex().during(ActivationCheck::EnvdInit)?;
+        let init = crate::startup::init_payload_with_reseed(
+            &secret.token,
+            &secret.env_vars,
+            startup,
+            Some(timestamp_unix_ms),
+            Some(&entropy_seed_hex),
+        );
         let body = serde_json::to_vec(&init).during(ActivationCheck::EnvdInit)?;
         let status = self
             .guest_status(name, "POST", "/init", Some(&body))
@@ -679,6 +765,8 @@ impl LinuxWorker {
         if status != "204" {
             return Err(guest_status_error(ActivationCheck::EnvdInit, &status));
         }
+        let init_elapsed = init_started.elapsed();
+
         // A debug-only crash window after envd accepted the request but
         // before the host can record authenticated readiness.
         #[cfg(debug_assertions)]
@@ -689,7 +777,18 @@ impl LinuxWorker {
         {
             std::process::exit(88);
         }
-        self.require_guest_file_access(name, &secret.token)
+        let file_started = Instant::now();
+        self.require_guest_file_access(name, &secret.token)?;
+        if sandbox_runtime::timing_log_enabled() {
+            eprintln!(
+                "[sandproof-timing] stage=activate_guest vm={name} health_polls={poll_index} health_ms={:.3} init_ms={:.3} file_ms={:.3} total_ms={:.3}",
+                health_elapsed.as_secs_f64() * 1_000.0,
+                init_elapsed.as_secs_f64() * 1_000.0,
+                file_started.elapsed().as_secs_f64() * 1_000.0,
+                total_started.elapsed().as_secs_f64() * 1_000.0,
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn require_guest_file_access(&self, name: &str, token: &str) -> NodeResult<()> {
@@ -817,9 +916,14 @@ impl LinuxWorker {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keeps launch selection explicit and testable"
+)]
 fn prepare_vm_launch(
     hot_parent: Option<&HotFanoutTemplate>,
     template_snapshot_dir: Option<&std::path::Path>,
+    inspection: Option<sandbox_runtime::TemplateBundleInspection>,
     enable_memory_diff: bool,
     launch_hot_fanout: impl FnOnce() -> NodeResult<Observation>,
     launch_template_snapshot: impl FnOnce(
@@ -829,21 +933,42 @@ fn prepare_vm_launch(
     launch_cold: impl FnOnce() -> NodeResult<Observation>,
     source_boot_id: impl FnOnce(&Observation) -> NodeResult<String>,
 ) -> NodeResult<ObservedResult> {
-    if hot_parent.is_none()
-        && let Some(template_dir) = template_snapshot_dir
-    {
-        let loaded = launch_template_snapshot(template_dir, enable_memory_diff)?;
-        if loaded.state != sandbox_runtime::LoadedSnapshotState::Running
-            || loaded.process.pid == 0
-            || loaded.process.start_time_ticks == 0
-        {
-            return Err("VM has not entered running state".into());
-        }
-        return Ok(ObservedResult::Prepared {
-            pid: loaded.process.pid,
-            start_ticks: loaded.process.start_time_ticks,
-            boot_id: loaded.process.boot_id,
+    let (vcpus_match, memory_match, kernel_digest_match, rootfs_digest_match, stamps_valid) =
+        inspection.map_or((false, false, false, false, false), |info| {
+            (
+                info.vcpus_match,
+                info.memory_match,
+                info.kernel_digest_match,
+                info.rootfs_digest_match,
+                info.stamps_valid,
+            )
         });
+    match super::prewarm_pool::decide_template_fast_create_eligibility(
+        template_snapshot_dir.is_some(),
+        hot_parent.is_some(),
+        vcpus_match,
+        memory_match,
+        kernel_digest_match,
+        rootfs_digest_match,
+        stamps_valid,
+    ) {
+        super::prewarm_pool::TemplateCreateEligibility::UseTemplateFastCreate => {
+            let template_dir =
+                template_snapshot_dir.ok_or("missing template_snapshot_dir for fast create")?;
+            let loaded = launch_template_snapshot(template_dir, enable_memory_diff)?;
+            if loaded.state != sandbox_runtime::LoadedSnapshotState::Running
+                || loaded.process.pid == 0
+                || loaded.process.start_time_ticks == 0
+            {
+                return Err("VM has not entered running state".into());
+            }
+            return Ok(ObservedResult::Prepared {
+                pid: loaded.process.pid,
+                start_ticks: loaded.process.start_time_ticks,
+                boot_id: loaded.process.boot_id,
+            });
+        }
+        super::prewarm_pool::TemplateCreateEligibility::FallbackColdBoot => {}
     }
     let observation = if hot_parent.is_some() {
         launch_hot_fanout()?
@@ -1141,6 +1266,16 @@ mod template_snapshot_prepare_tests {
         }
     }
 
+    fn matching_inspection() -> sandbox_runtime::TemplateBundleInspection {
+        sandbox_runtime::TemplateBundleInspection {
+            vcpus_match: true,
+            memory_match: true,
+            kernel_digest_match: true,
+            rootfs_digest_match: true,
+            stamps_valid: true,
+        }
+    }
+
     #[test]
     fn template_snapshot_dir_selects_fast_create_with_enable_memory_diff() {
         let template_dir = Path::new("/var/lib/sandproof/template-snap");
@@ -1150,6 +1285,7 @@ mod template_snapshot_prepare_tests {
             let result = prepare_vm_launch(
                 None,
                 Some(template_dir),
+                Some(matching_inspection()),
                 track_dirty,
                 || panic!("hot fan-out must not run"),
                 |dir, dirty| {
@@ -1180,6 +1316,7 @@ mod template_snapshot_prepare_tests {
         let err = prepare_vm_launch(
             None,
             Some(untrusted.path()),
+            Some(matching_inspection()),
             true,
             || panic!("hot fan-out must not run"),
             |dir, _| Ok(check_trusted_path(dir).map(|()| loaded_running())?),
@@ -1217,6 +1354,7 @@ mod template_snapshot_prepare_tests {
                 prepare_vm_launch(
                     None,
                     Some(Path::new("/var/lib/sandproof/template-snap")),
+                    Some(matching_inspection()),
                     true,
                     || panic!("hot fan-out must not run"),
                     |_, _| Ok(bad),
@@ -1231,6 +1369,7 @@ mod template_snapshot_prepare_tests {
     #[test]
     fn none_template_snapshot_dir_uses_cold_boot_and_hot_parent_takes_precedence() {
         let cold = prepare_vm_launch(
+            None,
             None,
             None,
             false,
@@ -1259,6 +1398,7 @@ mod template_snapshot_prepare_tests {
         let hot = prepare_vm_launch(
             Some(&pin),
             Some(Path::new("/var/lib/sandproof/template-snap")),
+            Some(matching_inspection()),
             true,
             || Ok(running_observation()),
             |_, _| panic!("template snapshot must not run when hot_parent is present"),
@@ -1274,5 +1414,73 @@ mod template_snapshot_prepare_tests {
                 boot_id: "boot-hot".into(),
             }
         );
+    }
+
+    #[test]
+    fn template_bundle_mismatch_falls_back_to_cold_boot() {
+        let template_dir = Path::new("/var/lib/sandproof/template-snap");
+        for mismatch in [
+            sandbox_runtime::TemplateBundleInspection {
+                vcpus_match: false,
+                ..matching_inspection()
+            },
+            sandbox_runtime::TemplateBundleInspection {
+                memory_match: false,
+                ..matching_inspection()
+            },
+            sandbox_runtime::TemplateBundleInspection {
+                kernel_digest_match: false,
+                ..matching_inspection()
+            },
+            sandbox_runtime::TemplateBundleInspection {
+                rootfs_digest_match: false,
+                ..matching_inspection()
+            },
+            sandbox_runtime::TemplateBundleInspection {
+                stamps_valid: false,
+                ..matching_inspection()
+            },
+        ] {
+            let cold = prepare_vm_launch(
+                None,
+                Some(template_dir),
+                Some(mismatch),
+                true,
+                || panic!("hot fan-out must not run"),
+                |_, _| panic!("mismatched template bundle must fall back to cold boot"),
+                || Ok(running_observation()),
+                |_| Ok("boot-fallback".into()),
+            )
+            .unwrap();
+            assert_eq!(
+                cold,
+                ObservedResult::Prepared {
+                    pid: 101,
+                    start_ticks: 202,
+                    boot_id: "boot-fallback".into(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn generate_entropy_seed_hex_and_timestamp_are_unique_and_nonzero() {
+        let first = generate_entropy_seed_hex().unwrap();
+        let second = generate_entropy_seed_hex().unwrap();
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        assert!(
+            first
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert!(
+            second
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        );
+        assert_ne!(first, second);
+        let ts = current_unix_ms().unwrap();
+        assert!(ts > 0);
     }
 }

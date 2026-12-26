@@ -9,10 +9,12 @@ mod configuration;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct BootPlan {
+pub(crate) struct BootPlan {
     machine: Machine,
     boot: BootSource,
     root_drive: RootDrive,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    entropy: Option<EntropyPlan>,
     network: Option<Network>,
     mmds: Option<Mmds>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -20,6 +22,10 @@ pub(super) struct BootPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     workcheckpoint_kernel: Option<WorkcheckpointKernel>,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EntropyPlan {}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -84,6 +90,7 @@ impl BootPlan {
                 is_root_device: true,
                 is_read_only: false,
             },
+            entropy: Some(EntropyPlan {}),
             network: networked.then(|| Network {
                 iface_id: "eth0".into(),
                 host_dev_name: "tap0".into(),
@@ -107,6 +114,24 @@ impl BootPlan {
     pub(super) fn for_hot_fanout(config: &RuntimeConfig) -> Self {
         let mut plan = Self::for_runtime(config);
         plan.enable_hot_fanout();
+        plan
+    }
+
+    pub(crate) fn for_template_seal(config: &RuntimeConfig) -> Self {
+        let mut plan = Self::for_runtime(config);
+        if plan.network.is_none() {
+            plan.network = Some(Network {
+                iface_id: "eth0".into(),
+                host_dev_name: "tap0".into(),
+                guest_mac: "06:00:ac:10:00:02".into(),
+            });
+        }
+        if plan.mmds.is_none() {
+            plan.mmds = Some(Mmds {
+                version: "V2".into(),
+                network_interfaces: vec!["eth0".into()],
+            });
+        }
         plan
     }
 
@@ -135,6 +160,9 @@ impl BootPlan {
         put("/machine-config", &serde_json::to_value(&self.machine)?)?;
         put("/boot-source", &serde_json::to_value(&self.boot)?)?;
         put("/drives/rootfs", &serde_json::to_value(&self.root_drive)?)?;
+        if let Some(entropy) = &self.entropy {
+            put("/entropy", &serde_json::to_value(entropy)?)?;
+        }
         if let Some(network) = &self.network {
             put("/network-interfaces/eth0", &serde_json::to_value(network)?)?;
         }

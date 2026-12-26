@@ -1,9 +1,10 @@
 //! Read-only host inventory; uncertain resources stay occupied.
 use super::{
     BTreeMap, BTreeSet, CreateOptions, File, HostInventory, HostSlotContext, LinuxWorker,
-    MetadataExt, NodeResult, ObservedSlot, OsStrExt, Path, PathBuf, RuntimeError,
-    RuntimePhysicalObserver, SlotBinding, VmState, check_trusted_path, core, fs,
-    helper_observation_pending, host_slots,
+    MetadataExt, NodeResult, ObservedSlot, OsStrExt, PREWARM_PREFIX, Path, PathBuf,
+    PrewarmStartupAction, RuntimeError, RuntimePhysicalObserver, SlotBinding, VmState,
+    check_trusted_path, core, decide_prewarm_startup_action, fs, helper_observation_pending,
+    host_slots, prewarm_pool,
 };
 
 /// Exhaustive classification of a physical host-slot record during inventory.
@@ -329,27 +330,66 @@ impl LinuxWorker {
         let mut unbound_networks = Vec::new();
         let networks = Path::new("/run/netns");
         let vm_prefix = format!("vm-{}-", self.config.namespace);
+        let prewarm_prefix = format!("{PREWARM_PREFIX}{}-", self.config.namespace);
+        let prewarm_root = self.config.chroot_base.join(prewarm_pool::PREWARM_DIR_NAME);
+        let bound_netns_ids = self.prewarm_pool.collect_active_bound_netns_ids(&bound)?;
         match fs::read_dir(networks) {
             Ok(entries) => {
                 check_trusted_path(networks)?;
                 for entry in entries {
                     let entry = entry?;
-                    if !entry
+                    let is_prewarm_prefix = entry
                         .file_name()
                         .as_bytes()
-                        .starts_with(vm_prefix.as_bytes())
-                    {
+                        .starts_with(prewarm_prefix.as_bytes());
+                    let is_vm_prefix = entry
+                        .file_name()
+                        .as_bytes()
+                        .starts_with(vm_prefix.as_bytes());
+                    if !is_prewarm_prefix && !is_vm_prefix {
                         continue;
                     }
                     let name = entry
                         .file_name()
                         .into_string()
                         .map_err(|_| "non-UTF8 network namespace name")?;
+                    let metadata = fs::symlink_metadata(entry.path())?;
+                    if is_prewarm_prefix && (!metadata.is_file() || metadata.uid() != 0) {
+                        return Err("invalid prewarm network namespace identity or type".into());
+                    }
+                    let ever_bound = if is_prewarm_prefix {
+                        self.prewarm_pool
+                            .inspect_startup_meta_bound(&prewarm_root.join(&name), &name)
+                    } else {
+                        false
+                    };
+                    let has_active_binding = if is_prewarm_prefix {
+                        self.prewarm_pool.has_active_sandbox_binding(
+                            &name,
+                            &prewarm_root.join(&name),
+                            &bound,
+                            &bound_netns_ids,
+                        )
+                    } else {
+                        bound.contains(&name)
+                    };
+                    match decide_prewarm_startup_action(
+                        is_prewarm_prefix,
+                        has_active_binding,
+                        ever_bound,
+                    ) {
+                        PrewarmStartupAction::ReclaimUnboundPrewarmed => continue,
+                        PrewarmStartupAction::RejectAmbiguousResource => {
+                            return Err(
+                                format!("ambiguous prewarmed network namespace {name}").into()
+                            );
+                        }
+                        PrewarmStartupAction::HandOffToDurableAudit => {}
+                    }
                     let number = name
                         .strip_prefix(&vm_prefix)
                         .and_then(|number| number.parse::<u64>().ok())
                         .ok_or("invalid network namespace number")?;
-                    let metadata = fs::symlink_metadata(entry.path())?;
                     if name != format!("{vm_prefix}{number}")
                         || !metadata.is_file()
                         || metadata.uid() != 0
@@ -358,6 +398,44 @@ impl LinuxWorker {
                     }
                     if !bound.contains(&name) {
                         unbound_networks.push(name);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        match fs::read_dir(&prewarm_root) {
+            Ok(entries) => {
+                check_trusted_path(&prewarm_root)?;
+                for entry in entries {
+                    let entry = entry?;
+                    let name = entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| "non-UTF8 prewarm entry name")?;
+                    if !name.starts_with(&prewarm_prefix) {
+                        if name.starts_with(PREWARM_PREFIX) {
+                            continue;
+                        }
+                        return Err("unexpected entry in .prewarm directory".into());
+                    }
+                    let ever_bound = self
+                        .prewarm_pool
+                        .inspect_startup_meta_bound(&entry.path(), &name);
+                    let has_active_binding = self.prewarm_pool.has_active_sandbox_binding(
+                        &name,
+                        &entry.path(),
+                        &bound,
+                        &bound_netns_ids,
+                    );
+                    match decide_prewarm_startup_action(true, has_active_binding, ever_bound) {
+                        PrewarmStartupAction::RejectAmbiguousResource => {
+                            return Err(
+                                format!("ambiguous prewarmed shell directory {name}").into()
+                            );
+                        }
+                        PrewarmStartupAction::ReclaimUnboundPrewarmed
+                        | PrewarmStartupAction::HandOffToDurableAudit => {}
                     }
                 }
             }
@@ -545,5 +623,40 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn prewarm_inventory_netns_dev_ino_aliasing_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let chroot = dir.path().join("chroot");
+        let netns = dir.path().join("netns");
+        fs::create_dir(&chroot).unwrap();
+        fs::create_dir(&netns).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let pool = prewarm_pool::PrewarmPool::new_for_test(
+            "0123456789abcdef".to_owned(),
+            chroot.clone(),
+            netns.clone(),
+            uid,
+            2,
+            10,
+            "boot-inv",
+        );
+        let vm_name = "vm-0123456789abcdef-1".to_owned();
+        let prewarm_name = format!("{PREWARM_PREFIX}0123456789abcdef-0");
+        fs::write(netns.join(&prewarm_name), b"").unwrap();
+        fs::hard_link(netns.join(&prewarm_name), netns.join(&vm_name)).unwrap();
+        let prewarm_root = chroot.join(prewarm_pool::PREWARM_DIR_NAME);
+        let shell_dir = prewarm_root.join(&prewarm_name);
+        fs::create_dir_all(&shell_dir).unwrap();
+        let bound = BTreeSet::from([vm_name]);
+        let bound_netns_ids = pool.collect_active_bound_netns_ids(&bound).unwrap();
+        let has_active_binding =
+            pool.has_active_sandbox_binding(&prewarm_name, &shell_dir, &bound, &bound_netns_ids);
+        assert!(has_active_binding);
+        assert_eq!(
+            decide_prewarm_startup_action(true, has_active_binding, false),
+            PrewarmStartupAction::RejectAmbiguousResource
+        );
     }
 }

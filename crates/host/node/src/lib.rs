@@ -37,11 +37,14 @@ mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::{
-    CAPTURE_WORKER_INPUT_BYTES, CAPTURE_WORKER_OUTPUT_BYTES, CredentialFault, ExecutionReport,
-    HostInventory, HostMetadataEnvelope, HostObservation, HotFanoutTemplate,
-    LaunchCredentialStatus, LinuxObservation, LinuxWorker, NativeBranchControl, NodeConfig,
-    ObservedSlot, PreparedCaptureWorker, ProtectedCaptureSettings, RouteCapacityExceeded,
-    run_capture_worker,
+    CAPTURE_WORKER_INPUT_BYTES, CAPTURE_WORKER_OUTPUT_BYTES, ClaimedPrewarmShell, CredentialFault,
+    ExecutionReport, HostInventory, HostMetadataEnvelope, HostObservation, HotFanoutTemplate,
+    LaunchCredentialStatus, LinuxObservation, LinuxWorker, MAX_PREWARM_POOL_SIZE,
+    NativeBranchControl, NodeConfig, ObservedSlot, PREWARM_PREFIX, PreparedCaptureWorker,
+    PrewarmClaimDecision, PrewarmPool, PrewarmPoolSnapshot, PrewarmReplenishDecision,
+    PrewarmSlotState, PrewarmStartupAction, ProtectedCaptureSettings, RouteCapacityExceeded,
+    TemplateCreateEligibility, decide_prewarm_claim, decide_prewarm_replenish,
+    decide_prewarm_startup_action, decide_template_fast_create_eligibility, run_capture_worker,
 };
 
 #[cfg(target_os = "linux")]
@@ -54,6 +57,15 @@ pub mod branch_recovery;
 pub fn promote_fault_point(stage: &str) {
     #[cfg(all(target_os = "linux", debug_assertions))]
     adapter::faults::hit_promote_stage(stage);
+    #[cfg(not(all(target_os = "linux", debug_assertions)))]
+    let _ = stage;
+}
+
+/// Debug-only deterministic crash boundary for prewarm pool provisioning.
+/// Compiles to a no-op in release builds and non-Linux targets.
+pub fn prewarm_fault_point(stage: &str) {
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    adapter::faults::hit_prewarm_stage(stage);
     #[cfg(not(all(target_os = "linux", debug_assertions)))]
     let _ = stage;
 }

@@ -238,6 +238,8 @@ impl<M: MetadataSource> Session<M> {
                     || metadata.template_id.contains('\0')
                     || metadata.instance_id.len() > self.limits.state_bytes
                     || metadata.template_id.len() > self.limits.state_bytes
+                    || metadata.instance_id == crate::startup::TEMPLATE_SEAL_INSTANCE_ID
+                    || bool::from(metadata.access_token_sha512.ct_eq(&[0_u8; 64]))
                     || identity
                         .as_ref()
                         .is_some_and(|(original_instance, original_template)| {
@@ -250,11 +252,26 @@ impl<M: MetadataSource> Session<M> {
                 }
                 (metadata.instance_id, metadata.template_id)
             };
+        let timestamp_unix_ms = request.timestamp_unix_ms.take();
+        let entropy_seed_hex = request.entropy_seed_hex.take();
+        if timestamp_unix_ms == Some(0) {
+            return Err(ServiceError::InvalidArgument);
+        }
+        let entropy_seed = entropy_seed_hex
+            .as_deref()
+            .map(decode_entropy_seed_hex)
+            .transpose()?;
         let mut current = self.shared.current.write().await;
         let mut defaults = current
             .as_ref()
             .map_or_else(Defaults::default, |state| state.defaults.clone());
         apply_defaults(&mut defaults, request, &instance, &template, self.limits)?;
+        if let Some(seed) = entropy_seed.as_ref() {
+            reseed_urandom(seed)?;
+        }
+        if let Some(ms) = timestamp_unix_ms {
+            sync_wall_clock(ms).await?;
+        }
         *current = Some(Initialized {
             hash: digest,
             token,
@@ -283,6 +300,119 @@ struct InitRequest {
     default_user: Option<String>,
     default_workdir: Option<String>,
     env_vars: Option<BTreeMap<String, String>>,
+    timestamp_unix_ms: Option<u64>,
+    entropy_seed_hex: Option<String>,
+}
+
+const fn hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_entropy_seed_hex(hex: &str) -> Result<[u8; 32], ServiceError> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err(ServiceError::InvalidArgument);
+    }
+    let mut seed = [0_u8; 32];
+    for (idx, pair) in bytes.chunks_exact(2).enumerate() {
+        let hi = hex_nibble(pair[0]).ok_or(ServiceError::InvalidArgument)?;
+        let lo = hex_nibble(pair[1]).ok_or(ServiceError::InvalidArgument)?;
+        seed[idx] = (hi << 4) | lo;
+    }
+    Ok(seed)
+}
+
+#[cfg(target_os = "linux")]
+fn is_effective_root() -> bool {
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                let mut fields = rest.split_whitespace();
+                let _real = fields.next();
+                if let Some(effective) = fields.next() {
+                    return effective == "0";
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Mix 256-bit host entropy into `/dev/urandom` as layer 3 of 3-layer
+/// defense-in-depth alongside Firecracker `virtio-rng` (`/entropy`) and ACPI
+/// `vmgenid`, so restored VMs never replay template CSPRNG state.
+fn reseed_urandom(seed: &[u8; 32]) -> Result<(), ServiceError> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Write as _;
+        match std::fs::OpenOptions::new().write(true).open("/dev/urandom") {
+            Ok(mut file) => match file.write_all(seed) {
+                Ok(()) => {}
+                Err(err)
+                    if !is_effective_root()
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::PermissionDenied
+                                | std::io::ErrorKind::ReadOnlyFilesystem
+                        ) => {}
+                Err(_) => return Err(ServiceError::Unavailable),
+            },
+            Err(err)
+                if !is_effective_root()
+                    && matches!(
+                        err.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ) => {}
+            Err(_) => return Err(ServiceError::Unavailable),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = seed;
+    Ok(())
+}
+
+/// Format `(fractional, whole_seconds)` `@`-prefixed arguments for `date -u -s`
+/// (GNU coreutils accepts fractional seconds; `BusyBox` falls back to whole seconds).
+#[must_use]
+pub fn wall_clock_date_args(timestamp_unix_ms: u64) -> (String, String) {
+    let secs = timestamp_unix_ms / 1000;
+    let millis = timestamp_unix_ms % 1000;
+    (format!("@{secs}.{millis:03}"), format!("@{secs}"))
+}
+
+async fn sync_wall_clock(timestamp_unix_ms: u64) -> Result<(), ServiceError> {
+    if timestamp_unix_ms == 0 {
+        return Err(ServiceError::InvalidArgument);
+    }
+    #[cfg(target_os = "linux")]
+    if is_effective_root() {
+        let bin = ["/usr/bin/date", "/bin/date"]
+            .into_iter()
+            .find(|path| std::path::Path::new(path).exists())
+            .ok_or(ServiceError::Unavailable)?;
+        let (fractional, whole) = wall_clock_date_args(timestamp_unix_ms);
+        for arg in [&fractional, &whole] {
+            let output = tokio::process::Command::new(bin)
+                .args(["-u", "-s", arg])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .await
+                .map_err(|_| ServiceError::Unavailable)?;
+            if output.status.success() {
+                return Ok(());
+            }
+        }
+        return Err(ServiceError::Unavailable);
+    }
+    Ok(())
 }
 
 fn token_digest(token: &str, limit: usize) -> Result<[u8; 64], ServiceError> {
@@ -343,4 +473,52 @@ fn apply_defaults(
         return Err(ServiceError::ResourceExhausted);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_entropy_seed_hex_validates_strictly() {
+        let decoded = decode_entropy_seed_hex(
+            "00112233445566778899aabbccddeeff00112233445566778899AABBCCDDEEFF",
+        )
+        .unwrap();
+        assert_eq!(decoded[0], 0x00);
+        assert_eq!(decoded[15], 0xff);
+        assert_eq!(decoded[16], 0x00);
+        assert_eq!(decoded[31], 0xff);
+
+        for bad in [
+            "",
+            "00",
+            &"aa".repeat(31),
+            &"aa".repeat(33),
+            &format!("{}zz", "00".repeat(31)),
+            &format!("{} 0", "00".repeat(31)),
+        ] {
+            assert_eq!(
+                decode_entropy_seed_hex(bad),
+                Err(ServiceError::InvalidArgument)
+            );
+        }
+    }
+
+    #[test]
+    fn reseed_urandom_succeeds_for_valid_32_byte_seed() {
+        reseed_urandom(&[0x42; 32]).unwrap();
+    }
+
+    #[test]
+    fn wall_clock_date_args_formats_fractional_and_whole_seconds() {
+        assert_eq!(
+            wall_clock_date_args(1_700_000_000_045),
+            ("@1700000000.045".to_owned(), "@1700000000".to_owned())
+        );
+        assert_eq!(
+            wall_clock_date_args(1_000),
+            ("@1.000".to_owned(), "@1".to_owned())
+        );
+    }
 }

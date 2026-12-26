@@ -43,6 +43,7 @@ async fn run(command: cli::Command) -> Result<(), Box<dyn std::error::Error>> {
         Command::Serve(path) => linux::host_entry::serve(&path).await,
         Command::Audit(path) => linux::host_entry::audit(&path),
         Command::ObserveCenter(path) => linux::host_entry::observe_center(&path).await,
+        Command::PrewarmTemplate(path) => linux::host_entry::prewarm_template(&path),
         Command::RetireCheckpointCache(config, request) => {
             linux::host_entry::retire_checkpoint_cache(&config, &request).await
         }

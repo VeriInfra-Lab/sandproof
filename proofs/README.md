@@ -1,25 +1,27 @@
 # VeriNest 形式化验证工作区（`qedup` v1.0 四空间）
 
-本目录承载 VeriNest 跨 9 个生产 Rust crate 的机器检查形式化证明（**322/322 `own_L3`**，**320/322 纯控制面/运行时决策与精化 `eff_L3`**，仅 `EndToEndTcbEnvelope` 的 2 条端到端包络/可达性见证定理显式继承 12 条外部边界；0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom` / 0 死绑定 `have _h`），涵盖 Mode 1 崩溃安全暂停/卸载/恢复（`LC-G1 ∧ LC-G2 ∧ LC-G3 ∧ LC-G4`、有界活性、跨层 `Promote` 零丢失、全状态机/生命周期/收件箱/模板恢复与协调流纯决策收口、端到端真实抽取状态机滞步精化与闭环全生命周期可达性见证）以及 Mode 2 `branchd` 多分支隔离。使用根 [qedup.toml](../qedup.toml)（`schema_version = 2`，`rust_lean` + `pure_lean` 双栈）与独立 [lakefile.toml](lakefile.toml)，不破坏既有的 [SandboxModel/](../SandboxModel) 与历史 `verification/` 归档。
+本目录承载 VeriNest 跨 11 个生产 Rust crate 的机器检查形式化证明（当前 `integration` + M2+B2 为 **398/398 `own_L3`**，**396/398 `eff_L3`**，仅 `EndToEndTcbEnvelope` 的 2 条端到端包络/可达性见证定理显式继承 12 条纯外部边界；0 `sorry` / 0 `admit` / 0 `native_decide` / 0 未登记 `axiom` / 0 死绑定 `have _h`），涵盖 Mode 1 崩溃安全暂停/卸载/恢复、冷启动盘点完备性、12 指令崩溃续跑路由、跨服务容量/观察一致性、调度器静止无空转、`TemplateSnapshotCreate` 与全新空壳预热池隔离（M2+B2）、跨层 `Promote` 与防 SyncJack 安全 Diff（M1），以及 Mode 2 `branchd` 多分支隔离。使用根 [qedup.toml](../qedup.toml)（`schema_version = 2`，`rust_lean` + `pure_lean` 双栈）与独立 [lakefile.toml](lakefile.toml)，不破坏既有的 [SandboxModel/](../SandboxModel) 与历史 `verification/` 归档。
+
+> [!NOTE]
+> Route B 审计整改进度、各里程碑最新钉住清单 SHA-256 与实机 KVM 证据以 [docs/proof-coverage.md](../docs/proof-coverage.md) 为单一权威台账。
 
 ## 四空间结构
 
-- `Models/`（`pure_lean`）：
-  - `LifecycleKernel`（6 条 `L3:KernelProved`）：显式多 VM 列表 `activeVms : List Nat` 与数据摘要状态，证明 `LC-G1..G4` 与两条单步有界活性定理（`Pausing` 单步可退出、`Paused` 可恢复）；
-  - `RestoreLineage`（3 条 `L3:KernelProved`）：单调血统模型及其与真实抽取 `SandproofProtocol` 类型的衔接定理。
-- `Contracts/`（**12 条纯外部 OS/VMM/DB/加密原语 `@[qedup.boundary]` 类型化契约**，**0 条 Rust 代码占位边界**，零全局公理，**12/12 经 Lean 4 删除反证确认均为真实承重前提**）：
-  - `HostExecution/ScContracts.lean`：收紧后的 Mode 1 外部执行原语边界 `S-C1..S-C6`（6 条）；
+- `Models/`（`pure_lean`）：`LifecycleKernel`（6 条）、`RestoreLineage`（3 条）。
+- `Contracts/`（**12 条纯外部 OS/VMM/DB/加密原语 `@[qedup.boundary]` 类型化契约**，**0 条 Rust 代码占位边界**，零全局公理）：
+  - `HostExecution/ScContracts.lean`：Mode 1 外部执行原语边界 `S-C1..S-C6`（6 条）；
   - `HostExecution/Mode2Contracts.lean`：Mode 2 Linux namespace 与 Btrfs COW 子卷隔离原语边界（2 条）；
-  - `CenterStore/RedisBoundary.lean`、`ControllerService/SqliteBoundary.lean`：Redis CAS/AOF/`flock`（3 条：`scripts::CAS`、`store::check_health`、`writer::WriterLease`）与 SQLite WAL ACID（1 条：`WorldTransaction::commit`）。
-- `Units/`（`rust_lean`）：真实 Rust → Charon → Aeneas → Lean 4 抽取证明，强制 `Contract.lean` 与 `Proof/` 分离，覆盖 9 个生产 crate（共 **286 条**单元定理，所有关键规约均为精确 `↔` 或完备枚举分类，0 硬编码哑参调用）：
-  - V1 `CenterCore`（45 条：含核心状态机校验、`ValidityProof` 与 `LifecycleState` 14 条）与 `CenterService/LifecycleDispatch`（14 条）；
-  - V2 `CenterStore`（10 条）；
-  - V3 `Protocol/Lifecycle`（14 条）；
-  - V4 `ControllerCore`（78 条：含 `Maintenance`/`PauseContinue`/`Resume`/`PauseCommit`/`AccessGate`/`TerminalCleanup`/`StateMachine`、`Promote` 7 条与 `WorkflowEffects` 20 条）；
-  - V5/V8 `ControllerService`（68 条：含 `RestoreClaim`/`Retirement`/`FullCapture`/`InboxAdmission`/`DataDrain`/`DeltaBoxGuard` 与 `LifecycleInbox` 16 条、`CoordinatorFlow` 8 条）；
-  - V6 `SandboxRuntime`（42 条：`BundleIntegrity`、`RestoreLineage`、`StopIdentity`、`RetirementPlan` 与 `TemplateRestore` 6 条）；
-  - Mode 2 `GuestService/BranchdAuth`（10 条）与 `GuestRuntime/BranchPath`（5 条）。
-- `Properties/`（**27 条**跨模块系统总装、真实抽取状态机滞步精化与 TCB 包络定理：`PauseContinueSafety`、`ResumeLineageSafety`、`MaterialRetentionSafety`、`HostRuntimeSafety`、`Mode2BranchdIsolationSafety`、`SystemRefinement`、`SystemCompositionV9`（含 Stage C 5 组子组合共 13 条）与 `EndToEndTcbEnvelope`（2 条显式绑定 12 条外部原语的端到端包络与全生命周期可达性见证 `V9EndToEndReachabilityWitness`））。
+  - `CenterStore/RedisBoundary.lean`、`ControllerService/SqliteBoundary.lean`：Redis CAS/AOF/`flock`（3 条）与 SQLite WAL ACID（1 条）。
+- `Units/`（`rust_lean`）：真实 Rust → Charon → Aeneas → Lean 4 抽取证明，强制 `Contract.lean` 与 `Proof/` 分离，覆盖 11 个生产 crate：
+  - V1 `CenterCore`、`CenterService/LifecycleDispatch`；
+  - V2 `CenterStore`；
+  - V3 `Protocol/Lifecycle`（含 M1 `Promote` 与 `PromoteDiff`）；
+  - V4 `ControllerCore`（含 `StateMachine`/`Promote`/`WorkflowEffects`/`AccessGate` 等）；
+  - V5/V8 `ControllerService`（含 `StartupInventory`/`CrashDispatch`/`DataDrain`/`LifecycleInbox`/`CoordinatorFlow` 等）；
+  - V6 `SandboxRuntime`（含 `BundleIntegrity`/`RestoreLineage`/`StopIdentity`/`RetirementPlan` 含 `base_template_never_retired`/`TemplateRestore`）；
+  - V9/宿主：`HostNode/Inventory`、`HostNode/PrewarmPool`（7 条，M2+B2 新增）、`HostService/Scheduler`（10 条）；
+  - Mode 2 `GuestService/BranchdAuth` 与 `GuestRuntime/BranchPath`。
+- `Properties/`：跨模块系统总装与精化（`PauseContinueSafety`、`ResumeLineageSafety`、`MaterialRetentionSafety`、`HostRuntimeSafety`、`Mode2BranchdIsolationSafety`、`CrossServiceLiveness`、`SystemRefinement`、`SystemCompositionV9` 与 `EndToEndTcbEnvelope`）。
 
 ## 在证明机（`ning`）上运行验证
 

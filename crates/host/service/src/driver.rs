@@ -7,7 +7,11 @@ use sandproof_controller_service::{
 };
 use sandproof_protocol::internal::{NodeIdentity, lifecycle::CreateBinding};
 use std::{sync::Arc, time::Duration};
+#[cfg(target_os = "linux")]
+mod prewarm;
 mod scheduler;
+#[cfg(target_os = "linux")]
+pub use prewarm::{PrewarmDriverConfig, PrewarmPoolPort, run_prewarm_driver};
 
 /// Protected immutable cache lookup; never resolves a user alias or downloads
 /// under the application lock. Absence must not substitute a base template.

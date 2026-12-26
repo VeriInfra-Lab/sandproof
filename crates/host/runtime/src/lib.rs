@@ -30,14 +30,18 @@ pub use linux::{
     FullCaptureLimits, FullCaptureRequestEnd, FullCaptureRequestOutcome, FullMaterialRetirement,
     HostResources, JailObservation, LoadedSnapshotObservation, LoadedSnapshotState,
     MAX_CLAIM_RECORD_BYTES, MAX_HELPER_MARKER_BYTES, Observation, OriginalConfigurationObservation,
-    OriginalPauseObservation, PausedOriginalVm, PreparedTrackedChild, PublishedFullCapture,
-    RetirementManifest, Runtime, RuntimeConfig, RuntimeError, RuntimeHelperGate,
-    RuntimeHelperGuard, RuntimeHostSlot, RuntimeObservationConfig, RuntimePhysicalObserver,
-    RuntimeProcessIdentity, RuntimeRouteSnapshot, RuntimeRouteState, SnapshotLayout,
-    SnapshotRestoreOptions, SourceConfigurationLimits, VmState, WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
+    OriginalPauseObservation, PausedOriginalVm, PreparedTrackedChild, PrewarmedNetworkHandoff,
+    PublishedFullCapture, RetirementManifest, Runtime, RuntimeConfig, RuntimeError,
+    RuntimeHelperGate, RuntimeHelperGuard, RuntimeHostSlot, RuntimeObservationConfig,
+    RuntimePhysicalObserver, RuntimeProcessIdentity, RuntimeRouteSnapshot, RuntimeRouteState,
+    SnapshotLayout, SnapshotRestoreOptions, SourceConfigurationLimits, TEMPLATE_MANIFEST_FILE,
+    TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH, TemplateBundleInspection,
+    TemplateSnapshotManifest, VmState, WORKCHECKPOINT_LEGACY_KERNEL_BYTES,
     WORKCHECKPOINT_LEGACY_KERNEL_SHA256, WorkcheckpointKernel, check_trusted_path,
-    check_trusted_path_for_owner,
+    check_trusted_path_for_owner, inspect_template_snapshot_bundle, timing_log_enabled,
 };
+#[cfg(target_os = "linux")]
+pub use snapshot_store::material_retirement::allow_artifact_retirement;
 
 #[cfg(target_os = "linux")]
 pub mod snapshot_store;

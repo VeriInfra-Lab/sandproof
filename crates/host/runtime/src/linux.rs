@@ -16,6 +16,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -47,6 +48,10 @@ mod save_backing;
 mod snapshot;
 #[path = "snapshot_restore.rs"]
 mod snapshot_restore;
+pub use snapshot_restore::template_create::{
+    TEMPLATE_MANIFEST_FILE, TEMPLATE_SEAL_INSTANCE_ID, TEMPLATE_SEAL_ZERO_HASH,
+    TemplateBundleInspection, TemplateSnapshotManifest, inspect_template_snapshot_bundle,
+};
 pub use snapshot_restore::{
     LoadedSnapshotObservation, LoadedSnapshotState, SnapshotRestoreOptions,
 };
@@ -289,7 +294,7 @@ pub struct Observation {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ProcessRecord {
+pub(crate) struct ProcessRecord {
     resource_id: String,
     pid: u32,
     start_time_ticks: u64,
@@ -307,6 +312,48 @@ impl ProcessRecord {
         identity.validate_fields()?;
         cpu_domain::validate(&self.launch_cpu_domain)?;
         Ok(identity)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrewarmedNetworkHandoff {
+    pub source_netns: String,
+    pub expected_inode: u64,
+    pub expected_device: u64,
+}
+
+impl PrewarmedNetworkHandoff {
+    pub(crate) fn validate(&self) -> Result<(), RuntimeError> {
+        if !self.source_netns.starts_with("sp-prewarm-")
+            || self.source_netns.len() <= "sp-prewarm-".len()
+            || self.source_netns.len() > 255
+            || !self
+                .source_netns
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+            || self.expected_inode == 0
+        {
+            return Err(RuntimeError::InvalidConfiguration(
+                "invalid prewarmed network handoff",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Whether structured timing logs (`SANDPROOF_TIMING_LOG=1`) are enabled.
+#[must_use]
+pub fn timing_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("SANDPROOF_TIMING_LOG").ok().as_deref() == Some("1"))
+}
+
+pub(crate) fn log_timing(phase: &str, id: &str, elapsed: Duration) {
+    if timing_log_enabled() {
+        eprintln!(
+            "sandproof_timing phase={phase} id={id} elapsed_ms={:.3}",
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 }
 
@@ -451,7 +498,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn validate_images(config: &RuntimeConfig) -> Result<(), RuntimeError> {
+    pub(crate) fn validate_images(config: &RuntimeConfig) -> Result<(), RuntimeError> {
         for path in [&config.kernel, &config.rootfs] {
             check_trusted_path(path)?;
             if !path.is_file() {
@@ -567,7 +614,7 @@ impl Runtime {
         Ok(observation)
     }
 
-    fn claim_and_spawn(&self, id: &str) -> Result<ProcessRecord, RuntimeError> {
+    pub(crate) fn claim_and_spawn(&self, id: &str) -> Result<ProcessRecord, RuntimeError> {
         validate_id(id)?;
         self.validate_network_id(id)?;
         // Linux sockaddr_un.sun_path has 108 bytes including its trailing NUL.
@@ -703,6 +750,18 @@ impl Runtime {
         source_stamp: &FileStamp,
         plan: &boot_plan::BootPlan,
     ) -> Result<(), RuntimeError> {
+        self.stage_and_boot_inner(id, pid, disk, source_stamp, plan, true)
+    }
+
+    pub(crate) fn stage_and_boot_inner(
+        &self,
+        id: &str,
+        pid: u32,
+        disk: &File,
+        source_stamp: &FileStamp,
+        plan: &boot_plan::BootPlan,
+        configure_mmds: bool,
+    ) -> Result<(), RuntimeError> {
         self.require_launch_jail(id, 0)?;
         self.wait_api_socket(id, pid)?;
         self.stage_cold_images(id, disk)?;
@@ -715,7 +774,9 @@ impl Runtime {
         if plan.has_checkpoint_device() {
             plan.check_full_configuration(&self.api(id, "GET", "/vm/config", None)?, false)?;
         }
-        self.configure_access_metadata(id)?;
+        if configure_mmds {
+            self.configure_access_metadata(id)?;
+        }
         self.put(id, "/actions", &json!({ "action_type": "InstanceStart" }))?;
         Ok(())
     }
@@ -723,6 +784,7 @@ impl Runtime {
     fn wait_api_socket(&self, id: &str, pid: u32) -> Result<(), RuntimeError> {
         let socket = self.socket_path(id);
         let deadline = Instant::now() + START_TIMEOUT;
+        let mut iter = 0_u32;
         while !socket.exists() {
             if read_proc(pid)?.is_none() {
                 return Err(RuntimeError::Protocol(
@@ -732,7 +794,9 @@ impl Runtime {
             if Instant::now() >= deadline {
                 return Err(RuntimeError::TimedOut("Firecracker API socket"));
             }
-            thread::sleep(Duration::from_millis(20));
+            let sleep_ms = if iter < 50 { 2 } else { 10 };
+            iter = iter.saturating_add(1);
+            thread::sleep(Duration::from_millis(sleep_ms));
         }
         Ok(())
     }
@@ -895,6 +959,135 @@ impl Runtime {
         }
         if let Some(backing) = backing {
             self.record_save_backing_removed(id, backing)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn adopt_prewarmed_network(
+        &self,
+        id: &str,
+        claim: &Path,
+        handoff: &PrewarmedNetworkHandoff,
+    ) -> Result<(), RuntimeError> {
+        let namespace =
+            self.config
+                .private_netns
+                .as_ref()
+                .ok_or(RuntimeError::InvalidConfiguration(
+                    "private network not configured",
+                ))?;
+        check_trusted_path(Path::new("/run/netns"))?;
+        check_trusted_path(Path::new("/usr/bin/mount"))?;
+        check_trusted_path(Path::new("/usr/bin/umount"))?;
+        self.adopt_prewarmed_network_with(
+            Path::new("/run/netns"),
+            namespace,
+            id,
+            claim,
+            handoff,
+            0,
+            check_trusted_path,
+            run_mount_bind,
+            run_umount,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_prewarmed_network_with(
+        &self,
+        netns_root: &Path,
+        namespace: &Path,
+        id: &str,
+        claim: &Path,
+        handoff: &PrewarmedNetworkHandoff,
+        expected_uid: u32,
+        check_path: fn(&Path) -> Result<(), RuntimeError>,
+        mount_bind: fn(&Path, &Path) -> Result<(), RuntimeError>,
+        umount: fn(&Path) -> Result<(), RuntimeError>,
+    ) -> Result<(), RuntimeError> {
+        let timing_start = timing_log_enabled().then(Instant::now);
+        validate_id(id)?;
+        handoff.validate()?;
+        self.validate_network_id(id)?;
+        match fs::symlink_metadata(namespace) {
+            Ok(_) => return Err(RuntimeError::AlreadyClaimed),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        // Persist network-intent.json BEFORE mutating /run/netns/.
+        self.write_new_record(
+            &claim.join("network-intent.json"),
+            &ResourceMarker {
+                resource_id: id.to_owned(),
+            },
+        )?;
+        let source_path = netns_root.join(&handoff.source_netns);
+        check_path(&source_path)?;
+        verify_netns_handle(
+            &source_path,
+            expected_uid,
+            handoff.expected_inode,
+            handoff.expected_device,
+            "prewarmed network namespace handle",
+        )?;
+
+        let target_fd = open(
+            namespace,
+            OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o444),
+        )
+        .map_err(errno_to_io)?;
+        drop(target_fd);
+
+        if let Err(err) = mount_bind(&source_path, namespace) {
+            let _ = fs::remove_file(namespace);
+            return Err(err);
+        }
+
+        if let Err(err) = verify_netns_handle(
+            namespace,
+            expected_uid,
+            handoff.expected_inode,
+            handoff.expected_device,
+            "bound prewarmed network namespace mismatch",
+        ) {
+            rollback_adopted_netns(namespace, umount);
+            return Err(err);
+        }
+
+        if let Err(err) = (|| -> Result<(), RuntimeError> {
+            check_path(&source_path)?;
+            verify_netns_handle(
+                &source_path,
+                expected_uid,
+                handoff.expected_inode,
+                handoff.expected_device,
+                "prewarmed source network namespace changed before umount",
+            )?;
+            umount(&source_path)?;
+            fs::remove_file(&source_path)?;
+            Ok(())
+        })() {
+            rollback_adopted_netns(namespace, umount);
+            return Err(err);
+        }
+
+        let final_meta = verify_netns_handle(
+            namespace,
+            expected_uid,
+            handoff.expected_inode,
+            handoff.expected_device,
+            "adopted prewarmed network namespace changed",
+        )?;
+
+        let network = NetworkRecord {
+            resource_id: id.to_owned(),
+            namespace_inode: final_meta.ino(),
+            namespace_device: Some(final_meta.dev()),
+        };
+        self.write_new_record(&claim.join("network.json"), &network)?;
+        if let Some(start) = timing_start {
+            log_timing("netns_adopt", id, start.elapsed());
         }
         Ok(())
     }
@@ -1467,7 +1660,7 @@ impl Runtime {
         Ok(record)
     }
 
-    fn root_path(&self, id: &str) -> PathBuf {
+    pub(crate) fn root_path(&self, id: &str) -> PathBuf {
         self.config
             .chroot_base
             .join(self.firecracker_name())
@@ -1484,7 +1677,7 @@ impl Runtime {
             .expect("operator-provided executable name must be UTF-8")
     }
 
-    fn socket_path(&self, id: &str) -> PathBuf {
+    pub(crate) fn socket_path(&self, id: &str) -> PathBuf {
         self.root_path(id).join(API_SOCKET)
     }
 
@@ -1494,7 +1687,7 @@ impl Runtime {
         Ok(())
     }
 
-    fn api(
+    pub(crate) fn api(
         &self,
         id: &str,
         method: &str,
@@ -1760,6 +1953,65 @@ fn validate_id(id: &str) -> Result<(), RuntimeError> {
         return Err(RuntimeError::InvalidId);
     }
     Ok(())
+}
+
+fn verify_netns_handle(
+    path: &Path,
+    expected_uid: u32,
+    expected_inode: u64,
+    expected_device: u64,
+    message: &'static str,
+) -> Result<fs::Metadata, RuntimeError> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.is_file()
+        || meta.uid() != expected_uid
+        || meta.ino() != expected_inode
+        || meta.dev() != expected_device
+    {
+        return Err(RuntimeError::IdentityMismatch(message));
+    }
+    Ok(meta)
+}
+
+fn run_mount_bind(source: &Path, target: &Path) -> Result<(), RuntimeError> {
+    let out = Command::new("/usr/bin/mount")
+        .arg("--bind")
+        .arg(source)
+        .arg(target)
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(host_command_error("bind prewarmed namespace", &out.stderr));
+    }
+    Ok(())
+}
+
+fn run_umount(target: &Path) -> Result<(), RuntimeError> {
+    let out = Command::new("/usr/bin/umount")
+        .arg(target)
+        .env_clear()
+        .stdin(Stdio::null())
+        .output()?;
+    if !out.status.success() {
+        return Err(host_command_error(
+            "umount prewarmed namespace",
+            &out.stderr,
+        ));
+    }
+    Ok(())
+}
+
+fn rollback_adopted_netns(namespace: &Path, umount: fn(&Path) -> Result<(), RuntimeError>) {
+    let _ = umount(namespace);
+    let _ = fs::remove_file(namespace);
+}
+
+fn host_command_error(operation: &'static str, stderr: &[u8]) -> RuntimeError {
+    RuntimeError::HostCommand {
+        operation,
+        stderr: String::from_utf8_lossy(&stderr[..stderr.len().min(4096)]).into_owned(),
+    }
 }
 
 fn validate_namespace_id(namespace: &Path, id: &str) -> Result<(), RuntimeError> {
@@ -3263,6 +3515,225 @@ mod p3_cleanup_tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn prewarmed_network_handoff_validation_rejects_malformed_inputs() {
+        let valid = PrewarmedNetworkHandoff {
+            source_netns: "sp-prewarm-slot-01".into(),
+            expected_inode: 12345,
+            expected_device: 42,
+        };
+        assert!(valid.validate().is_ok());
+
+        for bad in [
+            PrewarmedNetworkHandoff {
+                source_netns: "other-slot-01".into(),
+                expected_inode: 12345,
+                expected_device: 42,
+            },
+            PrewarmedNetworkHandoff {
+                source_netns: "sp-prewarm-".into(),
+                expected_inode: 12345,
+                expected_device: 42,
+            },
+            PrewarmedNetworkHandoff {
+                source_netns: "sp-prewarm-../escape".into(),
+                expected_inode: 12345,
+                expected_device: 42,
+            },
+            PrewarmedNetworkHandoff {
+                source_netns: "sp-prewarm-a/b".into(),
+                expected_inode: 12345,
+                expected_device: 42,
+            },
+            PrewarmedNetworkHandoff {
+                source_netns: "sp-prewarm-a..b".into(),
+                expected_inode: 12345,
+                expected_device: 42,
+            },
+            PrewarmedNetworkHandoff {
+                source_netns: "sp-prewarm-bad_underscore".into(),
+                expected_inode: 12345,
+                expected_device: 42,
+            },
+            PrewarmedNetworkHandoff {
+                source_netns: "sp-prewarm-slot-01".into(),
+                expected_inode: 0,
+                expected_device: 42,
+            },
+        ] {
+            assert!(
+                bad.validate().is_err(),
+                "expected invalid handoff to be rejected: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "covers bad handoff, existing target, missing source, bound mismatch, and umount rollback"
+    )]
+    fn adopt_prewarmed_network_error_and_rollback_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let netns_root = dir.path().join("netns");
+        let claim = dir.path().join("claim");
+        fs::create_dir_all(&netns_root).unwrap();
+        fs::create_dir_all(&claim).unwrap();
+
+        let id = "vm-adopt-1";
+        let target_ns = netns_root.join(id);
+        let runtime = Runtime {
+            config: RuntimeConfig {
+                workcheckpoint_legacy_mmio: false,
+                workcheckpoint_kernel: None,
+                guest_instance_id: "guest-instance".into(),
+                console_policy: None,
+                host_slot: None,
+                jailer: PathBuf::from("/usr/bin/true"),
+                firecracker: PathBuf::from("/usr/bin/firecracker"),
+                chroot_base: dir.path().to_path_buf(),
+                kernel: PathBuf::new(),
+                rootfs: PathBuf::new(),
+                vm_uid: 10001,
+                vm_gid: 10001,
+                vcpu_count: 1,
+                memory_mib: 128,
+                host_resources: None,
+                private_netns: Some(target_ns.clone()),
+                access_token_hash: None,
+            },
+        };
+        let uid = rustix::process::geteuid().as_raw();
+        let allow_path = |_: &Path| Ok(());
+        let noop_ok = |_: &Path| Ok(());
+        let noop_bind = |_: &Path, _: &Path| Ok(());
+        let fail_umount = |_: &Path| -> Result<(), RuntimeError> {
+            Err(RuntimeError::HostCommand {
+                operation: "umount prewarmed namespace",
+                stderr: "injected umount failure".into(),
+            })
+        };
+
+        // 1. Bad handoff rejected before network-intent.json.
+        let bad_handoff = PrewarmedNetworkHandoff {
+            source_netns: "bad-prefix".into(),
+            expected_inode: 1,
+            expected_device: 1,
+        };
+        assert!(
+            runtime
+                .adopt_prewarmed_network(id, &claim, &bad_handoff)
+                .is_err()
+        );
+        assert!(!claim.join("network-intent.json").exists());
+
+        // 2. Already-existing target netns returns AlreadyClaimed.
+        fs::write(&target_ns, b"existing").unwrap();
+        let valid_handoff = PrewarmedNetworkHandoff {
+            source_netns: "sp-prewarm-slot-1".into(),
+            expected_inode: 1,
+            expected_device: 1,
+        };
+        assert!(matches!(
+            runtime.adopt_prewarmed_network_with(
+                &netns_root,
+                &target_ns,
+                id,
+                &claim,
+                &valid_handoff,
+                uid,
+                allow_path,
+                noop_bind,
+                noop_ok,
+            ),
+            Err(RuntimeError::AlreadyClaimed)
+        ));
+        fs::remove_file(&target_ns).unwrap();
+
+        // 3. Missing source netns fails after persisting network-intent.json, without creating target.
+        let claim_missing = dir.path().join("claim-missing");
+        fs::create_dir_all(&claim_missing).unwrap();
+        assert!(
+            runtime
+                .adopt_prewarmed_network_with(
+                    &netns_root,
+                    &target_ns,
+                    id,
+                    &claim_missing,
+                    &valid_handoff,
+                    uid,
+                    allow_path,
+                    noop_bind,
+                    noop_ok,
+                )
+                .is_err()
+        );
+        assert!(claim_missing.join("network-intent.json").exists());
+        assert!(!target_ns.exists());
+
+        // 4. Bound inode mismatch triggers rollback of target_ns and writes no network.json.
+        let source_ns = netns_root.join("sp-prewarm-slot-1");
+        fs::write(&source_ns, b"ns").unwrap();
+        let source_meta = fs::symlink_metadata(&source_ns).unwrap();
+        let handoff = PrewarmedNetworkHandoff {
+            source_netns: "sp-prewarm-slot-1".into(),
+            expected_inode: source_meta.ino(),
+            expected_device: source_meta.dev(),
+        };
+        let claim_mismatch = dir.path().join("claim-mismatch");
+        fs::create_dir_all(&claim_mismatch).unwrap();
+        assert!(matches!(
+            runtime.adopt_prewarmed_network_with(
+                &netns_root,
+                &target_ns,
+                id,
+                &claim_mismatch,
+                &handoff,
+                uid,
+                allow_path,
+                noop_bind,
+                noop_ok,
+            ),
+            Err(RuntimeError::IdentityMismatch(
+                "bound prewarmed network namespace mismatch"
+            ))
+        ));
+        assert!(!target_ns.exists(), "rollback must unlink target_ns");
+        assert!(!claim_mismatch.join("network.json").exists());
+
+        // 5. Failing umount(source_path) rolls back target_ns and writes no network.json.
+        // Simulate bind mounting by cloning source inode onto target_ns via hard link.
+        let link_bind = |src: &Path, dst: &Path| -> Result<(), RuntimeError> {
+            fs::remove_file(dst)?;
+            fs::hard_link(src, dst)?;
+            Ok(())
+        };
+        let claim_umount = dir.path().join("claim-umount");
+        fs::create_dir_all(&claim_umount).unwrap();
+        assert!(matches!(
+            runtime.adopt_prewarmed_network_with(
+                &netns_root,
+                &target_ns,
+                id,
+                &claim_umount,
+                &handoff,
+                uid,
+                allow_path,
+                link_bind,
+                fail_umount,
+            ),
+            Err(RuntimeError::HostCommand {
+                operation: "umount prewarmed namespace",
+                ..
+            })
+        ));
+        assert!(
+            !target_ns.exists(),
+            "rollback must unlink target_ns on umount failure"
+        );
+        assert!(!claim_umount.join("network.json").exists());
     }
 }
 

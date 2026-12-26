@@ -35,7 +35,7 @@ fn wire(networked: bool) -> Value {
         "drives":[{"drive_id":"rootfs","partuuid":null,"is_root_device":true,
             "cache_type":"Unsafe","is_read_only":false,"path_on_host":"/rootfs.ext4",
             "rate_limiter":null,"io_engine":"Sync","socket":null}],
-        "entropy":null,"logger":null,
+        "entropy":{"rate_limiter":null},"logger":null,
         "machine-config":{"vcpu_count":2,"mem_size_mib":768,"smt":false,
             "track_dirty_pages":false,"huge_pages":"None"},
         "memory-hotplug":null,"metrics":null,
@@ -278,6 +278,14 @@ fn unsupported_extra_devices_unknown_fields_and_duplicate_keys_are_refused() {
             "accepted extra field at {pointer}"
         );
     }
+    let mut changed = wire(true);
+    changed["entropy"] = Value::Null;
+    assert!(check(&config, &changed).is_err(), "accepted null entropy");
+    changed["entropy"] = json!({"rate_limiter": null, "extra": 1});
+    assert!(
+        check(&config, &changed).is_err(),
+        "accepted extra entropy field"
+    );
     let mut changed = wire(true);
     changed["pmem"] = json!([null]);
     assert!(check(&config, &changed).is_err());

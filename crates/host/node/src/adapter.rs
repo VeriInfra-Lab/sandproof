@@ -71,8 +71,19 @@ impl NodeHost {
         physical_storage: PhysicalProfileLease,
         relay_executable: std::path::PathBuf,
     ) -> Self {
+        Self::from_shared_worker(Arc::new(worker), physical_storage, relay_executable)
+    }
+
+    /// Construct from a shared `Arc<LinuxWorker>` so callers (e.g. background
+    /// prewarm replenishers) can share the same worker instance.
+    #[must_use]
+    pub fn from_shared_worker(
+        worker: Arc<LinuxWorker>,
+        physical_storage: PhysicalProfileLease,
+        relay_executable: std::path::PathBuf,
+    ) -> Self {
         Self {
-            worker: Arc::new(worker),
+            worker,
             physical_storage: Arc::new(physical_storage),
             relay_executable,
             host_epoch_source: None,

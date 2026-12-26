@@ -29,6 +29,20 @@ fn query_lock_error(stage: DiagnosticStage) -> PortError {
     PortError::OutcomeUnknown
 }
 
+fn timing_log_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED
+        .get_or_init(|| std::env::var_os("SANDPROOF_TIMING_LOG").is_some_and(|value| value == "1"))
+}
+
+fn log_timing(op: &str, started: Option<Instant>, ok: bool) {
+    if let Some(started) = started {
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        let status = if ok { "ok" } else { "err" };
+        eprintln!("[sandproof-timing] op={op} status={status} elapsed_ms={elapsed_ms:.3}");
+    }
+}
+
 impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority, H, T> {
     /// Run one lifecycle background round and report whether any pending
     /// lifecycle operations remain to be reconciled.
@@ -85,19 +99,36 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         owner: &str,
         request: &PublicCreateRequest,
     ) -> Result<PublicAcceptance, PortError> {
-        let owner = tenant_id(owner)?;
-        let intent = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_public_create(&owner, request, (&self.config).into(), || self.now())?;
-        self.wake_lifecycle();
-        Ok(acceptance(intent))
+        let started = timing_log_enabled().then(Instant::now);
+        let result = (|| {
+            let owner = tenant_id(owner)?;
+            let intent = self
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_public_create(&owner, request, (&self.config).into(), || self.now())?;
+            self.wake_lifecycle();
+            Ok(acceptance(intent))
+        })();
+        log_timing("create_lifecycle", started, result.is_ok());
+        result
     }
 
     /// # Errors
     /// A new stale version rejects; a matching full replay returns its original acceptance.
     pub fn unload_lifecycle(
+        &self,
+        owner: &str,
+        session: &SessionId,
+        request: &PublicUnloadRequest,
+    ) -> Result<PublicAcceptance, PortError> {
+        let started = timing_log_enabled().then(Instant::now);
+        let result = self.unload_lifecycle_inner(owner, session, request);
+        log_timing("unload_lifecycle", started, result.is_ok());
+        result
+    }
+
+    fn unload_lifecycle_inner(
         &self,
         owner: &str,
         session: &SessionId,
@@ -177,7 +208,7 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
                         UnloadRetryDecision::SleepAndRetry => {
                             // Wake reconciliation immediately and wait boundedly for state progress.
                             self.wake_lifecycle();
-                            std::thread::sleep(self.config.poll_interval.min(left));
+                            self.poll_pause(deadline);
                             if Instant::now() >= deadline {
                                 return Err(error);
                             }
@@ -273,14 +304,19 @@ impl<H: HostPort, T: TemplateProvider> CenterApplication<SharedBusinessAuthority
         session: &SessionId,
         request: &PublicResumeRequest,
     ) -> Result<PublicAcceptance, PortError> {
-        let owner = tenant_id(owner)?;
-        let intent = self
-            .authority
-            .lock()
-            .map_err(|_| PortError::OutcomeUnknown)?
-            .accept_public_resume(&owner, session, request, || self.now())?;
-        self.wake_lifecycle();
-        Ok(acceptance(intent))
+        let started = timing_log_enabled().then(Instant::now);
+        let result = (|| {
+            let owner = tenant_id(owner)?;
+            let intent = self
+                .authority
+                .lock()
+                .map_err(|_| PortError::OutcomeUnknown)?
+                .accept_public_resume(&owner, session, request, || self.now())?;
+            self.wake_lifecycle();
+            Ok(acceptance(intent))
+        })();
+        log_timing("resume_lifecycle", started, result.is_ok());
+        result
     }
 
     /// # Errors

@@ -45,6 +45,7 @@ DEFAULT_UID_BASE = 3200000
 DEFAULT_CENTER_UID = 64001
 DEFAULT_REDIS_UID = 64002
 DEFAULT_REDIS_OPERATION_TIMEOUT_MS = 5000
+MAX_PREWARM_POOL_SIZE = 32
 MIB = 1024 * 1024
 GIB = 1024 * 1024 * 1024
 
@@ -124,6 +125,8 @@ HOST_NATIVE_KEYS = frozenset(
         "vcpu_count",
         "memory_mib",
         "enable_memory_diff",
+        "template_snapshot_dir",
+        "prewarm_pool_size",
         "host_resources",
         "file_policy_digest",
         "max_active_global",
@@ -1269,6 +1272,9 @@ def build_host_config(
     public_ipv4_enabled: bool = False,
     template_user: str = "root",
     template_workdir: str = "/root",
+    template_snapshot_dir: Path | None = None,
+    prewarm_pool_size: int | None = None,
+    enable_memory_diff: bool | None = None,
 ) -> dict[str, Any]:
     """Generate a complete ``host.json`` matching ``crates/host/server/src/linux/host_entry/configuration.rs``."""
     if max_active <= 0:
@@ -1282,6 +1288,27 @@ def build_host_config(
         raise ValueError(f"vcpu_count must be positive, got {vcpu_count}")
     if memory_mib < 128:
         raise ValueError(f"memory_mib must be >= 128, got {memory_mib}")
+    if template_snapshot_dir is not None:
+        snapshot_dir_path = Path(template_snapshot_dir)
+        if not snapshot_dir_path.is_absolute():
+            raise ValueError(f"template_snapshot_dir must be absolute, got {snapshot_dir_path}")
+        effective_enable_diff: bool | None = (
+            True if enable_memory_diff is None else bool(enable_memory_diff)
+        )
+        raw_prewarm = 2 if prewarm_pool_size is None else prewarm_pool_size
+    else:
+        snapshot_dir_path = None
+        effective_enable_diff = (
+            None if enable_memory_diff is None else bool(enable_memory_diff)
+        )
+        raw_prewarm = 0 if prewarm_pool_size is None else prewarm_pool_size
+    if isinstance(raw_prewarm, bool) or not isinstance(raw_prewarm, int):
+        raise ValueError(f"prewarm_pool_size must be an integer, got {raw_prewarm!r}")
+    effective_prewarm = int(raw_prewarm)
+    if effective_prewarm < 0 or effective_prewarm > MAX_PREWARM_POOL_SIZE:
+        raise ValueError(
+            f"prewarm_pool_size must be in 0..={MAX_PREWARM_POOL_SIZE}, got {effective_prewarm}"
+        )
 
     host_root = state_dir / "host"
     host_control = host_root / "control"
@@ -1625,6 +1652,12 @@ def build_host_config(
             },
         },
     }
+    if snapshot_dir_path is not None:
+        config["native"]["template_snapshot_dir"] = str(snapshot_dir_path)
+    if effective_enable_diff is not None:
+        config["native"]["enable_memory_diff"] = effective_enable_diff
+    if prewarm_pool_size is not None or effective_prewarm > 0:
+        config["native"]["prewarm_pool_size"] = effective_prewarm
     validate_host_config(config)
     return config
 
@@ -1710,7 +1743,7 @@ def build_center_config(
         "max_lifetime_secs": native["max_lifetime_secs"],
         "startup_timeout_secs": native["startup_timeout_secs"],
         "reply_timeout_ms": 25000,
-        "poll_interval_ms": 100,
+        "poll_interval_ms": 20,
         "expiry_scan_ms": native["expiry_scan_seconds"] * 1000,
         "node_observation": {
             "health_window_ms": native["expiry_scan_seconds"] * 1000 + 5000,
@@ -1858,6 +1891,21 @@ def validate_host_config(config: dict[str, Any]) -> None:
 
     if native["default_timeout_secs"] != 300:
         raise OpsError("host.json native.default_timeout_secs must be 300")
+    if "template_snapshot_dir" in native and native["template_snapshot_dir"] is not None:
+        snap_dir = native["template_snapshot_dir"]
+        if not isinstance(snap_dir, str) or not Path(snap_dir).is_absolute():
+            raise OpsError("host.json native.template_snapshot_dir must be an absolute path")
+    if "prewarm_pool_size" in native:
+        pool_size = native["prewarm_pool_size"]
+        if (
+            isinstance(pool_size, bool)
+            or not isinstance(pool_size, int)
+            or pool_size < 0
+            or pool_size > MAX_PREWARM_POOL_SIZE
+        ):
+            raise OpsError(
+                f"host.json native.prewarm_pool_size must be an integer in 0..={MAX_PREWARM_POOL_SIZE}"
+            )
     if native["uid_base"] != native["bounded_host"]["uid_base"]:
         raise OpsError("host.json native.uid_base must match bounded_host.uid_base")
     if native["bounded_host"].get("console_policy") != "discard":
@@ -2197,6 +2245,10 @@ def init_deployment(
     openssl_bin: str = "openssl",
     template_user: str = "root",
     template_workdir: str = "/root",
+    template_snapshot_dir: Path | None = None,
+    prewarm_pool_size: int | None = None,
+    enable_memory_diff: bool | None = None,
+    prewarm_template: bool | None = None,
 ) -> dict[str, Any]:
     """Initialize a private VeriNest local deployment directory, mTLS certs, staged assets, and configs."""
     root = Path(state_dir).resolve(strict=False)
@@ -2353,6 +2405,18 @@ def init_deployment(
     deployment_id = f"vn-{secrets.token_hex(8)}"
     center_id = "center-local"
 
+    effective_prewarm_template = (
+        (template_snapshot_dir is not None) if prewarm_template is None else bool(prewarm_template)
+    )
+    resolved_snapshot_dir: Path | None = template_snapshot_dir
+    if effective_prewarm_template and resolved_snapshot_dir is None:
+        resolved_snapshot_dir = root / "host" / "template-snapshot"
+    if resolved_snapshot_dir is not None:
+        resolved_snapshot_dir = Path(resolved_snapshot_dir).resolve(strict=False)
+        resolved_snapshot_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(resolved_snapshot_dir, 0o700)
+        _maybe_chown(resolved_snapshot_dir, 0, 0)
+
     host_cfg = build_host_config(
         state_dir=root,
         capture_layout_parent=alias.alias_path,
@@ -2376,6 +2440,9 @@ def init_deployment(
         project_id=project_id,
         template_user=template_user,
         template_workdir=template_workdir,
+        template_snapshot_dir=resolved_snapshot_dir,
+        prewarm_pool_size=prewarm_pool_size,
+        enable_memory_diff=enable_memory_diff,
     )
     center_cfg = build_center_config(
         state_dir=root,
@@ -2432,6 +2499,7 @@ def init_deployment(
             firecracker_name=fc_path.name,
         ).to_dict(),
         "tls": tls_bundle.to_dict(),
+        "prewarm_template": effective_prewarm_template,
         "initialized_services": False,
     }
     _write_private_bytes(meta_path, json.dumps(metadata, indent=2).encode("utf-8"))
@@ -2577,6 +2645,41 @@ def _ensure_cgroup_parent_delegated(cg_path: Path) -> None:
         subtree.write_text(" ".join(f"+{c}" for c in missing), encoding="utf-8")
 
 
+def _is_valid_sealed_template_snapshot(snap_dir: Path, host_cfg: dict[str, Any]) -> bool:
+    """Verify ``template-manifest.json`` and sealed snapshot files before skipping ``prewarm-template``."""
+    manifest_path = snap_dir / "template-manifest.json"
+    if not manifest_path.is_file():
+        return False
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(manifest, dict):
+        return False
+    version = manifest.get("version")
+    vcpu_count = manifest.get("vcpu_count")
+    memory_mib = manifest.get("memory_mib")
+    native = host_cfg.get("native", {})
+    if (
+        isinstance(version, bool)
+        or version != 1
+        or manifest.get("tenant_free_sealed") is not True
+        or isinstance(vcpu_count, bool)
+        or vcpu_count != native.get("vcpu_count")
+        or isinstance(memory_mib, bool)
+        or memory_mib != native.get("memory_mib")
+    ):
+        return False
+    for filename in ("base-state.bin", "base-mem.bin", "base-rootfs.ext4"):
+        bundle_file = snap_dir / filename
+        try:
+            if not bundle_file.is_file() or bundle_file.stat().st_size <= 0:
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def up_deployment(
     state_dir: str | Path,
     *,
@@ -2586,18 +2689,27 @@ def up_deployment(
     center_bin: str | None = None,
     host_bin: str | None = None,
     redis_bin: str | None = None,
+    prewarm_template: bool | None = None,
 ) -> dict[str, Any]:
     """Start local Redis, ``sandproof-host``, and ``sandproof-center`` and wait for readiness."""
     root = Path(state_dir).resolve(strict=False)
     meta_path = root / "run" / "deployment.json"
     if not meta_path.is_file():
         if auto_init or init_kwargs:
-            init_deployment(root, **(init_kwargs or {}))
+            effective_init_kwargs = dict(init_kwargs or {})
+            if prewarm_template is not None and "prewarm_template" not in effective_init_kwargs:
+                effective_init_kwargs["prewarm_template"] = prewarm_template
+            init_deployment(root, **effective_init_kwargs)
         else:
             raise OpsError(
                 f"deployment not initialized in {root}; run `verinest init` or pass --auto-init"
             )
     meta = _load_deployment_meta(root)
+    effective_prewarm_template = (
+        bool(meta.get("prewarm_template", False))
+        if prewarm_template is None
+        else bool(prewarm_template)
+    )
 
     resolved_redis = redis_bin or shutil.which("redis-server")
     resolved_host = host_bin or shutil.which("sandproof-host")
@@ -2697,14 +2809,16 @@ def up_deployment(
         started_procs.append((role, proc))
         return proc
 
-    def _run_step(cmd: list[str], *, role: str) -> subprocess.CompletedProcess[str]:
+    def _run_step(
+        cmd: list[str], *, role: str, timeout: float = 30.0
+    ) -> subprocess.CompletedProcess[str]:
         try:
             return subprocess.run(
                 cmd,
                 check=True,
                 capture_output=True,
                 text=True,
-                timeout=30,
+                timeout=timeout,
                 **_priv_kwargs(role),
             )
         except subprocess.CalledProcessError as exc:
@@ -2734,6 +2848,20 @@ def up_deployment(
                 [str(exec_host), "initialize", "--config", str(host_cfg_path)],
                 role="host",
             )
+
+        if effective_prewarm_template:
+            snap_dir_raw = host_cfg["native"].get("template_snapshot_dir")
+            if not snap_dir_raw:
+                raise OpsError(
+                    "prewarm_template=True requires native.template_snapshot_dir in host.json"
+                )
+            snap_dir = Path(snap_dir_raw)
+            if not _is_valid_sealed_template_snapshot(snap_dir, host_cfg):
+                _run_step(
+                    [str(exec_host), "prewarm-template", "--config", str(host_cfg_path)],
+                    role="host",
+                    timeout=75.0,
+                )
 
         # 2. Start Redis as unprivileged redis_uid (umask 0o077) and wait for AUTH+PING
         _spawn("redis", [str(exec_redis), str(redis_conf_path)])

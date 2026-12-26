@@ -26,8 +26,9 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command as Process, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 type NodeResult<T> = Result<T, Box<dyn Error>>;
 mod branch_control;
@@ -57,6 +58,13 @@ mod inventory;
 mod material_retirement;
 mod observation;
 mod original_continue;
+pub mod prewarm_pool;
+pub use prewarm_pool::{
+    ClaimedPrewarmShell, MAX_PREWARM_POOL_SIZE, PREWARM_PREFIX, PrewarmClaimDecision, PrewarmPool,
+    PrewarmPoolSnapshot, PrewarmReplenishDecision, PrewarmSlotState, PrewarmStartupAction,
+    TemplateCreateEligibility, decide_prewarm_claim, decide_prewarm_replenish,
+    decide_prewarm_startup_action, decide_template_fast_create_eligibility,
+};
 mod readonly;
 mod recovery;
 mod restore;
@@ -148,6 +156,17 @@ pub struct NodeConfig {
     /// via XFS `ioctl_ficlone` + Firecracker `/snapshot/load`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template_snapshot_dir: Option<PathBuf>,
+    /// Target number of fresh-empty prewarmed network shells (`0` disables prewarm pool).
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub prewarm_pool_size: u32,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if requires &T signature"
+)]
+fn is_zero_u32(value: &u32) -> bool {
+    *value == 0
 }
 
 impl NodeConfig {
@@ -183,6 +202,9 @@ impl NodeConfig {
             .is_some_and(|dir| !dir.is_absolute())
         {
             return Err("template_snapshot_dir must be an absolute path".into());
+        }
+        if self.prewarm_pool_size > MAX_PREWARM_POOL_SIZE {
+            return Err("prewarm_pool_size exceeds MAX_PREWARM_POOL_SIZE".into());
         }
         if self.bounded_host.physical_storage.is_none()
             || self.bounded_host.console_policy
@@ -400,6 +422,45 @@ pub struct LinuxWorker {
     config: NodeConfig,
     host_lease: host_lease::HostLease,
     validated_artifacts: Mutex<BTreeMap<PathBuf, ArtifactStamp>>,
+    prewarm_pool: prewarm_pool::PrewarmPool,
+    cached_image_digests: Mutex<Option<CachedImageDigests>>,
+    seal_seq: AtomicU64,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct ImageFileStamp {
+    path: PathBuf,
+    device: u64,
+    inode: u64,
+    size: u64,
+    modified: (i64, i64),
+    changed: (i64, i64),
+}
+
+impl ImageFileStamp {
+    fn read(path: &Path) -> NodeResult<Self> {
+        check_trusted_path(path)?;
+        let metadata = fs::symlink_metadata(path)?;
+        if !metadata.is_file() {
+            return Err("expected regular image file".into());
+        }
+        Ok(Self {
+            path: path.to_path_buf(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            size: metadata.len(),
+            modified: (metadata.mtime(), metadata.mtime_nsec()),
+            changed: (metadata.ctime(), metadata.ctime_nsec()),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct CachedImageDigests {
+    kernel_stamp: ImageFileStamp,
+    kernel_sha256: String,
+    rootfs_stamp: ImageFileStamp,
+    rootfs_sha256: String,
 }
 
 #[derive(PartialEq, Eq)]
@@ -556,13 +617,170 @@ impl LinuxWorker {
                 return Err("node state subdirectory must be root-only".into());
             }
         }
+        let host_boot_id = prewarm_pool::read_host_boot_id()?;
+        let pool_epoch = generate_pool_epoch();
+        let prewarm_pool = prewarm_pool::PrewarmPool::new(
+            config.namespace.clone(),
+            config.chroot_base.clone(),
+            config.prewarm_pool_size,
+            MAX_PREWARM_POOL_SIZE,
+            pool_epoch,
+            host_boot_id,
+        );
         let worker = Self {
             config,
             host_lease,
             validated_artifacts: Mutex::new(BTreeMap::new()),
+            prewarm_pool,
+            cached_image_digests: Mutex::new(None),
+            seal_seq: AtomicU64::new(0),
         };
         worker.initialize_host_slots()?;
         Ok(worker)
+    }
+
+    /// Snapshot of the prewarmed network shell pool state.
+    #[must_use]
+    pub fn prewarm_snapshot(&self) -> PrewarmPoolSnapshot {
+        self.prewarm_pool.snapshot()
+    }
+
+    /// Provision one fresh-empty prewarmed network shell.
+    ///
+    /// # Errors
+    /// Returns an error if prewarm shell creation or metadata persistence fails.
+    pub fn create_fresh_prewarm_shell(&self) -> NodeResult<()> {
+        self.prewarm_pool.create_fresh_prewarm_shell()
+    }
+
+    /// Trim one excess ready prewarm shell, returning `Ok(true)` if removed.
+    ///
+    /// # Errors
+    /// Fails closed if the candidate shell was bound to a tenant or cannot be removed.
+    pub fn trim_excess_prewarm_shell(&self) -> NodeResult<bool> {
+        self.prewarm_pool.trim_excess_prewarm_shell()
+    }
+
+    /// Reclaim all unbound `sp-prewarm-<ns>-*` network namespaces and directories.
+    ///
+    /// # Errors
+    /// Fails closed if any prewarm-prefixed resource is ambiguous or tenant-bound.
+    pub fn reclaim_unbound_prewarm_shells(
+        &self,
+        active_bound_names: &BTreeSet<String>,
+        active_bound_netns_ids: &BTreeSet<(u64, u64)>,
+    ) -> NodeResult<u32> {
+        self.prewarm_pool
+            .reclaim_unbound_prewarm_shells(active_bound_names, active_bound_netns_ids)
+    }
+
+    /// Graceful shutdown reclamation for idle `ReadyFresh` prewarm shells.
+    ///
+    /// # Errors
+    /// Fails closed if any tracked entry is tenant-bound, corrupted, or cannot
+    /// be cleanly deleted.
+    pub fn reclaim_idle_ready_shells_on_shutdown(&self) -> NodeResult<u32> {
+        self.prewarm_pool.reclaim_idle_ready_shells_on_shutdown()
+    }
+
+    /// Register a synchronous wakeup callback invoked after a prewarm shell is claimed.
+    pub fn set_prewarm_wakeup(&self, wake: std::sync::Arc<dyn Fn() + Send + Sync>) {
+        self.prewarm_pool.set_prewarm_wakeup(wake);
+    }
+
+    /// Count remaining free execution slots (`HostSlotId` positions not in
+    /// `Occupied` or `Releasing`). Fails closed to `0` if inventory cannot be read.
+    #[must_use]
+    pub fn free_execution_slots(&self) -> u32 {
+        let Ok(rows) = self.host_slot_inventory() else {
+            return 0;
+        };
+        let in_use = rows
+            .iter()
+            .filter(|(_, phase)| *phase != core::maintenance::slots::HostSlotPhase::Free)
+            .count();
+        let max_slots = self.config.bounded_host.maintenance.max_host_slots;
+        let in_use_u64 = u64::try_from(in_use).unwrap_or(u64::MAX);
+        let free = max_slots.saturating_sub(in_use_u64);
+        u32::try_from(free).unwrap_or(u32::MAX)
+    }
+
+    /// Boot an un-initialized base VM and seal it into a Base Template Snapshot bundle.
+    ///
+    /// # Errors
+    /// Returns an error if runtime construction or sealing fails.
+    pub fn seal_base_template_snapshot(
+        &self,
+        output_dir: &Path,
+        timeout: Duration,
+    ) -> NodeResult<sandbox_runtime::TemplateSnapshotManifest> {
+        let seq = self.seal_seq.fetch_add(1, Ordering::Relaxed);
+        let seal_id = format!("sp-seal-{}-{seq}", self.config.namespace);
+        let console_policy = self
+            .config
+            .bounded_host
+            .console_policy
+            .map(|policy| match policy {
+                sandproof_controller_service::ConsolePolicy::Discard => {
+                    sandbox_runtime::ConsolePolicy::Discard
+                }
+            });
+        let runtime_config = RuntimeConfig {
+            guest_instance_id: sandbox_runtime::TEMPLATE_SEAL_INSTANCE_ID.to_owned(),
+            workcheckpoint_legacy_mmio: false,
+            workcheckpoint_kernel: None,
+            console_policy,
+            host_slot: None,
+            jailer: self.config.jailer.clone(),
+            firecracker: self.config.firecracker.clone(),
+            chroot_base: self.config.chroot_base.clone(),
+            kernel: self.config.kernel.clone(),
+            rootfs: self.config.rootfs.clone(),
+            vm_uid: self.config.bounded_host.uid_base,
+            vm_gid: self.config.bounded_host.uid_base,
+            vcpu_count: self.config.vcpu_count,
+            memory_mib: self.config.memory_mib,
+            host_resources: self.config.host_resources.clone(),
+            private_netns: Some(PathBuf::from(format!("/run/netns/{seal_id}"))),
+            access_token_hash: Some(sandbox_runtime::TEMPLATE_SEAL_ZERO_HASH.to_owned()),
+        };
+        let runtime = Runtime::new(runtime_config)?;
+        Ok(runtime.seal_base_template_snapshot(&seal_id, output_dir, timeout)?)
+    }
+
+    pub(super) fn image_sha256_digests(&self) -> NodeResult<(String, String)> {
+        let kernel_stamp = ImageFileStamp::read(&self.config.kernel)?;
+        let rootfs_stamp = ImageFileStamp::read(&self.config.rootfs)?;
+        {
+            let guard = self
+                .cached_image_digests
+                .lock()
+                .map_err(|_| "image digest cache lock poisoned")?;
+            if let Some(cached) = guard.as_ref()
+                && cached.kernel_stamp == kernel_stamp
+                && cached.rootfs_stamp == rootfs_stamp
+            {
+                return Ok((cached.kernel_sha256.clone(), cached.rootfs_sha256.clone()));
+            }
+        }
+        let kernel_sha256 = artifact_file_digest(File::open(&self.config.kernel)?)?;
+        let rootfs_sha256 = artifact_file_digest(File::open(&self.config.rootfs)?)?;
+        if ImageFileStamp::read(&self.config.kernel)? != kernel_stamp
+            || ImageFileStamp::read(&self.config.rootfs)? != rootfs_stamp
+        {
+            return Err("kernel or rootfs changed while hashing".into());
+        }
+        let mut guard = self
+            .cached_image_digests
+            .lock()
+            .map_err(|_| "image digest cache lock poisoned")?;
+        *guard = Some(CachedImageDigests {
+            kernel_stamp,
+            kernel_sha256: kernel_sha256.clone(),
+            rootfs_stamp,
+            rootfs_sha256: rootfs_sha256.clone(),
+        });
+        Ok((kernel_sha256, rootfs_sha256))
     }
 
     pub(crate) fn host_bootstrap_inputs(&self) -> crate::host_epoch::Inputs<'_> {
@@ -668,6 +886,34 @@ fn require_absent(path: &Path) -> NodeResult<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Ok(_) => Err("host resource still exists after cleanup".into()),
         Err(error) => Err(error.into()),
+    }
+}
+
+fn generate_pool_epoch() -> u64 {
+    if let Ok(mut file) = File::open("/dev/urandom") {
+        let mut bytes = [0_u8; 8];
+        for _ in 0..2 {
+            if file.read_exact(&mut bytes).is_ok() {
+                let value = u64::from_le_bytes(bytes);
+                if value != 0 {
+                    return value;
+                }
+            }
+        }
+    }
+    let pid = u32::try_from(rustix::process::getpid().as_raw_nonzero().get()).unwrap_or(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1_u64, |duration| {
+            u64::try_from(duration.as_nanos())
+                .unwrap_or(u64::MAX)
+                .max(1)
+        });
+    let mixed = (u64::from(pid) << 32) ^ nanos;
+    if mixed == 0 {
+        (u64::from(pid) << 32) | 1
+    } else {
+        mixed
     }
 }
 
@@ -951,6 +1197,7 @@ mod tests {
             retained_hot_fanout_templates: Vec::new(),
             enable_memory_diff: false,
             template_snapshot_dir: None,
+            prewarm_pool_size: 0,
         }
     }
 
@@ -985,6 +1232,14 @@ mod tests {
         config.template_snapshot_dir = Some(std::path::PathBuf::from("relative/template-snap"));
         let err = config.validate_deployment().unwrap_err();
         assert!(err.to_string().contains("absolute"));
+
+        config.template_snapshot_dir = None;
+        config.prewarm_pool_size = super::MAX_PREWARM_POOL_SIZE;
+        assert!(config.validate_deployment().is_ok());
+
+        config.prewarm_pool_size = super::MAX_PREWARM_POOL_SIZE + 1;
+        let err = config.validate_deployment().unwrap_err();
+        assert!(err.to_string().contains("MAX_PREWARM_POOL_SIZE"));
     }
 }
 

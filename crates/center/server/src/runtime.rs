@@ -330,7 +330,7 @@ enum RoundOutcome {
     Timer,
 }
 
-const FAST_RECONCILE_INTERVAL: Duration = Duration::from_millis(75);
+const FAST_RECONCILE_INTERVAL: Duration = Duration::from_millis(15);
 const FAST_RECONCILE_WINDOW: Duration = Duration::from_secs(15);
 
 fn should_refresh_observation(

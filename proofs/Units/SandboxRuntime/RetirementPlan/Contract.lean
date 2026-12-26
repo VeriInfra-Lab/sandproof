@@ -183,4 +183,17 @@ def CheckedU64FromUsizeBounds : Prop :=
       out.val = len.val ∧
       out.val ≤ Std.U64.max
 
+/-- Base template snapshot artifacts (`base-state.bin`, `base-mem.bin`, `base-rootfs.ext4`,
+`template-manifest.json`) are never permitted to be retired, and retirement is allowed iff
+the artifact is not a base template artifact and closure retirement checks pass. -/
+@[qedup.spec id := "base_template_never_retired", root := "sandbox_runtime::snapshot_store::material_retirement::allow_artifact_retirement"]
+def BaseTemplateNeverRetired : Prop :=
+  ∀ (is_base_template_artifact closure_retirement_ok : Bool),
+    (Extracted.SandboxRuntime.snapshot_store.material_retirement.allow_artifact_retirement
+        is_base_template_artifact closure_retirement_ok = ok true ↔
+      (is_base_template_artifact = false ∧ closure_retirement_ok = true)) ∧
+    (is_base_template_artifact = true →
+      Extracted.SandboxRuntime.snapshot_store.material_retirement.allow_artifact_retirement
+        is_base_template_artifact closure_retirement_ok = ok false)
+
 end Proofs.Units.SandboxRuntime.RetirementPlan

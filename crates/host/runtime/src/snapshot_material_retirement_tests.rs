@@ -281,3 +281,63 @@ fn absent_output_plan_rejects_new_directory_or_file_instead_of_adopting_it() {
     drop(stage);
     assert!(fixture.stage().exists());
 }
+
+#[test]
+fn allow_artifact_retirement_and_base_template_name_checks() {
+    assert!(!allow_artifact_retirement(false, false));
+    assert!(allow_artifact_retirement(false, true));
+    assert!(!allow_artifact_retirement(true, false));
+    assert!(!allow_artifact_retirement(true, true));
+
+    for name in [
+        "base-state.bin",
+        "base-mem.bin",
+        "base-rootfs.ext4",
+        "template-manifest.json",
+        "/var/lib/sandproof/templates/py/base-state.bin",
+        "sub/template-manifest.json",
+    ] {
+        assert!(
+            is_base_template_artifact_name(name),
+            "expected {name} to be recognized as base template artifact"
+        );
+    }
+    for name in ["state.bin", "memory.bin", "disk-0.img", "manifest.json", ""] {
+        assert!(
+            !is_base_template_artifact_name(name),
+            "unexpected base template artifact match for {name}"
+        );
+    }
+}
+
+#[test]
+fn verify_and_retire_reject_base_template_artifacts() {
+    for artifact in BASE_TEMPLATE_ARTIFACTS {
+        let fixture = Fixture::new();
+        let plan = fixture.store.capture_retirement_plan(fixture.key).unwrap();
+        Fixture::write(&fixture.stage().join(artifact), b"protected");
+        let err = fixture.store.verify_capture_retirement(&plan).unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::IdentityMismatch("base template artifact cannot be retired")
+        ));
+        let err = fixture.store.retire_capture_material(&plan).unwrap_err();
+        assert!(matches!(
+            err,
+            RuntimeError::IdentityMismatch("base template artifact cannot be retired")
+        ));
+        assert!(fixture.stage().join(artifact).exists());
+    }
+
+    let fixture = Fixture::new();
+    let plan = fixture.store.capture_retirement_plan(fixture.key).unwrap();
+    Fixture::write(
+        &fixture.root.path().join("template-manifest.json"),
+        b"{\"version\":1}",
+    );
+    let err = fixture.store.verify_capture_retirement(&plan).unwrap_err();
+    assert!(matches!(
+        err,
+        RuntimeError::IdentityMismatch("base template artifact cannot be retired")
+    ));
+}

@@ -420,3 +420,43 @@ fn hot_fanout_requires_one_complete_pin_with_matching_journal_capacity() {
         assert!(serde_json::from_value::<NativeSettings>(incomplete).is_err());
     }
 }
+
+#[test]
+fn template_snapshot_and_prewarm_pool_validation_and_diff_defaults() {
+    let base: NativeSettings = serde_json::from_value(settings()).unwrap();
+    let contract = DeploymentContract::validate(&base).unwrap();
+    let base_node = node_configuration(&base, contract.bounded);
+    assert!(!base_node.enable_memory_diff);
+    assert!(base_node.template_snapshot_dir.is_none());
+    assert_eq!(base_node.prewarm_pool_size, 0);
+
+    let mut with_snapshot = settings();
+    with_snapshot["template_snapshot_dir"] = json!("/state/template-snapshot");
+    with_snapshot["prewarm_pool_size"] = json!(sandproof_node::MAX_PREWARM_POOL_SIZE);
+    let snap_cfg: NativeSettings = serde_json::from_value(with_snapshot.clone()).unwrap();
+    let snap_contract = DeploymentContract::validate(&snap_cfg).unwrap();
+    let snap_node = node_configuration(&snap_cfg, snap_contract.bounded);
+    assert!(snap_node.enable_memory_diff);
+    assert_eq!(
+        snap_node.template_snapshot_dir.as_deref(),
+        Some(std::path::Path::new("/state/template-snapshot"))
+    );
+    assert_eq!(
+        snap_node.prewarm_pool_size,
+        sandproof_node::MAX_PREWARM_POOL_SIZE
+    );
+
+    let mut explicit_false = with_snapshot.clone();
+    explicit_false["enable_memory_diff"] = json!(false);
+    let false_cfg: NativeSettings = serde_json::from_value(explicit_false).unwrap();
+    let false_contract = DeploymentContract::validate(&false_cfg).unwrap();
+    assert!(!node_configuration(&false_cfg, false_contract.bounded).enable_memory_diff);
+
+    let mut relative_dir = settings();
+    relative_dir["template_snapshot_dir"] = json!("relative/snapshot");
+    assert!(check(relative_dir).is_err());
+
+    let mut too_large = settings();
+    too_large["prewarm_pool_size"] = json!(sandproof_node::MAX_PREWARM_POOL_SIZE + 1);
+    assert!(check(too_large).is_err());
+}

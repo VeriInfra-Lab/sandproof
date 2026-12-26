@@ -365,3 +365,81 @@ async fn poll_once<F: std::future::Future>(
 ) -> std::task::Poll<F::Output> {
     std::future::poll_fn(|cx| std::task::Poll::Ready(future.as_mut().poll(cx))).await
 }
+
+#[tokio::test]
+async fn template_seal_sentinel_adopts_real_instance_once_and_pins_thereafter() {
+    let (root_dir, owner) = root();
+    let seal_identity = VmIdentity::new(
+        TEMPLATE_SEAL_INSTANCE_ID.into(),
+        "sandproof-base".into(),
+        limits().identity_bytes,
+    )
+    .unwrap();
+    PidClaims::create(open_dir(&root_dir), owner, seal_identity.binding(), 127).unwrap();
+
+    let source = Source::new();
+    source.set(TEMPLATE_SEAL_INSTANCE_ID, "sandproof-base", "tok-1");
+    let startup = Startup::new(source.clone(), limits()).unwrap();
+    let opened = startup
+        .open(open_dir(&root_dir), owner, 127, init_limits())
+        .await
+        .unwrap();
+    let (session, _claims) = opened.into_parts();
+
+    // Uninstantiated seal sentinel must be rejected.
+    let body_1 = serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-1" })).unwrap();
+    assert!(matches!(
+        session.initialize(&body_1).await,
+        Err(ServiceError::Unavailable)
+    ));
+
+    // Wrong template_id must be rejected.
+    source.set("sb-real-1", "other-template", "tok-1");
+    assert!(matches!(
+        session.initialize(&body_1).await,
+        Err(ServiceError::Unavailable)
+    ));
+
+    // First real per-sandbox instance_id is adopted and pinned.
+    source.set("sb-real-1", "sandproof-base", "tok-1");
+    session.initialize(&body_1).await.unwrap();
+    assert!(session.authorize(Some("tok-1")).await.is_ok());
+
+    // Subsequent token rotation for the SAME real instance_id succeeds.
+    source.set("sb-real-1", "sandproof-base", "tok-2");
+    let body_2 = serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-2" })).unwrap();
+    session.initialize(&body_2).await.unwrap();
+    assert!(session.authorize(Some("tok-2")).await.is_ok());
+
+    // Switching to a SECOND real instance_id after adoption must fail closed.
+    source.set("sb-real-2", "sandproof-base", "tok-3");
+    let body_3 = serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-3" })).unwrap();
+    assert!(matches!(
+        session.initialize(&body_3).await,
+        Err(ServiceError::Unauthenticated)
+    ));
+
+    // Normal non-seal startup continues rejecting any instance_id change immediately.
+    let (root2, owner2) = root();
+    let normal_identity = VmIdentity::new(
+        "sb-fixed".into(),
+        "sandproof-base".into(),
+        limits().identity_bytes,
+    )
+    .unwrap();
+    PidClaims::create(open_dir(&root2), owner2, normal_identity.binding(), 127).unwrap();
+    let source2 = Source::new();
+    source2.set("sb-fixed", "sandproof-base", "tok-a");
+    let startup2 = Startup::new(source2.clone(), limits()).unwrap();
+    let (session2, _claims2) = startup2
+        .open(open_dir(&root2), owner2, 127, init_limits())
+        .await
+        .unwrap()
+        .into_parts();
+    source2.set("sb-other", "sandproof-base", "tok-a");
+    let body_a = serde_json::to_vec(&serde_json::json!({ "accessToken": "tok-a" })).unwrap();
+    assert!(matches!(
+        session2.initialize(&body_a).await,
+        Err(ServiceError::Unavailable)
+    ));
+}

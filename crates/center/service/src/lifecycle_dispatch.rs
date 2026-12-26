@@ -673,7 +673,10 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
                 .map_err(|_| PortError::OutcomeUnknown)?
                 .accept_lifecycle_create_refusal(observation)
             {
-                Ok(_) => Ok(true),
+                Ok(_) => {
+                    self.notify_lifecycle_state_changed();
+                    Ok(true)
+                }
                 Err(AuthorityError::Decision(
                     DecisionError::Stale | DecisionError::Conflict | DecisionError::NotFound,
                 )) => Ok(false),
@@ -688,20 +691,23 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
         // The temporary decision guard above is dropped before the Host ACK.
         // A saved applied result remains queryable if its confirmation is lost.
         match saved {
-            Ok(()) => match self.confirm_pending_sdk_renewal_before(
-                &intent.request.binding.key.owner,
-                &intent.request.binding.session,
-                deadline,
-            ) {
-                Err(CurrentObservationError::Shared(error)) => Err(error),
-                Ok(_)
-                | Err(
-                    CurrentObservationError::Host(_)
-                    | CurrentObservationError::Pending
-                    | CurrentObservationError::Superseded
-                    | CurrentObservationError::Deadline,
-                ) => Ok(true),
-            },
+            Ok(()) => {
+                self.notify_lifecycle_state_changed();
+                match self.confirm_pending_sdk_renewal_before(
+                    &intent.request.binding.key.owner,
+                    &intent.request.binding.session,
+                    deadline,
+                ) {
+                    Err(CurrentObservationError::Shared(error)) => Err(error),
+                    Ok(_)
+                    | Err(
+                        CurrentObservationError::Host(_)
+                        | CurrentObservationError::Pending
+                        | CurrentObservationError::Superseded
+                        | CurrentObservationError::Deadline,
+                    ) => Ok(true),
+                }
+            }
             Err(AuthorityError::Decision(
                 DecisionError::Stale
                 | DecisionError::Conflict
@@ -832,6 +838,7 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .accept_lifecycle_unload_observation(&observation, self.now()?);
         match saved {
             Ok(()) => {
+                self.notify_lifecycle_state_changed();
                 if accept_continued {
                     self.reconcile_continued_loss(intent, deadline)?;
                     if let Err(CurrentObservationError::Shared(error)) = self
@@ -887,7 +894,10 @@ impl<A: AuthorityPort, H: HostPort, T: TemplateProvider> CenterApplication<A, H,
             .map_err(|_| PortError::OutcomeUnknown)?
             .accept_lifecycle_terminal_observation(&result, self.now()?);
         let (observe_saved, observe_err) = match saved {
-            Ok(()) => (AuthoritySaveOutcome::Ok, None),
+            Ok(()) => {
+                self.notify_lifecycle_state_changed();
+                (AuthoritySaveOutcome::Ok, None)
+            }
             Err(AuthorityError::Decision(
                 DecisionError::Stale | DecisionError::Conflict | DecisionError::NotFound,
             )) => (AuthoritySaveOutcome::RecoverableConflict, None),

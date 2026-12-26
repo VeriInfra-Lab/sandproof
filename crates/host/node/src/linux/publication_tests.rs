@@ -25,6 +25,7 @@ fn worker(path: &Path) -> LinuxWorker {
         host_resources: None,
         enable_memory_diff: false,
         template_snapshot_dir: None,
+        prewarm_pool_size: 0,
         file_policy_digest: core::PolicyDigest(1),
         hot_fanout_template: None,
         retained_hot_fanout_templates: Vec::new(),
@@ -49,10 +50,21 @@ fn worker(path: &Path) -> LinuxWorker {
         },
     };
     let lease = host_lease::HostLease::acquire(&config, None).unwrap();
+    let prewarm_pool = prewarm_pool::PrewarmPool::new(
+        config.namespace.clone(),
+        config.chroot_base.clone(),
+        config.prewarm_pool_size,
+        MAX_PREWARM_POOL_SIZE,
+        1,
+        "00000000-0000-0000-0000-000000000001".to_owned(),
+    );
     LinuxWorker {
         config,
         host_lease: lease,
         validated_artifacts: Mutex::default(),
+        prewarm_pool,
+        cached_image_digests: Mutex::default(),
+        seal_seq: std::sync::atomic::AtomicU64::new(0),
     }
 }
 

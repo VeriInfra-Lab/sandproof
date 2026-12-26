@@ -89,9 +89,20 @@ impl VmIdentity {
     }
 }
 
+/// Non-secret MMDS instance ID used only while sealing a tenant-free Base Template Snapshot.
+///
+/// A daemon started with this sentinel may adopt one real per-sandbox `instance_id` on its
+/// first `POST /init`, after which `Session::apply` permanently pins that real identity.
+/// It can never initialize or serve while MMDS still carries this sentinel.
+pub const TEMPLATE_SEAL_INSTANCE_ID: &str = "verinest-template-seal";
+
 /// Each new MMDS exchange for initialization must retain the original VM IDs.
 /// Credential rotation is allowed; replacing the VM/template is not. The
 /// original Session still owns same-token replay and authorization semantics.
+///
+/// When the daemon booted with [`TEMPLATE_SEAL_INSTANCE_ID`] (tenant-free template seal),
+/// it rejects the uninstantiated sentinel itself and allows adopting the real per-sandbox
+/// `instance_id` once (which [`Session`] then pins across subsequent rotations).
 pub struct PinnedMetadata<M> {
     source: Arc<M>,
     identity: Arc<VmIdentity>,
@@ -99,9 +110,14 @@ pub struct PinnedMetadata<M> {
 impl<M: MetadataSource> MetadataSource for PinnedMetadata<M> {
     async fn fetch(&self) -> Result<Metadata, ServiceError> {
         let metadata = self.source.fetch().await?;
-        if metadata.instance_id != self.identity.instance
-            || metadata.template_id != self.identity.template
-        {
+        if metadata.template_id != self.identity.template {
+            return Err(ServiceError::Unavailable);
+        }
+        if self.identity.instance == TEMPLATE_SEAL_INSTANCE_ID {
+            if metadata.instance_id == TEMPLATE_SEAL_INSTANCE_ID {
+                return Err(ServiceError::Unavailable);
+            }
+        } else if metadata.instance_id != self.identity.instance {
             return Err(ServiceError::Unavailable);
         }
         Ok(metadata)
