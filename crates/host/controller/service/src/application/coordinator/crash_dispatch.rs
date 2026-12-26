@@ -109,7 +109,9 @@ pub(crate) fn classify_crash_dispatch_route(
                 } else {
                     CrashDispatchRoute::RejectInvalid
                 }
-            } else if terminal_revoking {
+            } else if sandbox_terminal
+                && matches!(phase, core::Phase::Revoking | core::Phase::Destroyed)
+            {
                 CrashDispatchRoute::ObserveOnly
             } else {
                 CrashDispatchRoute::RejectInvalid

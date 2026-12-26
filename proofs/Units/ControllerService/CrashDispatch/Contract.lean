@@ -67,7 +67,7 @@ def PrepareVmCrashRouteExhaustive : Prop :=
         status phase term cc obs jb hce cam tcm huap acm)
       (isUncertainStatus status ∧
         ((term = false ∧ phase = Phase.Starting ∧ obs = true) ∨
-         (term = true ∧ phase = Phase.Revoking)))
+         (term = true ∧ (phase = Phase.Revoking ∨ phase = Phase.Destroyed))))
       False
       (isUncertainStatus status ∧ term = false ∧ phase = Phase.Starting ∧ obs = false ∧
         jb = some true)
@@ -300,7 +300,7 @@ def isReachableLegalState
       term = true ∧ phase = Phase.Revoking ∧ jb = some true
   | Command.PrepareVm _ _ _ _ _ _ =>
       (term = false ∧ phase = Phase.Starting ∧ jb = some true) ∨
-      (term = true ∧ phase = Phase.Revoking)
+      (term = true ∧ (phase = Phase.Revoking ∨ phase = Phase.Destroyed))
   | Command.ConfigureNetwork _ _ _ _ _ NetworkPolicy.DenyAll =>
       (term = false ∧ phase = Phase.Starting) ∨ (term = true ∧ phase = Phase.Revoking)
   | Command.ConfigureNetwork _ _ _ _ _ (NetworkPolicy.Ipv4 _ _ _) =>

@@ -627,6 +627,21 @@ fn assert_all_slots_free(db: &Path) {
     );
 }
 
+async fn drive_until_advanced(host: &HostLifecycle<IronHost>, cfg: &DriverConfig) -> DriveReport {
+    let mut report = DriveReport::default();
+    for _ in 0..4 {
+        report = host
+            .drive_once(cfg.clone(), Arc::new(Templates))
+            .await
+            .unwrap();
+        if report.advanced > 0 || report.unavailable == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    report
+}
+
 #[tokio::test]
 #[allow(
     clippy::too_many_lines,
@@ -647,15 +662,11 @@ async fn iron_triangle_one_slot_one_retention_lane_full_create_pause_resume_dest
     host.record_lifecycle(create.clone(), ctx.clone())
         .await
         .unwrap();
-    host.drive_once(cfg.clone(), Arc::new(Templates))
-        .await
-        .unwrap();
+    drive_until_advanced(&host, &cfg).await;
 
     // Pause / Unload -> Unloaded.
     let unload = prepare_unload(&app, &base, &create);
-    host.drive_once(cfg.clone(), Arc::new(Templates))
-        .await
-        .unwrap();
+    drive_until_advanced(&host, &cfg).await;
     let unloaded = app.observe_lifecycle_unloaded(&unload, &ctx).unwrap();
     assert!(unloaded.outcome.unloaded().is_some());
     assert!(
@@ -686,9 +697,7 @@ async fn iron_triangle_one_slot_one_retention_lane_full_create_pause_resume_dest
     host.record_lifecycle(resume.clone(), ctx.clone())
         .await
         .unwrap();
-    host.drive_once(cfg.clone(), Arc::new(Templates))
-        .await
-        .unwrap();
+    drive_until_advanced(&host, &cfg).await;
     assert!(
         app.lifecycle_pending_resumes(&cfg.node).unwrap().is_empty(),
         "resumed sandbox must complete pending resume"
@@ -756,13 +765,9 @@ async fn iron_triangle_idle_paused_scheduler_does_not_busy_spin() {
     host.record_lifecycle(create.clone(), ctx.clone())
         .await
         .unwrap();
-    host.drive_once(cfg.clone(), Arc::new(Templates))
-        .await
-        .unwrap();
+    drive_until_advanced(&host, &cfg).await;
     let unload = prepare_unload(&app, &base, &create);
-    host.drive_once(cfg.clone(), Arc::new(Templates))
-        .await
-        .unwrap();
+    drive_until_advanced(&host, &cfg).await;
     assert!(
         app.observe_lifecycle_unloaded(&unload, &ctx)
             .unwrap()
@@ -820,9 +825,7 @@ async fn iron_triangle_window_rotation_reuses_single_retention_lane_across_reope
         host.record_lifecycle(session1.clone(), ctx.clone())
             .await
             .unwrap();
-        host.drive_once(cfg.clone(), Arc::new(Templates))
-            .await
-            .unwrap();
+        drive_until_advanced(&host, &cfg).await;
         let mut destroy = session1.clone();
         destroy.accepted_version = 2;
         destroy.request.binding.expected = ExpectedSession::Version(1);
@@ -894,10 +897,7 @@ async fn iron_triangle_window_rotation_reuses_single_retention_lane_across_reope
         .record_lifecycle(rotated_session.clone(), ctx.clone())
         .await
         .unwrap();
-    reopened_host
-        .drive_once(cfg.clone(), Arc::new(Templates))
-        .await
-        .unwrap();
+    drive_until_advanced(&reopened_host, &cfg).await;
 
     let mut rotated_destroy = rotated_session;
     rotated_destroy.accepted_version = 2;

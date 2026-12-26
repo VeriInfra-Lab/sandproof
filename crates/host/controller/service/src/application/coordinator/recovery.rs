@@ -139,16 +139,14 @@ fn reclaim_uncertain_actions<H: ControllerHost>(
             } else {
                 None
             };
-        let observed = if let Some(permit) = &unlaunched_abort_permit {
-            host.observe_unlaunched_abort(&action, permit)
-        } else {
-            observe_recovery_action(host, &world, blocked, selected, &action)
-        };
+        let unlaunched_abort_observed = unlaunched_abort_permit
+            .as_ref()
+            .and_then(|permit| host.observe_unlaunched_abort(&action, permit));
         let Some(resolution) = super::crash_dispatch::resolve_crash_dispatch(
             journal,
             &world,
             &action,
-            observed.is_some(),
+            unlaunched_abort_observed.is_some(),
             unlaunched_abort_permit,
         )?
         else {
@@ -165,7 +163,7 @@ fn reclaim_uncertain_actions<H: ControllerHost>(
         };
         let result = match resolution.route {
             super::crash_dispatch::CrashDispatchRoute::ObserveOnly => {
-                if let Some(receipt) = observed {
+                if let Some(receipt) = unlaunched_abort_observed {
                     match journal.reconcile_observed(&action, &receipt) {
                         Ok(accepted) => recovered += usize::from(accepted),
                         Err(error) if error.is_local_recovery_failure() => {

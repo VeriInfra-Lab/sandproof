@@ -2906,4 +2906,24 @@ fn classify_crash_dispatch_route_exhaustive_12_command_matrix() {
         ),
         CrashDispatchRoute::SafeAbortTerminal
     );
+    // PrepareVm in terminal Destroyed remains observable on subsequent recovery passes.
+    for obs in [false, true] {
+        assert_eq!(
+            classify_crash_dispatch_route(
+                &commands[2],
+                disp,
+                core::Phase::Destroyed,
+                true,
+                None,
+                obs,
+                None,
+                false,
+                false,
+                false,
+                false,
+                false,
+            ),
+            CrashDispatchRoute::ObserveOnly
+        );
+    }
 }
