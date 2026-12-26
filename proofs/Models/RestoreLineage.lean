@@ -253,7 +253,7 @@ def RestoreLineageExtractedProtocolBridge : Prop :=
 theorem restore_lineage_extracted_protocol_bridge_ok : RestoreLineageExtractedProtocolBridge := by
   refine ⟨?_, ?_⟩
   · intro fields capture hKind hOk
-    have hGuards := (validate_lifecycle_request_guards_ok.2.2.2 fields).mp hOk
+    have hGuards := (validate_lifecycle_request_guards_ok.2.2.2.2.2.2 fields).mp hOk
     rcases hGuards with ⟨_, _, _, hBranch⟩
     rcases hBranch with ⟨hCreate, _, _⟩ | ⟨_, _, hResGt⟩
     · rw [hKind] at hCreate; cases hCreate
