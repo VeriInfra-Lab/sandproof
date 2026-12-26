@@ -479,11 +479,12 @@ theorem post_commit_and_terminal_cleanup_exact_ok : PostCommitAndTerminalCleanup
         hleg_rej]
       simp
 
-private theorem progress_of_exact5 {r : Result CrashDispatchRoute} {obs res comp abort : Prop}
-    (hex : exactRoute5 r obs res comp abort)
-    (h : obs ∨ res ∨ comp ∨ abort) : isProgressRoute r := by
-  rcases h with ho | hr | hc | ha
-  · exact Or.inl (hex.1.mpr ho)
+private theorem progress_of_exact5 {obs : Bool} {r : Result CrashDispatchRoute}
+    {o_prop res comp abort : Prop}
+    (hex : exactRoute5 r o_prop res comp abort)
+    (h : (obs = true ∧ o_prop) ∨ res ∨ comp ∨ abort) : isProgressRoute obs r := by
+  rcases h with ⟨hobs, ho⟩ | hr | hc | ha
+  · exact Or.inl ⟨hobs, hex.1.mpr ho⟩
   · exact Or.inr (Or.inl (hex.2.1.mpr hr))
   · exact Or.inr (Or.inr (Or.inl (hex.2.2.1.mpr hc)))
   · exact Or.inr (Or.inr (Or.inr (hex.2.2.2.1.mpr ha)))
@@ -491,115 +492,123 @@ private theorem progress_of_exact5 {r : Result CrashDispatchRoute} {obs res comp
 @[qedup.proof of := StartupCommandsCrashProgress]
 theorem startup_commands_crash_progress_ok : StartupCommandsCrashProgress := by
   intro cmd status phase term cc obs jb hce cam tcm huap acm hcmd hlegal
-  rcases hlegal with ⟨hunc, hst⟩
+  rcases hlegal with ⟨hunc, hph, hact⟩
   rcases hcmd with ⟨s, e, rfl⟩ | ⟨s, e, g, v, sl, src, rfl⟩ |
       ⟨s, e, g, v, sl, np, rfl⟩ | ⟨s, e, g, ws, fp, rfl⟩ | ⟨s, e, g, v, rfl⟩
-  · rcases hst with ⟨ht, hp, hjb⟩
-    refine progress_of_exact5
+  · refine progress_of_exact5
       (open_fence_crash_route_exhaustive_ok s e status phase term cc obs jb hce cam tcm huap acm) ?_
     cases obs
-    · exact Or.inr (Or.inl ⟨hunc, ht, hp, rfl, hjb⟩)
-    · exact Or.inl ⟨hunc, ht, hp, rfl⟩
+    · rcases hact with ⟨ht, hp, hjb⟩
+      exact Or.inr (Or.inl ⟨hunc, ht, hp, rfl, hjb⟩)
+    · rcases hph with ⟨ht, hp⟩ | ⟨ht, hp⟩
+      · exact Or.inl ⟨rfl, hunc, Or.inl ⟨ht, hp, rfl⟩⟩
+      · exact Or.inl ⟨rfl, hunc, Or.inr ⟨ht, hp⟩⟩
   · refine progress_of_exact5
       (prepare_vm_crash_route_exhaustive_ok s e g v sl src status phase term cc obs jb hce cam tcm
         huap acm) ?_
-    rcases hst with ⟨ht, hp, hjb⟩ | ⟨ht, hp⟩
-    · cases obs
-      · exact Or.inr (Or.inr (Or.inl ⟨hunc, ht, hp, rfl, hjb⟩))
-      · exact Or.inl ⟨hunc, Or.inl ⟨ht, hp, rfl⟩⟩
-    · exact Or.inl ⟨hunc, Or.inr ⟨ht, hp⟩⟩
+    cases obs
+    · rcases hact with ⟨ht, hp, hjb⟩
+      exact Or.inr (Or.inr (Or.inl ⟨hunc, ht, hp, rfl, hjb⟩))
+    · rcases hph with ⟨ht, hp⟩ | ⟨ht, hp⟩
+      · exact Or.inl ⟨rfl, hunc, Or.inl ⟨ht, hp, rfl⟩⟩
+      · exact Or.inl ⟨rfl, hunc, Or.inr ⟨ht, hp⟩⟩
   · cases np with
     | DenyAll =>
-      exact progress_of_exact5
-        (configure_network_deny_all_crash_route_exhaustive_ok s e g v sl status phase term cc obs
-          jb hce cam tcm huap acm) (Or.inl ⟨hunc, hst⟩)
+      cases obs
+      · exact False.elim hact
+      · exact progress_of_exact5
+          (configure_network_deny_all_crash_route_exhaustive_ok s e g v sl status phase term cc
+            true jb hce cam tcm huap acm) (Or.inl ⟨rfl, hunc, hph⟩)
     | Ipv4 ia ao do_ =>
-      rcases hst with ⟨ht, hp, hjb⟩
       refine progress_of_exact5
         (configure_network_ipv4_crash_route_exhaustive_ok s e g v sl ia ao do_ status phase term cc
           obs jb hce cam tcm huap acm) ?_
       cases obs
-      · exact Or.inr (Or.inr (Or.inl ⟨hunc, ht, hp, rfl, hjb⟩))
-      · exact Or.inl ⟨hunc, ht, hp, rfl⟩
-    | StaticAllowlist _ => exact False.elim hst
-  · exact progress_of_exact5
-      (apply_file_policy_crash_route_exhaustive_ok s e g ws fp status phase term cc obs jb hce cam
-        tcm huap acm) (Or.inl ⟨hunc, hst⟩)
+      · rcases hact with ⟨ht, hp, hjb⟩
+        exact Or.inr (Or.inr (Or.inl ⟨hunc, ht, hp, rfl, hjb⟩))
+      · rcases hph with ⟨ht, hp⟩ | ⟨ht, hp⟩
+        · exact Or.inl ⟨rfl, hunc, Or.inl ⟨ht, hp, rfl⟩⟩
+        · exact Or.inl ⟨rfl, hunc, Or.inr ⟨ht, hp⟩⟩
+    | StaticAllowlist _ => exact False.elim hph
+  · cases obs
+    · exact False.elim hact
+    · exact progress_of_exact5
+        (apply_file_policy_crash_route_exhaustive_ok s e g ws fp status phase term cc true jb hce
+          cam tcm huap acm) (Or.inl ⟨rfl, hunc, hph⟩)
   · refine progress_of_exact5
       (activate_vm_crash_route_exhaustive_ok s e g v status phase term cc obs jb hce cam tcm huap
         acm) ?_
-    rcases hst with ⟨ht, hp, hbind⟩ | ⟨ht, hp, hacm⟩ | ⟨ht, hp⟩
-    · cases obs
-      · exact Or.inr (Or.inl ⟨hunc, ht, rfl, Or.inl ⟨hp, hbind⟩⟩)
-      · exact Or.inl ⟨hunc, Or.inl ⟨ht, Or.inl hp, rfl⟩⟩
-    · cases obs
-      · exact Or.inr (Or.inl ⟨hunc, ht, rfl, Or.inr ⟨hp, hacm⟩⟩)
-      · exact Or.inl ⟨hunc, Or.inl ⟨ht, Or.inr hp, rfl⟩⟩
-    · exact Or.inl ⟨hunc, Or.inr ⟨ht, hp⟩⟩
+    cases obs
+    · rcases hact with ⟨ht, hbranch⟩
+      exact Or.inr (Or.inl ⟨hunc, ht, rfl, hbranch⟩)
+    · rcases hph with ⟨ht, hp⟩ | ⟨ht, hp⟩
+      · exact Or.inl ⟨rfl, hunc, Or.inl ⟨ht, hp, rfl⟩⟩
+      · exact Or.inl ⟨rfl, hunc, Or.inr ⟨ht, hp⟩⟩
 
 @[qedup.proof of := PauseAndTerminalCommandsCrashProgress]
 theorem pause_and_terminal_commands_crash_progress_ok : PauseAndTerminalCommandsCrashProgress := by
   intro cmd status phase term cc obs jb hce cam tcm huap acm hcmd hlegal
-  rcases hlegal with ⟨hunc, hst⟩
+  rcases hlegal with ⟨hunc, hph, hact⟩
   rcases hcmd with ⟨s, e, rfl⟩ | ⟨s, e, g, v, rfl⟩ | ⟨s, e, g, v, ws, snap, m, rfl⟩ |
       ⟨s, e, g, snap, m, rfl⟩ | ⟨s, e, g, v, rfl⟩ | ⟨s, e, g, v, sl, rfl⟩ |
       ⟨s, g, v, rfl⟩ | ⟨s, g, sl, rfl⟩
-  · rcases hst with ⟨ht, hp, hjb⟩
-    refine progress_of_exact5
+  · refine progress_of_exact5
       (terminal_fence_crash_route_exhaustive_ok s e status phase term cc obs jb hce cam tcm huap
         acm) ?_
     cases obs
-    · exact Or.inr (Or.inr (Or.inr ⟨hunc, ht, hp, rfl, hjb⟩))
-    · exact Or.inl ⟨hunc, ht, hp, rfl⟩
-  · exact progress_of_exact5
-      (freeze_vm_crash_route_exhaustive_ok s e g v status phase term cc obs jb hce cam tcm huap
-        acm) (Or.inl ⟨hunc, hst⟩)
-  · exact progress_of_exact5
-      (seal_snapshot_crash_route_exhaustive_ok s e g v ws snap m status phase term cc obs jb hce
-        cam tcm huap acm) (Or.inl ⟨hunc, hst⟩)
-  · exact progress_of_exact5
-      (commit_snapshot_crash_route_exhaustive_ok s e g snap m status phase term cc obs jb hce cam
-        tcm huap acm) (Or.inl ⟨hunc, hst⟩)
+    · rcases hact with ⟨ht, hp, hjb⟩
+      exact Or.inr (Or.inr (Or.inr ⟨hunc, ht, hp, rfl, hjb⟩))
+    · rcases hph with ⟨ht, hp⟩
+      exact Or.inl ⟨rfl, hunc, ht, hp, rfl⟩
+  · cases obs
+    · exact False.elim hact
+    · exact progress_of_exact5
+        (freeze_vm_crash_route_exhaustive_ok s e g v status phase term cc true jb hce cam tcm huap
+          acm) (Or.inl ⟨rfl, hunc, hph⟩)
+  · cases obs
+    · exact False.elim hact
+    · exact progress_of_exact5
+        (seal_snapshot_crash_route_exhaustive_ok s e g v ws snap m status phase term cc true jb hce
+          cam tcm huap acm) (Or.inl ⟨rfl, hunc, hph⟩)
+  · cases obs
+    · exact False.elim hact
+    · exact progress_of_exact5
+        (commit_snapshot_crash_route_exhaustive_ok s e g snap m status phase term cc true jb hce cam
+          tcm huap acm) (Or.inl ⟨rfl, hunc, hph⟩)
   · refine progress_of_exact5
       (stop_vm_crash_route_exhaustive_ok s e g v status phase term cc obs jb hce cam tcm huap
         acm) ?_
-    rcases hst with ⟨ht, hp, hjb⟩ | ⟨ht, hp, hcc⟩ | ⟨ht, hp, hcc, hhce, hcam⟩
-    · cases obs
+    cases obs
+    · rcases hact with ⟨ht, hp, hjb⟩ | ⟨ht, hp, hcc, hhce, hcam⟩
       · exact Or.inr (Or.inr (Or.inr ⟨hunc, ht, hp, rfl, hjb⟩))
-      · exact Or.inl ⟨hunc, Or.inl ⟨ht, hp, rfl⟩⟩
-    · exact Or.inl ⟨hunc, Or.inr ⟨ht, hp, Or.inr hcc⟩⟩
-    · cases obs
       · exact Or.inr (Or.inl ⟨hunc, ht, hp, rfl, hcc, hhce, hcam⟩)
-      · exact Or.inl ⟨hunc, Or.inr ⟨ht, hp, Or.inl rfl⟩⟩
-  · rcases hst with ⟨ht, hp, hjb⟩
-    refine progress_of_exact5
+    · rcases hph with ⟨ht, hp⟩ | ⟨ht, hp⟩
+      · exact Or.inl ⟨rfl, hunc, Or.inl ⟨ht, hp, rfl⟩⟩
+      · exact Or.inl ⟨rfl, hunc, Or.inr ⟨ht, hp, Or.inl rfl⟩⟩
+  · refine progress_of_exact5
       (abort_prepare_crash_route_exhaustive_ok s e g v sl status phase term cc obs jb hce cam tcm
         huap acm) ?_
     cases obs
-    · cases huap
-      · exact Or.inr (Or.inr (Or.inr ⟨hunc, ht, hp, hjb, rfl, rfl⟩))
-      · exact Or.inl ⟨hunc, ht, hp, hjb, Or.inr rfl⟩
-    · exact Or.inl ⟨hunc, ht, hp, hjb, Or.inl rfl⟩
+    · rcases hact with ⟨ht, hp, hjb, hhuap⟩
+      exact Or.inr (Or.inr (Or.inr ⟨hunc, ht, hp, hjb, rfl, hhuap⟩))
+    · rcases hph with ⟨ht, hp⟩
+      exact Or.inl ⟨rfl, hunc, ht, hp, hact, Or.inl rfl⟩
   · refine progress_of_exact5
       (cleanup_vm_and_slot_crash_route_exhaustive_ok (Command.CleanupVm s g v) status phase term cc
         obs jb hce cam tcm huap acm (Or.inl ⟨s, g, v, rfl⟩)) ?_
-    rcases hst with ⟨ht, hp, htcm⟩ | ⟨ht, hp, hcc, hhce, hcam⟩
-    · cases obs
+    cases obs
+    · rcases hact with ⟨ht, hp, htcm⟩ | ⟨ht, hp, hcc, hhce, hcam⟩
       · exact Or.inr (Or.inr (Or.inr ⟨hunc, ⟨ht, hp⟩, rfl, htcm⟩))
-      · exact Or.inl ⟨hunc, Or.inl ⟨ht, hp⟩, rfl⟩
-    · cases obs
       · exact Or.inr (Or.inl ⟨hunc, ⟨ht, hp⟩, rfl, hcc, hhce, hcam⟩)
-      · exact Or.inl ⟨hunc, Or.inr ⟨ht, hp⟩, rfl⟩
+    · exact Or.inl ⟨rfl, hunc, hph, rfl⟩
   · refine progress_of_exact5
       (cleanup_vm_and_slot_crash_route_exhaustive_ok (Command.CleanupSlot s g sl) status phase term
         cc obs jb hce cam tcm huap acm (Or.inr ⟨s, g, sl, rfl⟩)) ?_
-    rcases hst with ⟨ht, hp, htcm⟩ | ⟨ht, hp, hcc, hhce, hcam⟩
-    · cases obs
+    cases obs
+    · rcases hact with ⟨ht, hp, htcm⟩ | ⟨ht, hp, hcc, hhce, hcam⟩
       · exact Or.inr (Or.inr (Or.inr ⟨hunc, ⟨ht, hp⟩, rfl, htcm⟩))
-      · exact Or.inl ⟨hunc, Or.inl ⟨ht, hp⟩, rfl⟩
-    · cases obs
       · exact Or.inr (Or.inl ⟨hunc, ⟨ht, hp⟩, rfl, hcc, hhce, hcam⟩)
-      · exact Or.inl ⟨hunc, Or.inr ⟨ht, hp⟩, rfl⟩
+    · exact Or.inl ⟨rfl, hunc, hph, rfl⟩
 
 @[qedup.proof of := All12CommandsCrashProgress]
 theorem all12_commands_crash_progress_ok : All12CommandsCrashProgress := by

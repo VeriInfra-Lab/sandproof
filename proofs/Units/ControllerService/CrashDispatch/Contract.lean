@@ -17,9 +17,12 @@ open Extracted.SandproofControllerService.application.coordinator.crash_dispatch
 def isUncertainStatus (status : Option EffectStatus) : Prop :=
   status = some EffectStatus.Dispatched ∨ status = some EffectStatus.OutcomeUnknown
 
-/-- Route lands in one of the 4 progress-making branches (never `RejectInvalid`). -/
-def isProgressRoute (r : Result CrashDispatchRoute) : Prop :=
-  r = ok CrashDispatchRoute.ObserveOnly ∨
+/-- Route makes genuine progress: an active recovery step (`SafeResumeAction`,
+`SafeCompensateFailLive`, `SafeAbortTerminal`), or `ObserveOnly` when a physical
+observation is actually available (`obs = true`). `ObserveOnly` with `obs = false`
+is NOT counted as progress when an action still needs observation or reclaim. -/
+def isProgressRoute (obs : Bool) (r : Result CrashDispatchRoute) : Prop :=
+  (obs = true ∧ r = ok CrashDispatchRoute.ObserveOnly) ∨
   r = ok CrashDispatchRoute.SafeResumeAction ∨
   r = ok CrashDispatchRoute.SafeCompensateFailLive ∨
   r = ok CrashDispatchRoute.SafeAbortTerminal
@@ -39,7 +42,9 @@ def OpenFenceCrashRouteExhaustive : Prop :=
     exactRoute5
       (classify_crash_dispatch_route (Command.InstallFence s e false)
         status phase term cc obs jb hce cam tcm huap acm)
-      (isUncertainStatus status ∧ term = false ∧ phase = Phase.Starting ∧ obs = true)
+      (isUncertainStatus status ∧
+        ((term = false ∧ phase = Phase.Starting ∧ obs = true) ∨
+         (term = true ∧ phase = Phase.Revoking)))
       (isUncertainStatus status ∧ term = false ∧ phase = Phase.Starting ∧ obs = false ∧
         jb = some true)
       False
@@ -94,7 +99,9 @@ def ConfigureNetworkIpv4CrashRouteExhaustive : Prop :=
       (classify_crash_dispatch_route
         (Command.ConfigureNetwork s e g v sl (NetworkPolicy.Ipv4 ia ao do_))
         status phase term cc obs jb hce cam tcm huap acm)
-      (isUncertainStatus status ∧ term = false ∧ phase = Phase.Starting ∧ obs = true)
+      (isUncertainStatus status ∧
+        ((term = false ∧ phase = Phase.Starting ∧ obs = true) ∨
+         (term = true ∧ phase = Phase.Revoking)))
       False
       (isUncertainStatus status ∧ term = false ∧ phase = Phase.Starting ∧ obs = false ∧
         jb = some true)
@@ -288,28 +295,26 @@ def PostCommitAndTerminalCleanupExact : Prop :=
     (unified = ok CrashDispatchRoute.RejectInvalid ↔
       legacy = ok DispatchedRecoveryAction.Reject)
 
-/-- Legal reachable state predicate covering all 12 `core::Command` variants. -/
-def isReachableLegalState
-    (cmd : Command) (status : Option EffectStatus) (phase : Phase) (term : Bool)
-    (cc : Option CaptureCommit) (jb : Option Bool) (hce cam tcm acm : Bool) : Prop :=
-  isUncertainStatus status ∧
+/-- Non-circular command-lifecycle phase relation covering all 12 `core::Command` variants:
+each command belongs to its owning `(phase, terminal)` stage, plus any startup or pause command
+interrupted by a terminal `Kill` transitioning into `Phase.Revoking`. -/
+def isValidLifecyclePhase (cmd : Command) (phase : Phase) (term : Bool) : Prop :=
   match cmd with
   | Command.InstallFence _ _ false =>
-      term = false ∧ phase = Phase.Starting ∧ jb = some true
+      (term = false ∧ phase = Phase.Starting) ∨ (term = true ∧ phase = Phase.Revoking)
   | Command.InstallFence _ _ true =>
-      term = true ∧ phase = Phase.Revoking ∧ jb = some true
+      term = true ∧ phase = Phase.Revoking
   | Command.PrepareVm _ _ _ _ _ _ =>
-      (term = false ∧ phase = Phase.Starting ∧ jb = some true) ∨
+      (term = false ∧ phase = Phase.Starting) ∨
       (term = true ∧ (phase = Phase.Revoking ∨ phase = Phase.Destroyed))
   | Command.ConfigureNetwork _ _ _ _ _ NetworkPolicy.DenyAll =>
       (term = false ∧ phase = Phase.Starting) ∨ (term = true ∧ phase = Phase.Revoking)
   | Command.ConfigureNetwork _ _ _ _ _ (NetworkPolicy.Ipv4 _ _ _) =>
-      term = false ∧ phase = Phase.Starting ∧ jb = some true
+      (term = false ∧ phase = Phase.Starting) ∨ (term = true ∧ phase = Phase.Revoking)
   | Command.ConfigureNetwork _ _ _ _ _ (NetworkPolicy.StaticAllowlist _) =>
       False
   | Command.ActivateVm _ _ _ _ =>
-      (term = false ∧ phase = Phase.Starting ∧ (jb = some true ∨ acm = true)) ∨
-      (term = false ∧ phase = Phase.Pausing ∧ acm = true) ∨
+      (term = false ∧ (phase = Phase.Starting ∨ phase = Phase.Pausing)) ∨
       (term = true ∧ phase = Phase.Revoking)
   | Command.FreezeVm _ _ _ _ =>
       (term = false ∧ phase = Phase.Pausing) ∨ (term = true ∧ phase = Phase.Revoking)
@@ -320,19 +325,58 @@ def isReachableLegalState
   | Command.CommitSnapshot _ _ _ _ _ =>
       (term = false ∧ phase = Phase.Pausing) ∨ (term = true ∧ phase = Phase.Revoking)
   | Command.StopVm _ _ _ _ =>
-      (term = true ∧ phase = Phase.Revoking ∧ jb = some true) ∨
-      (term = false ∧ phase = Phase.Pausing ∧ cc ≠ some CaptureCommit.Registered) ∨
-      (term = false ∧ phase = Phase.Pausing ∧ cc = some CaptureCommit.Registered ∧
-        hce = true ∧ cam = true)
+      (term = true ∧ phase = Phase.Revoking) ∨ (term = false ∧ phase = Phase.Pausing)
   | Command.AbortPrepare _ _ _ _ _ =>
-      term = true ∧ phase = Phase.Revoking ∧ jb = some true
+      term = true ∧ phase = Phase.Revoking
   | Command.CleanupVm _ _ _ | Command.CleanupSlot _ _ _ =>
-      (term = true ∧ (phase = Phase.Revoking ∨ phase = Phase.Destroyed) ∧ tcm = true) ∨
-      (term = false ∧ phase = Phase.Paused ∧ cc = some CaptureCommit.Registered ∧
-        hce = true ∧ cam = true)
+      (term = true ∧ (phase = Phase.Revoking ∨ phase = Phase.Destroyed)) ∨
+      (term = false ∧ phase = Phase.Paused)
 
-/-- 19. Progress for all startup commands (`OpenFence`, `PrepareVm`, `ConfigureNetwork`,
-`ApplyFilePolicy`, `ActivateVm`) across every reachable legal state. -/
+/-- Non-circular actionable crash state:
+- When `obs = true`, a physical receipt is present, so `ObserveOnly` (or any active route)
+  makes genuine progress (for `AbortPrepare`, journal binding `jb = some true` gates entry).
+- When `obs = false`, `ObserveOnly` is NOT counted as progress; genuine progress requires a
+  bound active recovery step (`SafeResumeAction`, `SafeCompensateFailLive`, or
+  `SafeAbortTerminal`). -/
+def isActionableCrashState
+    (cmd : Command) (status : Option EffectStatus) (phase : Phase) (term : Bool)
+    (cc : Option CaptureCommit) (obs : Bool) (jb : Option Bool)
+    (hce cam tcm huap acm : Bool) : Prop :=
+  isUncertainStatus status ∧
+  isValidLifecyclePhase cmd phase term ∧
+  if obs then
+    match cmd with
+    | Command.AbortPrepare _ _ _ _ _ => jb = some true
+    | _ => True
+  else
+    match cmd with
+    | Command.InstallFence _ _ false =>
+        term = false ∧ phase = Phase.Starting ∧ jb = some true
+    | Command.InstallFence _ _ true =>
+        term = true ∧ phase = Phase.Revoking ∧ jb = some true
+    | Command.PrepareVm _ _ _ _ _ _ =>
+        term = false ∧ phase = Phase.Starting ∧ jb = some true
+    | Command.ConfigureNetwork _ _ _ _ _ (NetworkPolicy.Ipv4 _ _ _) =>
+        term = false ∧ phase = Phase.Starting ∧ jb = some true
+    | Command.ActivateVm _ _ _ _ =>
+        term = false ∧
+          ((phase = Phase.Starting ∧ (jb = some true ∨ acm = true)) ∨
+           (phase = Phase.Pausing ∧ acm = true))
+    | Command.StopVm _ _ _ _ =>
+        (term = true ∧ phase = Phase.Revoking ∧ jb = some true) ∨
+        (term = false ∧ phase = Phase.Pausing ∧ cc = some CaptureCommit.Registered ∧
+          hce = true ∧ cam = true)
+    | Command.AbortPrepare _ _ _ _ _ =>
+        term = true ∧ phase = Phase.Revoking ∧ jb = some true ∧ huap = false
+    | Command.CleanupVm _ _ _ | Command.CleanupSlot _ _ _ =>
+        (term = true ∧ (phase = Phase.Revoking ∨ phase = Phase.Destroyed) ∧ tcm = true) ∨
+        (term = false ∧ phase = Phase.Paused ∧ cc = some CaptureCommit.Registered ∧
+          hce = true ∧ cam = true)
+    | _ => False
+
+/-- 19. Genuine progress for all startup commands (`OpenFence`, `PrepareVm`, `ConfigureNetwork`,
+`ApplyFilePolicy`, `ActivateVm`) across every actionable crash state (`ObserveOnly` with
+`obs = false` is excluded from progress). -/
 @[qedup.spec id := "startup_commands_crash_progress", root := "sandproof_controller_service::application::coordinator::crash_dispatch::classify_crash_dispatch_route"]
 def StartupCommandsCrashProgress : Prop :=
   ∀ (cmd : Command) status phase term cc obs jb hce cam tcm huap acm,
@@ -341,13 +385,13 @@ def StartupCommandsCrashProgress : Prop :=
      (∃ s e g v sl np, cmd = Command.ConfigureNetwork s e g v sl np) ∨
      (∃ s e g ws fp, cmd = Command.ApplyFilePolicy s e g ws fp) ∨
      (∃ s e g v, cmd = Command.ActivateVm s e g v)) →
-    isReachableLegalState cmd status phase term cc jb hce cam tcm acm →
-    isProgressRoute
+    isActionableCrashState cmd status phase term cc obs jb hce cam tcm huap acm →
+    isProgressRoute obs
       (classify_crash_dispatch_route cmd status phase term cc obs jb hce cam tcm huap acm)
 
-/-- 20. Progress for all pause and terminal commands (`FreezeVm`, `SealSnapshot`,
+/-- 20. Genuine progress for all pause and terminal commands (`FreezeVm`, `SealSnapshot`,
 `CommitSnapshot`, `StopVm`, `AbortPrepare`, `TerminalFence`, `CleanupVm`, `CleanupSlot`)
-across every reachable legal state. -/
+across every actionable crash state (`ObserveOnly` with `obs = false` is excluded). -/
 @[qedup.spec id := "pause_and_terminal_commands_crash_progress", root := "sandproof_controller_service::application::coordinator::crash_dispatch::classify_crash_dispatch_route"]
 def PauseAndTerminalCommandsCrashProgress : Prop :=
   ∀ (cmd : Command) status phase term cc obs jb hce cam tcm huap acm,
@@ -359,20 +403,18 @@ def PauseAndTerminalCommandsCrashProgress : Prop :=
      (∃ s e g v sl, cmd = Command.AbortPrepare s e g v sl) ∨
      (∃ s g v, cmd = Command.CleanupVm s g v) ∨
      (∃ s g sl, cmd = Command.CleanupSlot s g sl)) →
-    isReachableLegalState cmd status phase term cc jb hce cam tcm acm →
-    isProgressRoute
+    isActionableCrashState cmd status phase term cc obs jb hce cam tcm huap acm →
+    isProgressRoute obs
       (classify_crash_dispatch_route cmd status phase term cc obs jb hce cam tcm huap acm)
 
 /-- 21. Master `All12CommandsCrashProgress`: for ALL 12 `core::Command` variants in every
-reachable legal `(Phase, Terminal, CaptureCommit, PhysicalObserved)` state,
-`classify_crash_dispatch_route` lands in one of the 4 progress-making branches
-(`ObserveOnly`, `SafeResumeAction`, `SafeCompensateFailLive`, `SafeAbortTerminal`),
-never `RejectInvalid` deadlock and never failure. -/
+actionable crash state, `classify_crash_dispatch_route` makes genuine progress (`ObserveOnly`
+only when `obs = true`, otherwise one of the 3 active recovery branches). -/
 @[qedup.spec id := "all12_commands_crash_progress", root := "sandproof_controller_service::application::coordinator::crash_dispatch::classify_crash_dispatch_route"]
 def All12CommandsCrashProgress : Prop :=
   ∀ (cmd : Command) status phase term cc obs jb hce cam tcm huap acm,
-    isReachableLegalState cmd status phase term cc jb hce cam tcm acm →
-    isProgressRoute
+    isActionableCrashState cmd status phase term cc obs jb hce cam tcm huap acm →
+    isProgressRoute obs
       (classify_crash_dispatch_route cmd status phase term cc obs jb hce cam tcm huap acm)
 
 end Proofs.Units.ControllerService.CrashDispatch

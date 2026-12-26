@@ -180,17 +180,20 @@ impl<H: ControllerHost> ControllerApplication<H> {
 }
 
 /// Pure data-relay spawn guard: rejects revoked permits, closed checkpoint ingress,
-/// non-`Running` phases (including `Pausing`/`Paused`), stale VM, or stale generation.
+/// non-`Running` phases (including `Pausing`/`Paused`), terminal sandboxes, stale VM,
+/// or stale generation.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn permits_relay_spawn(
     revoked: bool,
     ingress_closed: bool,
     phase: core::Phase,
+    record_terminal: bool,
     record_vm: Option<core::VmId>,
     target_vm: core::VmId,
     record_gen: core::Generation,
     target_gen: core::Generation,
 ) -> bool {
-    if revoked || ingress_closed || phase != core::Phase::Running {
+    if revoked || ingress_closed || phase != core::Phase::Running || record_terminal {
         return false;
     }
     match record_vm {
@@ -252,6 +255,7 @@ impl<H: ControllerHost> ControllerApplication<H> {
             revoked,
             ingress_closed,
             record.phase,
+            record.terminal,
             record.current_vm,
             permit.target.vm,
             record.generation,

@@ -2927,3 +2927,167 @@ fn classify_crash_dispatch_route_exhaustive_12_command_matrix() {
         );
     }
 }
+
+#[test]
+fn b4_permits_relay_spawn_rejects_terminal_running_sandbox() {
+    use super::data_access::permits_relay_spawn;
+
+    let vm = core::VmId(1);
+    assert!(permits_relay_spawn(
+        false,
+        false,
+        core::Phase::Running,
+        false,
+        Some(vm),
+        vm,
+        1,
+        1,
+    ));
+    assert!(
+        !permits_relay_spawn(false, false, core::Phase::Running, true, Some(vm), vm, 1, 1,),
+        "B4: permits_relay_spawn must reject (phase = Running, terminal = true)"
+    );
+    assert!(
+        !permits_relay_spawn(
+            false,
+            false,
+            core::Phase::Pausing,
+            false,
+            Some(vm),
+            vm,
+            1,
+            1,
+        ),
+        "B4: permits_relay_spawn must reject non-Running phase"
+    );
+    assert!(
+        !permits_relay_spawn(
+            false,
+            false,
+            core::Phase::Running,
+            false,
+            Some(core::VmId(2)),
+            vm,
+            1,
+            1,
+        ),
+        "B4: permits_relay_spawn must reject stale VM"
+    );
+}
+
+#[test]
+fn b8_nonterminal_paused_pending_release_classifies_as_cleanup_workflow() {
+    use core::maintenance::slots::HostSlotPhase;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("controller.db");
+    let base_state = running_state();
+    let capture_state = Arc::new(Mutex::new(CrashCaptureState {
+        crash_target: Some(CrashInjectionTarget::PostBeginReleaseLifecycleSlot),
+        ..CrashCaptureState::default()
+    }));
+    let context = fixture::context();
+    let create = fixture::request();
+    let unload;
+    let sandbox;
+    {
+        let app = open_crash_recovery_app(
+            &db,
+            Arc::clone(&base_state),
+            Arc::clone(&capture_state),
+            true,
+        );
+        app.record_lifecycle_intent(&create, &context).unwrap();
+        app.establish_lifecycle_host_epoch().unwrap();
+        app.advance_lifecycle_create_with_verification(
+            &create,
+            &context,
+            Some(fixture::fixture::template()),
+            fixture::fixture::compute(),
+            None,
+        )
+        .unwrap();
+        let state = app.lifecycle_work_state(&create, &context).unwrap();
+        sandbox = state.local.unwrap().sandbox;
+        unload = prepare_crash_unload(&app, &base_state, &create);
+
+        let err = app
+            .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+            .unwrap_err();
+        assert_eq!(err, ApplicationError::Busy);
+    }
+
+    let reopened = open_crash_recovery_app(
+        &db,
+        Arc::clone(&base_state),
+        Arc::clone(&capture_state),
+        false,
+    );
+    {
+        let inner = reopened.inner.lock().unwrap();
+        let world = inner.journal.world().unwrap();
+        let record = world.sandbox_record(sandbox).unwrap();
+        assert_eq!(record.phase, core::Phase::Paused);
+        assert!(!record.terminal);
+        let inventory = inner.journal.host_slot_inventory().unwrap();
+        assert_eq!(inventory.len(), 1);
+        assert_eq!(inventory[0].1, HostSlotPhase::Releasing);
+    }
+
+    // Non-terminal Paused with reclaimed resources and a slot still pending release
+    // MUST return cleanup=true so scheduler.rs counts it in cleanup_workflows (DrainReleasingSlot).
+    assert_eq!(
+        reopened.pending_workflows().unwrap(),
+        vec![(sandbox, true)],
+        "B8: non-terminal Paused sandbox with pending_release must enter cleanup_workflows"
+    );
+
+    // Once the host slot is released to Free, an already-released idle Paused sandbox
+    // MUST return empty pending_workflows (scheduler sleeps).
+    let progressed = reopened
+        .advance_recorded_lifecycle_unload(&unload, &unload.request.binding.node)
+        .unwrap();
+    assert!(progressed);
+    assert!(
+        reopened.pending_workflows().unwrap().is_empty(),
+        "B8: already-released idle Paused sandbox must not stay in pending_workflows"
+    );
+}
+
+#[test]
+fn b9_permits_slot_release_drain_requires_host_drain_when_lease_absent() {
+    use super::execution::permits_slot_release_drain;
+
+    assert!(
+        !permits_slot_release_drain(true, true, None, false, false, false),
+        "B9: lease_sc = None without host_routes_drained must be rejected"
+    );
+    assert!(
+        !permits_slot_release_drain(true, true, None, true, false, false),
+        "B9: lease_sc = None (unknown=true) without host_routes_drained must be rejected"
+    );
+    assert!(
+        permits_slot_release_drain(true, true, None, false, true, false),
+        "B9: lease_sc = None with host_routes_drained = true must be permitted"
+    );
+    assert!(
+        permits_slot_release_drain(true, true, Some(1), false, false, false),
+        "B9: clean in-memory lease (sc=1, unknown=false) remains permitted without host check"
+    );
+    assert!(
+        !permits_slot_release_drain(true, true, Some(1), true, false, false),
+        "B9: unknown in-memory lease without host_routes_drained must be rejected"
+    );
+    assert!(
+        permits_slot_release_drain(true, true, Some(1), true, true, false),
+        "B9: unknown in-memory lease with host_routes_drained = true must be permitted"
+    );
+    assert!(
+        !permits_slot_release_drain(true, true, Some(2), false, true, false),
+        "B9: live in-memory lease pin must still block even when host_routes_drained = true"
+    );
+    assert!(
+        !permits_slot_release_drain(true, true, None, false, true, true),
+        "B9: release_pinned = true must still block even when host_routes_drained = true"
+    );
+}
