@@ -92,7 +92,7 @@ impl<S: AuthorityState> CenterAuthority<S> {
     /// Refuses insufficient full-future capacity or deployment mismatch.
     pub fn attach(mut ledger: RedisLedger<S>) -> Result<Self, AuthorityError> {
         let observed = ledger.read()?;
-        Self::attach_observed(ledger, observed)
+        Self::attach_observed(ledger, &observed)
     }
     /// Attaches an already-read and verified `Observed<S>` snapshot, pinning the
     /// reaffirmation CAS directly to that exact revision without a second read.
@@ -100,14 +100,14 @@ impl<S: AuthorityState> CenterAuthority<S> {
     /// Refuses insufficient full-future capacity or deployment mismatch.
     pub fn attach_observed(
         mut ledger: RedisLedger<S>,
-        observed: Observed<S>,
+        observed: &Observed<S>,
     ) -> Result<Self, AuthorityError> {
         permits_attach(
             observed.state().required_block_bytes(),
             ledger.max_block_bytes(),
             observed.state().center().deployment() == ledger.deployment(),
         )?;
-        let observed = ledger.reaffirm(&observed)?.into_observed();
+        let observed = ledger.reaffirm(observed)?.into_observed();
         Ok(Self {
             ledger,
             observed: Some(observed),
